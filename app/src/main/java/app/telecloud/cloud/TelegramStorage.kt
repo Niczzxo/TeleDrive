@@ -1,6 +1,8 @@
 package app.telecloud.cloud
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import org.drinkless.tdlib.TdApi
@@ -83,7 +85,9 @@ data class StorageLayout(
     val allBackupChatId: Long = 0L,
     val sectorTopicIds: Map<String, Int> = emptyMap(),
     val chatFolderWarning: String = "",
-    val topicCleanupStatus: String = ""
+    val topicCleanupStatus: String = "",
+    val logoStatus: String = "",
+    val logoDoneChatIds: Set<Long> = emptySet()
 ) {
     val isSetUp: Boolean
         get() = allBackupChatId != 0L &&
@@ -398,7 +402,10 @@ class TelegramStorage(
             allBackupChatId = prefs.getLong("all_backup_chat_id", 0L),
             sectorTopicIds = sectors,
             chatFolderWarning = prefs.getString("chat_folder_warning", "").orEmpty(),
-            topicCleanupStatus = prefs.getString("topic_cleanup_status", "").orEmpty()
+            topicCleanupStatus = prefs.getString("topic_cleanup_status", "").orEmpty(),
+            logoStatus = prefs.getString("logo_status", "").orEmpty(),
+            logoDoneChatIds = prefs.getString("logo_done_chat_ids", "").orEmpty()
+                .split(",").mapNotNull { it.trim().toLongOrNull() }.toSet()
         )
     }
 
@@ -417,6 +424,8 @@ class TelegramStorage(
             .putString("sector_topics", sectors.toString())
             .putString("chat_folder_warning", layout.chatFolderWarning)
             .putString("topic_cleanup_status", layout.topicCleanupStatus)
+            .putString("logo_status", layout.logoStatus)
+            .putString("logo_done_chat_ids", layout.logoDoneChatIds.joinToString(","))
             .commit()
     }
 
@@ -559,6 +568,8 @@ class TelegramStorage(
         var chatFolderId = current.chatFolderId
         var chatFolderWarning = current.chatFolderWarning
         var topicCleanupStatus = current.topicCleanupStatus
+        var logoStatus = current.logoStatus
+        val logoDoneChatIds = current.logoDoneChatIds.toMutableSet()
 
         // Work list: each category group separately, All Backup last.
         val work = mutableListOf<Triple<String, StorageCategory?, String>>()
@@ -578,7 +589,7 @@ class TelegramStorage(
                 StorageRouting.categoryForFolderContext(folder.category) != null
         }
         val genericFoldersWaiting = allFolders.size - foldersToBackfill.size
-        val totalSteps = work.size +
+        val totalSteps = work.size * 2 +
             StorageRouting.DEFAULT_TOPICS.values.sumOf { it.size } +
             StorageRouting.LEGACY_EXTRA_TOPICS.values.sumOf { it.size } +
             foldersToBackfill.size + 1
@@ -593,7 +604,8 @@ class TelegramStorage(
         }
         fun snapshot() = StorageLayout(
             chatFolderId, rooms.toMap(), allBackupChatId,
-            sectorTopicIds.toMap(), chatFolderWarning, topicCleanupStatus
+            sectorTopicIds.toMap(), chatFolderWarning, topicCleanupStatus,
+            logoStatus, logoDoneChatIds.toSet()
         )
         fun fail(message: String) {
             persistLayout(snapshot())
@@ -719,11 +731,49 @@ class TelegramStorage(
             }
         }
 
+        // Phase 1b: TeleCloud logo as every group's profile photo.
+        // Rafsan: in the groups, must upload our logo. Idempotent:
+        // groups already recorded are skipped, adopted groups get it too.
+        lateinit var logoStep: (Int) -> Unit
+        logoStep = { index ->
+            if (index >= work.size) {
+                logoStatus = "Group logo: TeleCloud logo is set on all 6 groups."
+                persistLayout(snapshot())
+                topicStep(0)
+            } else {
+                val (_, category, title) = work[index]
+                val chatId = if (category != null) rooms[category] ?: 0L else allBackupChatId
+                if (chatId != 0L && chatId in logoDoneChatIds) {
+                    completedSteps++
+                    progress("TeleCloud logo already set on $title")
+                    logoStep(index + 1)
+                } else {
+                    progress("Uploading the TeleCloud logo to $title")
+                    ensureGroupLogo(chatId, title) { result ->
+                        when (result) {
+                            is StorageResult.Success -> {
+                                logoDoneChatIds.add(chatId)
+                                completedSteps++
+                                persistLayout(snapshot())
+                                progress("TeleCloud logo set on $title")
+                                mainHandler.postDelayed({ logoStep(index + 1) }, 300L)
+                            }
+                            is StorageResult.Failure -> {
+                                logoStatus = "Group logo failed for $title: " +
+                                    result.message + " Tap Retry setup to try again."
+                                fail(logoStatus)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Phase 1: the six separate groups.
         lateinit var roomStep: (Int) -> Unit
         roomStep = { index ->
             if (index >= work.size) {
-                topicStep(0)
+                logoStep(0)
             } else {
                 val (_, category, title) = work[index]
                 val existingId = if (category != null) rooms[category] ?: 0L else allBackupChatId
@@ -747,6 +797,48 @@ class TelegramStorage(
             }
         }
         roomStep(0)
+    }
+
+    /** Sets the TeleCloud logo as a group's profile photo via TDLib. */
+    private fun ensureGroupLogo(
+        chatId: Long,
+        title: String,
+        callback: (StorageResult<Unit>) -> Unit
+    ) {
+        if (chatId == 0L) {
+            callback(StorageResult.Failure("The $title group is missing."))
+            return
+        }
+        val logoFile = try {
+            val decoded = BitmapFactory.decodeResource(
+                appContext.resources, R.drawable.telecloud_logo
+            ) ?: throw IllegalStateException("logo image could not be read")
+            val side = minOf(decoded.width, decoded.height)
+            val square = Bitmap.createBitmap(
+                decoded, (decoded.width - side) / 2, (decoded.height - side) / 2, side, side
+            )
+            val scaled = Bitmap.createScaledBitmap(square, 512, 512, true)
+            val file = File(appContext.cacheDir, "telecloud_group_logo.jpg")
+            file.outputStream().use { out ->
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                    throw IllegalStateException("logo image could not be written")
+                }
+            }
+            file
+        } catch (e: Exception) {
+            callback(StorageResult.Failure(e.message ?: "logo image failed"))
+            return
+        }
+        val request = TdApi.SetChatPhoto().apply {
+            this.chatId = chatId
+            photo = TdApi.InputChatPhotoStatic().apply {
+                photo = TdApi.InputFileLocal().apply { path = logoFile.absolutePath }
+            }
+        }
+        send(request) { _, error ->
+            if (error != null) callback(StorageResult.Failure(friendlyError(error)))
+            else callback(StorageResult.Success(Unit))
+        }
     }
 
     private fun finishSetup(

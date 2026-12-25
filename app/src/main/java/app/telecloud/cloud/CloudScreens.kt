@@ -523,6 +523,13 @@ fun TeleCloudStorageSetupCard(
                 },
                 color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
             )
+            if (layout.logoStatus.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    layout.logoStatus,
+                    color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
+                )
+            }
             if (layout.topicCleanupStatus.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -535,7 +542,7 @@ fun TeleCloudStorageSetupCard(
                 LinearProgressIndicator(
                     progress = { progressFraction.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                    color = TcBlue, trackColor = TcSegmentTrack
+                    color = TcBlue, trackColor = TcSegmentTrackNow
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(progressMessage, color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp)
