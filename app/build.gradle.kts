@@ -12,8 +12,8 @@ android {
         applicationId = "app.telecloud.cloud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.0"
+        versionCode = 7
+        versionName = "0.4.1"
         ndk { abiFilters += listOf("arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TELEGRAM_API_ID", "\"${providers.environmentVariable("TELEGRAM_API_ID").orElse("0").get()}\"")
@@ -52,7 +52,8 @@ val decodeLauncherIcon by tasks.registering {
         val imageBytes = Base64.getDecoder().decode(encoded.readText().trim())
         listOf(
             file("src/main/res/mipmap-nodpi/ic_launcher.webp"),
-            file("src/main/res/drawable-nodpi/ic_launcher_foreground.webp")
+            file("src/main/res/drawable-nodpi/ic_launcher_foreground.webp"),
+            file("src/main/res/drawable-nodpi/telecloud_logo.webp")
         ).forEach { output ->
             output.parentFile.mkdirs()
             output.writeBytes(imageBytes)

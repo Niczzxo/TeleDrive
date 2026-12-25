@@ -49,6 +49,9 @@ class AppSettings(context: Context) {
     var faceDetection: Boolean
         get() = prefs.getBoolean("face_detection", true)
         set(value) = prefs.edit().putBoolean("face_detection", value).apply()
+    var originalQuality: Boolean
+        get() = prefs.getBoolean("original_quality", true)
+        set(value) = prefs.edit().putBoolean("original_quality", value).apply()
     var responsibilityShown: Boolean
         get() = prefs.getBoolean("responsibility_shown", false)
         set(value) = prefs.edit().putBoolean("responsibility_shown", value).apply()
@@ -87,6 +90,7 @@ fun SettingsScreen(
     var showExtensions by remember { mutableStateOf(toolPrefs.getBoolean("show_extensions", true)) }
     var confirmDeleting by remember { mutableStateOf(toolPrefs.getBoolean("confirm_before_deleting", true)) }
     var wifiOnlyUploads by remember { mutableStateOf(autoSync.wifiOnly) }
+    var originalQuality by remember { mutableStateOf(settings.originalQuality) }
     var responsibilityOpen by remember { mutableStateOf(false) }
     var cacheSize by remember { mutableLongStateOf(-1L) }
     var infoDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -138,7 +142,7 @@ fun SettingsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Theme", fontWeight = FontWeight.Medium)
-                        Text("Light", color = TcMuted, fontSize = 13.sp)
+                        Text(themeName, color = TcMuted, fontSize = 13.sp)
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -153,7 +157,7 @@ fun SettingsScreen(
                         themeName = "Paper"; settings.themeName = "Paper"; onAppearanceChanged()
                     }
                     ThemePreviewCard(
-                        name = "Silver Glass", subtitle = "Light glass look",
+                        name = "Silver Glass", subtitle = "Frosted glass finish",
                         selected = themeName == "Silver Glass",
                         topBar = TcInk, cardA = TcCard, cardB = Color(0xFFA9B5C1),
                         background = Color(0xFFF7F9FC),
@@ -180,36 +184,6 @@ fun SettingsScreen(
                 }
             }
         }
-
-        SectionLabel("Account")
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column {
-                if (telegramConnected) {
-                    ToolRowContent(
-                        Icons.Default.Send,
-                        accountName.ifBlank { "Telegram connected" },
-                        "Files live in your own Telegram account"
-                    ) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(TcGreen))
-                    }
-                    HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
-                    Box(Modifier.pressScaleClick(onClick = onSignOut)) {
-                        ToolRowContent(Icons.Default.Logout, "Sign out", "Disconnect Telegram from TeleCloud") {
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
-                        }
-                    }
-                } else {
-                    Box(Modifier.pressScaleClick(onClick = onConnectTelegram)) {
-                        ToolRowContent(Icons.Default.Send, "Connect Telegram", "Sign in to use your Telegram as a cloud drive") {
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
-                        }
-                    }
-                }
-            }
-        }
-
-        SectionLabel("Auto-sync")
-        AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
 
         SectionLabel("File management")
         WhiteCard(Modifier.fillMaxWidth()) {
@@ -242,7 +216,7 @@ fun SettingsScreen(
                 HorizontalDivider(color = TcDivider)
                 SettingsToggleRow(
                     Icons.Default.Warning, "Confirm before deleting",
-                    "Ask before moving files to the Recycle bin", confirmDeleting
+                    "Ask before removing files", confirmDeleting
                 ) {
                     confirmDeleting = it
                     toolPrefs.edit().putBoolean("confirm_before_deleting", it).apply()
@@ -255,7 +229,7 @@ fun SettingsScreen(
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 SettingsToggleRow(
                     Icons.Default.Fingerprint, "App lock",
-                    "Ask for your device PIN, pattern or biometrics when TeleCloud opens",
+                    "Ask for fingerprint, face or screen lock to open TeleCloud",
                     appLock
                 ) {
                     appLock = it; settings.appLock = it
@@ -284,12 +258,16 @@ fun SettingsScreen(
         SectionLabel("Sharing")
         WhiteCard(Modifier.fillMaxWidth()) {
             Box(Modifier.pressScaleClick(onClick = {
-                infoDialog = "Share links" to
-                    "Share links are not available yet. TeleCloud has no server or bot to host a link, " +
+                infoDialog = "File links" to
+                    "File links are not available yet. TeleCloud has no server or bot to host a link, " +
                     "so a link cannot be created honestly. You can still download a file and share it " +
                     "with any app from the cloud viewer."
             })) {
-                ToolRowContent(Icons.Default.Link, "Share links", "Create links people can open") {
+                ToolRowContent(
+                    Icons.Default.Link, "File links",
+                    if (telegramConnected) "Create links people can open"
+                    else "Connect Telegram to create file links"
+                ) {
                     Text("Soon", color = TcMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -300,12 +278,20 @@ fun SettingsScreen(
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 SettingsToggleRow(
                     Icons.Default.Wifi, "Upload on Wi-Fi only",
-                    "Background photo sync waits for an unmetered connection",
+                    "Avoid using mobile data for uploads",
                     wifiOnlyUploads
                 ) {
                     wifiOnlyUploads = it
                     autoSync.wifiOnly = it
                     AutoSyncScheduler.schedule(context)
+                }
+                HorizontalDivider(color = TcDivider)
+                SettingsToggleRow(
+                    Icons.Default.HighQuality, "Original quality",
+                    "Upload photos & videos with no compression",
+                    originalQuality
+                ) {
+                    originalQuality = it; settings.originalQuality = it
                 }
             }
         }
@@ -315,10 +301,18 @@ fun SettingsScreen(
             Box(Modifier.pressScaleClick(onClick = onChooseSyncFolder)) {
                 ToolRowContent(
                     Icons.Default.Sync, "Assign a folder to sync",
-                    "Choose the device folder TeleCloud browses and scans"
+                    "Connect Telegram to back up a folder automatically."
                 ) { Icon(Icons.Default.ChevronRight, null, tint = TcMuted) }
             }
         }
+        Spacer(Modifier.height(12.dp))
+        AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
+
+        SectionLabel("TeleCloud storage in Telegram")
+        TeleCloudStorageSetupCard(
+            telegramConnected = telegramConnected,
+            onConnectTelegram = onConnectTelegram
+        )
 
         SectionLabel("Storage")
         WhiteCard(Modifier.fillMaxWidth()) {
@@ -338,7 +332,7 @@ fun SettingsScreen(
             })) {
                 ToolRowContent(
                     Icons.Default.CleaningServices, "Clear download cache",
-                    if (cacheSize < 0) "Measuring…" else "${tcFormatSize(cacheSize)} in cache"
+                    when { cacheSize < 0 -> "Measuring…"; cacheSize == 0L -> "No downloaded cloud files on this phone yet."; else -> "${tcFormatSize(cacheSize)} in cache" }
                 ) { Icon(Icons.Default.ChevronRight, null, tint = TcMuted) }
             }
         }
@@ -355,19 +349,21 @@ fun SettingsScreen(
                         Toast.LENGTH_LONG
                     ).show()
                 })) {
-                    ToolRowContent(Icons.Default.Refresh, "Rebuild file index", "Rescan media and face results") {
+                    ToolRowContent(Icons.Default.Refresh, "Rebuild file index", "Rescan your device to refresh search results") {
                         Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
                     }
                 }
                 HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                 Box(Modifier.pressScaleClick(onClick = {
-                    infoDialog = "Privacy" to
+                    infoDialog = "Privacy policy" to
                         "Your files live in your own Telegram account and on this device. " +
                         "TeleCloud has no server storing your files, photos or face data. " +
                         "Face detection and photo sync run on this device; synced photos go " +
-                        "only to your Telegram Saved Messages."
+                        "to the TeleCloud All Backup group in your Telegram once storage " +
+                        "setup is done, or to Saved Messages until then. The setup card " +
+                        "above shows exactly which groups and topics exist."
                 })) {
-                    ToolRowContent(Icons.Default.PrivacyTip, "Privacy", "How TeleCloud handles your data") {
+                    ToolRowContent(Icons.Default.PrivacyTip, "Privacy policy", "How TeleCloud handles your data") {
                         Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
                     }
                 }
@@ -383,18 +379,63 @@ fun SettingsScreen(
                         Toast.makeText(context, "No email app found on this device.", Toast.LENGTH_SHORT).show()
                     }
                 })) {
-                    ToolRowContent(Icons.Default.SupportAgent, "Contact support", "Email the TeleCloud team") {
+                    ToolRowContent(Icons.Default.SupportAgent, "Contact support", "Email the developer") {
                         Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
                     }
                 }
             }
         }
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "TeleCloud 0.4.0",
-            color = TcMuted, fontSize = 13.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
-        )
+        Spacer(Modifier.height(12.dp))
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Box(Modifier.pressScaleClick(onClick = {
+                infoDialog = "About TeleCloud" to
+                    "TeleCloud keeps your files in your own Telegram account and on this device. " +
+                    "There is no TeleCloud server storing your files."
+            })) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(TcDarkCard),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(26.dp)) }
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("About TeleCloud", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInk)
+                        Text("Your files, in your own Telegram account", color = TcMuted, fontSize = 13.sp)
+                    }
+                    Icon(Icons.Default.ChevronRight, null, tint = TcMuted.copy(alpha = 0.55f))
+                }
+            }
+        }
+        SectionLabel("Account")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column {
+                if (telegramConnected) {
+                    ToolRowContent(
+                        Icons.Default.Send,
+                        accountName.ifBlank { "Telegram connected" },
+                        "Files live in your own Telegram account"
+                    ) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(TcGreen))
+                    }
+                    HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
+                    Box(Modifier.pressScaleClick(onClick = onSignOut)) {
+                        ToolRowContent(Icons.Default.Logout, "Sign out of Telegram", "Disconnect Telegram from TeleCloud") {
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        }
+                    }
+                } else {
+                    Box(Modifier.pressScaleClick(onClick = onConnectTelegram)) {
+                        ToolRowContent(Icons.Default.Send, "Connect Telegram", "Sign in to use your Telegram as a cloud drive") {
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        }
+                    }
+                }
+            }
+        }
+
     }
 
     infoDialog?.let { (title, body) ->

@@ -372,15 +372,15 @@ fun ToolsScreen(
 
     val cleanUpRows = listOf(
         ToolRow("Large files", "Files over 50 MB, biggest first", Icons.Default.InsertDriveFile, "Large files"),
-        ToolRow("Duplicates", "Find identical copies taking extra space", Icons.Default.ContentCopy, "Duplicates"),
-        ToolRow("Recycle bin", "Deleted files are kept for 30 days", Icons.Default.Delete, "Recycle bin")
+        ToolRow("Duplicates", "Identical copies taking extra space", Icons.Default.ContentCopy, "Duplicates"),
+        ToolRow("Recycle bin", "Restore or permanently delete", Icons.Default.Delete, "Recycle bin")
     )
     val fileRows = listOf(
         ToolRow("Downloads", "Open your Downloads folder", Icons.Default.Download, "Downloads"),
         ToolRow("Hidden files", "Dot-files and hidden folders", Icons.Default.VisibilityOff, "Hidden files"),
-        ToolRow("Compress", "Create ZIP archives from selected files", Icons.Default.Archive, "Compress"),
-        ToolRow("Extract", "Unpack ZIP archives into a folder", Icons.Default.Unarchive, "Extract"),
-        ToolRow("Apps", "Installed apps, app info and APK sharing", Icons.Default.Android, "Apps"),
+        ToolRow("Compress", "Zip files into an archive you choose", Icons.Default.Archive, "Compress"),
+        ToolRow("Extract", "Unpack a ZIP archive into a folder", Icons.Default.Unarchive, "Extract"),
+        ToolRow("Apps", "Installed apps, info and APK sharing", Icons.Default.Android, "Apps"),
         ToolRow("Settings", "File visibility and deletion preferences", Icons.Default.Settings, "Settings")
     )
 
@@ -465,7 +465,7 @@ fun ToolsScreen(
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Storage analyzer", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                            Text("See what's using space", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+                            Text("See what is using space", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
                         }
                         Box(
                             Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.14f)),
@@ -603,7 +603,8 @@ fun ToolsScreen(
                     )
                     "Storage analyzer" -> StorageAnalyzerPage(
                         storage = storage, entries = entries, rootUri = rootUri,
-                        onChooseFolder = onChooseFolder
+                        onChooseFolder = onChooseFolder,
+                        onOpenTool = { openTool(it) }
                     )
                     "Settings" -> SettingsPage(
                         includeHiddenStorage = includeHiddenStorage,
@@ -911,28 +912,34 @@ private fun StorageAnalyzerPage(
     storage: StorageInfo,
     entries: List<ToolEntry>,
     rootUri: Uri?,
-    onChooseFolder: () -> Unit
+    onChooseFolder: () -> Unit,
+    onOpenTool: (String) -> Unit = {}
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        WhiteCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.fillMaxWidth().padding(20.dp)) {
-            Text("Phone storage", color = TcMuted, fontSize = 13.sp)
+        // Dark storage summary card, first as in the UI file
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(TcDarkCard).padding(20.dp)
+        ) {
+            Text("Storage", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
-                    "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used",
-                    color = TcInk, fontWeight = FontWeight.Bold, fontSize = 19.sp,
-                    modifier = Modifier.weight(1f)
+                    tcFormatSize(storage.used), color = Color.White,
+                    fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
                 )
-                Text("${storage.percent}%", color = TcInk, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                Text("used · ${storage.percent}%", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             LinearProgressIndicator(
                 progress = { storage.percent / 100f },
-                modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                color = TcInk, trackColor = TcSegmentTrack
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Color.White, trackColor = Color.White.copy(alpha = 0.25f)
             )
-        }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free of ${tcFormatSize(storage.total)}",
+                color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp
+            )
         }
         if (rootUri == null) {
             EmptyState(
@@ -948,7 +955,7 @@ private fun StorageAnalyzerPage(
             return@Column
         }
         val folderBytes = entries.sumOf { it.size }
-        SectionLabel("In selected folder")
+        SectionLabel("By type")
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(18.dp)) {
                 Text(tcFormatSize(folderBytes), fontSize = 28.sp, fontWeight = FontWeight.Bold)
@@ -1066,6 +1073,14 @@ private fun StorageAnalyzerPage(
                 if (entries.isEmpty()) Text("No files found.", color = TcMuted, modifier = Modifier.padding(8.dp))
             }
         }
+        SectionLabel("Free up space")
+        ToolCard(
+            listOf(
+                ToolRow("Large files", "Review files over 50 MB", Icons.Default.InsertDriveFile, "Large files"),
+                ToolRow("Duplicates", "Remove identical copies", Icons.Default.ContentCopy, "Duplicates")
+            ),
+            onOpenTool
+        )
         Spacer(Modifier.height(20.dp))
     }
 }

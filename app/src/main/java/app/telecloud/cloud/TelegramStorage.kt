@@ -13,15 +13,20 @@ import java.util.concurrent.ConcurrentHashMap
  * TeleCloud storage layout inside the user's own Telegram account.
  *
  * Design (Rafsan's final storage design):
- * - One "TeleCloud" chat folder (tab) in Telegram.
- * - Inside it, one private forum supergroup ("room") per category:
- *   Photos, Videos, Audio, Documents, Others, plus an "All Backup" room.
+ * - One "TeleCloud" chat folder (tab) in Telegram, where Telegram allows it.
+ * - Inside it, EACH category gets its OWN separate private forum supergroup
+ *   ("room"): a Photos group, a Videos group, an Audio group, a Documents
+ *   group, an Others group, plus a separate All Backup group. Six groups,
+ *   never one merged group.
+ * - Inside each group, sector topics are created at setup (see
+ *   StorageRouting.DEFAULT_SECTORS), and each user folder becomes its own
+ *   topic inside the group matching its category.
  * - A user folder becomes a forum topic inside the room matching the
  *   category chosen when the folder was created (default: Others).
  *   Mixed-type folders therefore live in exactly one room; the category
  *   is a creation-time choice, not guessed from contents later.
  * - Manual uploads auto-sort by file type into the matching room
- *   (General topic). Uploading while inside a folder goes to that
+ *   (its default category topic). Uploading while inside a folder goes to that
  *   folder's topic instead, whatever the file type.
  * - Auto-backup collects in All Backup. Copying from All Backup into a
  *   folder copies the message (forwardMessages with sendCopy = true, so
@@ -58,16 +63,166 @@ sealed class StorageResult<out T> {
     data class Failure<T>(val message: String, val partial: T? = null) : StorageResult<T>()
 }
 
-/** Snapshot of the persisted layout. Chat id 0 / folder id 0 = not set up. */
+/**
+ * Snapshot of the persisted layout. Chat id 0 / folder id 0 = not set up.
+ * [sectorTopicIds] keys are "ROOMKEY|Sector" (room key = category name, or
+ * "ALL_BACKUP"). [chatFolderWarning] is the real Telegram reason the
+ * TeleCloud tab could not be created/updated (for example the free
+ * chat-folder limit); the groups and topics still work without the tab.
+ */
 data class StorageLayout(
     val chatFolderId: Int = 0,
     val roomChatIds: Map<StorageCategory, Long> = emptyMap(),
-    val allBackupChatId: Long = 0L
+    val allBackupChatId: Long = 0L,
+    val sectorTopicIds: Map<String, Int> = emptyMap(),
+    val chatFolderWarning: String = ""
 ) {
     val isSetUp: Boolean
         get() = allBackupChatId != 0L &&
             StorageCategory.entries.all { (roomChatIds[it] ?: 0L) != 0L }
     val hasChatFolderTab: Boolean get() = chatFolderId != 0
+    val hasSectorTopics: Boolean
+        get() = StorageRouting.DEFAULT_SECTORS.all { (roomKey, sectors) ->
+            sectors.all { (sectorTopicIds[StorageRouting.sectorKey(roomKey, it)] ?: 0) != 0 }
+        }
+    fun sectorTopicId(roomKey: String, sector: String): Int? =
+        sectorTopicIds[StorageRouting.sectorKey(roomKey, sector)]?.takeIf { it != 0 }
+}
+
+/** One visible setup step, for honest progress UI. */
+data class SetupProgress(
+    val message: String,
+    val completedSteps: Int,
+    val totalSteps: Int,
+    val isWarning: Boolean = false
+)
+
+/**
+ * Pure routing rules: file type to category group, folder type to category
+ * group, and the default sector topics created inside each group. No
+ * Android or TDLib types, so this is unit-testable as-is; [selfCheck]
+ * returns the list of failed cases (empty = all routing cases pass).
+ */
+object StorageRouting {
+    const val ALL_BACKUP_KEY = "ALL_BACKUP"
+
+    /**
+     * Default topic of a group: general uploads of that category land
+     * there. The Photos group has a "Photos" topic, the Videos group a
+     * "Videos" topic, and so on; All Backup has an "All Backup" topic
+     * where auto-backup lands.
+     */
+    fun defaultSectorFor(roomKey: String): String = when (roomKey) {
+        StorageCategory.PHOTOS.name -> "Photos"
+        StorageCategory.VIDEOS.name -> "Videos"
+        StorageCategory.AUDIO.name -> "Audio"
+        StorageCategory.DOCUMENTS.name -> "Documents"
+        StorageCategory.OTHERS.name -> "Others"
+        else -> "All Backup"
+    }
+
+    /**
+     * Topics created inside each separate category group at setup: the
+     * default category topic first, then sector topics. User folders add
+     * their own separate topic in the matching group on top of these.
+     */
+    val DEFAULT_SECTORS: Map<String, List<String>> = linkedMapOf(
+        StorageCategory.PHOTOS.name to listOf("Photos", "Camera", "Screenshots"),
+        StorageCategory.VIDEOS.name to listOf("Videos", "Camera", "Downloads"),
+        StorageCategory.AUDIO.name to listOf("Audio", "Music", "Voice"),
+        StorageCategory.DOCUMENTS.name to listOf("Documents", "PDFs", "Office"),
+        StorageCategory.OTHERS.name to listOf("Others", "Apps", "Archives"),
+        ALL_BACKUP_KEY to listOf("All Backup", "Photos", "Videos")
+    )
+
+    fun sectorKey(roomKey: String, sector: String): String = "$roomKey|$sector"
+
+    /** File type to category group. MIME type first, extension fallback. */
+    fun classify(fileName: String, mimeType: String = ""): StorageCategory {
+        val mime = mimeType.lowercase().substringBefore(';').trim()
+        when {
+            mime.startsWith("image/") -> return StorageCategory.PHOTOS
+            mime.startsWith("video/") -> return StorageCategory.VIDEOS
+            mime.startsWith("audio/") -> return StorageCategory.AUDIO
+            mime == "application/pdf" || mime.startsWith("text/") ||
+                mime.contains("msword") || mime.contains("officedocument") ||
+                mime.contains("opendocument") || mime.contains("epub") ||
+                mime.contains("rtf") || mime.contains("csv") ->
+                return StorageCategory.DOCUMENTS
+            // APK/ZIP and friends are Others even when a picker labels
+            // them with a document-ish MIME type.
+            mime.contains("android.package-archive") || mime.contains("zip") ||
+                mime.contains("x-rar") || mime.contains("x-7z") ||
+                mime.contains("x-tar") || mime.contains("gzip") ->
+                return StorageCategory.OTHERS
+        }
+        return when (fileName.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif",
+            "avif", "tif", "tiff", "svg" -> StorageCategory.PHOTOS
+            "mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v", "ts", "wmv" ->
+                StorageCategory.VIDEOS
+            "mp3", "wav", "ogg", "oga", "opus", "m4a", "m4b", "flac", "aac",
+            "amr", "wma" -> StorageCategory.AUDIO
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
+            "csv", "rtf", "odt", "ods", "odp", "epub" -> StorageCategory.DOCUMENTS
+            // apk/aab/zip/rar/7z and anything unknown.
+            else -> StorageCategory.OTHERS
+        }
+    }
+
+    /**
+     * Folder type chosen at folder creation to its category group: an image
+     * folder lives in Photos, a video folder in Videos, and so on. Mixed
+     * or unknown folder types go to Others, never guessed from contents.
+     */
+    fun categoryForFolderType(folderType: String): StorageCategory =
+        when (folderType.trim().lowercase()) {
+            "image", "images", "photo", "photos", "picture", "pictures" ->
+                StorageCategory.PHOTOS
+            "video", "videos", "movie", "movies" -> StorageCategory.VIDEOS
+            "audio", "music", "song", "songs", "voice" -> StorageCategory.AUDIO
+            "document", "documents", "doc", "docs", "pdf", "office" ->
+                StorageCategory.DOCUMENTS
+            else -> StorageCategory.OTHERS
+        }
+
+    /** Routing cases; returns descriptions of any that fail. */
+    fun selfCheck(): List<String> {
+        val failures = mutableListOf<String>()
+        fun expect(name: String, mime: String, want: StorageCategory) {
+            val got = classify(name, mime)
+            if (got != want) failures.add("$name ($mime): want $want, got $got")
+        }
+        expect("IMG_0001.jpg", "image/jpeg", StorageCategory.PHOTOS)
+        expect("shot.png", "", StorageCategory.PHOTOS)
+        expect("clip.mp4", "video/mp4", StorageCategory.VIDEOS)
+        expect("movie.mkv", "", StorageCategory.VIDEOS)
+        expect("song.mp3", "audio/mpeg", StorageCategory.AUDIO)
+        expect("voice.opus", "", StorageCategory.AUDIO)
+        expect("notes.pdf", "application/pdf", StorageCategory.DOCUMENTS)
+        expect("sheet.xlsx", "", StorageCategory.DOCUMENTS)
+        expect("book.epub", "", StorageCategory.DOCUMENTS)
+        expect("app.apk", "application/vnd.android.package-archive", StorageCategory.OTHERS)
+        expect("backup.zip", "application/zip", StorageCategory.OTHERS)
+        expect("data.bin", "", StorageCategory.OTHERS)
+        if (categoryForFolderType("image") != StorageCategory.PHOTOS)
+            failures.add("image folder must map to Photos group")
+        if (categoryForFolderType("video") != StorageCategory.VIDEOS)
+            failures.add("video folder must map to Videos group")
+        if (categoryForFolderType("audio") != StorageCategory.AUDIO)
+            failures.add("audio folder must map to Audio group")
+        if (categoryForFolderType("document") != StorageCategory.DOCUMENTS)
+            failures.add("document folder must map to Documents group")
+        if (categoryForFolderType("mixed") != StorageCategory.OTHERS)
+            failures.add("mixed folder must map to Others group")
+        DEFAULT_SECTORS.forEach { (roomKey, sectors) ->
+            if (sectors.isEmpty() || sectors.distinct().size != sectors.size)
+                failures.add("sector list for $roomKey is empty or has duplicates")
+            if (defaultSectorFor(roomKey) !in sectors)
+                failures.add("default topic missing for $roomKey")
+        }
+        return failures
+    }
 }
 
 /** A user folder mapped to a forum topic inside a category room. */
@@ -156,28 +311,9 @@ class TelegramStorage(
                 ).also { instance = it }
             }
 
-        /** File type -> category room. MIME type first, extension fallback. */
-        fun classify(fileName: String, mimeType: String = ""): StorageCategory {
-            val mime = mimeType.lowercase()
-            when {
-                mime.startsWith("image/") -> return StorageCategory.PHOTOS
-                mime.startsWith("video/") -> return StorageCategory.VIDEOS
-                mime.startsWith("audio/") -> return StorageCategory.AUDIO
-                mime == "application/pdf" || mime.startsWith("text/") ||
-                    mime.contains("msword") || mime.contains("officedocument") ||
-                    mime.contains("opendocument") || mime.contains("epub") ||
-                    mime.contains("rtf") || mime.contains("csv") ->
-                    return StorageCategory.DOCUMENTS
-            }
-            return when (fileKindOf(fileName, false)) {
-                FileKind.Images -> StorageCategory.PHOTOS
-                FileKind.Videos -> StorageCategory.VIDEOS
-                FileKind.Audio -> StorageCategory.AUDIO
-                FileKind.Docs -> StorageCategory.DOCUMENTS
-                // APK/ZIP/etc and anything unknown.
-                else -> StorageCategory.OTHERS
-            }
-        }
+        /** File type to category group. See [StorageRouting.classify]. */
+        fun classify(fileName: String, mimeType: String = ""): StorageCategory =
+            StorageRouting.classify(fileName, mimeType)
     }
 
     // ---------- persisted layout ----------
@@ -191,10 +327,20 @@ class TelegramStorage(
                 if (id != 0L) rooms[category] = id
             }
         } catch (_: Exception) { }
+        val sectors = mutableMapOf<String, Int>()
+        try {
+            val raw = JSONObject(prefs.getString("sector_topics", "{}") ?: "{}")
+            raw.keys().forEach { key ->
+                val id = raw.optInt(key, 0)
+                if (id != 0) sectors[key] = id
+            }
+        } catch (_: Exception) { }
         return StorageLayout(
             chatFolderId = prefs.getInt("chat_folder_id", 0),
             roomChatIds = rooms,
-            allBackupChatId = prefs.getLong("all_backup_chat_id", 0L)
+            allBackupChatId = prefs.getLong("all_backup_chat_id", 0L),
+            sectorTopicIds = sectors,
+            chatFolderWarning = prefs.getString("chat_folder_warning", "").orEmpty()
         )
     }
 
@@ -204,11 +350,15 @@ class TelegramStorage(
     private fun persistLayout(layout: StorageLayout) {
         val rooms = JSONObject()
         layout.roomChatIds.forEach { (category, id) -> rooms.put(category.name, id) }
+        val sectors = JSONObject()
+        layout.sectorTopicIds.forEach { (key, id) -> sectors.put(key, id) }
         prefs.edit()
             .putInt("chat_folder_id", layout.chatFolderId)
             .putString("rooms", rooms.toString())
             .putLong("all_backup_chat_id", layout.allBackupChatId)
-            .apply()
+            .putString("sector_topics", sectors.toString())
+            .putString("chat_folder_warning", layout.chatFolderWarning)
+            .commit()
     }
 
     fun folderMappings(): List<FolderTopicMapping> {
@@ -247,7 +397,7 @@ class TelegramStorage(
                     .put("topicId", item.topicId)
             )
         }
-        prefs.edit().putString("folder_topics", array.toString()).apply()
+        prefs.edit().putString("folder_topics", array.toString()).commit()
     }
 
     /** Forgets the local mapping only; the Telegram topic is not deleted. */
@@ -264,7 +414,7 @@ class TelegramStorage(
                     .put("topicId", item.topicId)
             )
         }
-        prefs.edit().putString("folder_topics", array.toString()).apply()
+        prefs.edit().putString("folder_topics", array.toString()).commit()
     }
 
     // ---------- low-level send helpers ----------
@@ -291,90 +441,484 @@ class TelegramStorage(
 
     // ---------- ensure rooms + chat folder tab ----------
 
+    // Setup runs once at a time; extra callers (login hook + manual button
+    // + upload) join the same run instead of racing to create duplicates.
+    private val setupLock = Any()
+    private var setupRunning = false
+    private val setupWaiters = mutableListOf<(StorageResult<StorageLayout>) -> Unit>()
+    private val setupProgressListeners = mutableListOf<(SetupProgress) -> Unit>()
+    // Existing chats indexed by exact title once per setup run, for adopting
+    // groups created by an earlier install/run when the mapping was lost.
+    private var chatIndex: List<TdApi.Chat>? = null
+
+    fun ensureStorage(callback: (StorageResult<StorageLayout>) -> Unit) =
+        ensureStorage(onProgress = {}, callback = callback)
+
     /**
-     * Creates whatever is missing: the 5 category rooms, the All Backup
-     * room, and the "TeleCloud" chat folder tab containing all of them.
-     * Existing rooms are verified with GetChat (and forum mode checked);
-     * a room that no longer exists is recreated and reported in the
-     * layout, never silently assumed. Safe to call repeatedly.
+     * Creates whatever is missing, step by step with visible progress:
+     * the 5 separate category groups (Photos, Videos, Audio, Documents,
+     * Others), the separate All Backup group, the sector topics inside
+     * each group, and the "TeleCloud" chat folder tab containing all six
+     * groups where Telegram allows it.
+     *
+     * Idempotent and resumable: every created group/topic is persisted
+     * immediately, existing groups are verified and reused, and when the
+     * local mapping was lost (reinstall, cleared data) existing chats are
+     * searched by exact title and adopted before anything new is created.
+     * A failure reports Telegram's real reason with the partial layout;
+     * retrying reuses everything already created, so no duplicates.
+     * The tab is the one optional piece: if Telegram refuses it (free
+     * chat-folder limit), setup still succeeds for groups/topics and the
+     * reason is kept in [StorageLayout.chatFolderWarning] for the UI.
      */
-    fun ensureStorage(callback: (StorageResult<StorageLayout>) -> Unit) {
+    fun ensureStorage(
+        onProgress: (SetupProgress) -> Unit,
+        callback: (StorageResult<StorageLayout>) -> Unit
+    ) {
+        synchronized(setupLock) {
+            if (setupRunning) {
+                setupWaiters.add(callback)
+                setupProgressListeners.add(onProgress)
+                return
+            }
+            setupRunning = true
+        }
         if (!manager.isAuthorized) {
-            post(callback, StorageResult.Failure(notReadyMessage(), layout()))
+            finishSetup(StorageResult.Failure(notReadyMessage(), layout()), onProgress, callback)
             return
         }
+        chatIndex = null
         val current = layout()
         val rooms = current.roomChatIds.toMutableMap()
         var allBackupChatId = current.allBackupChatId
+        val sectorTopicIds = current.sectorTopicIds.toMutableMap()
+        var chatFolderId = current.chatFolderId
+        var chatFolderWarning = current.chatFolderWarning
 
-        // Work list: category rooms first, All Backup last (category null).
-        val work = mutableListOf<Pair<StorageCategory?, String>>()
-        StorageCategory.entries.forEach { work.add(it to it.roomTitle) }
-        work.add(null to ALL_BACKUP_TITLE)
+        // Work list: each category group separately, All Backup last.
+        val work = mutableListOf<Triple<String, StorageCategory?, String>>()
+        StorageCategory.entries.forEach { work.add(Triple(it.name, it, it.roomTitle)) }
+        work.add(Triple(StorageRouting.ALL_BACKUP_KEY, null, ALL_BACKUP_TITLE))
 
-        fun snapshot() = StorageLayout(current.chatFolderId, rooms.toMap(), allBackupChatId)
+        // Existing user folders without a topic get one backfilled during
+        // setup, inside the group for their category (Others when the
+        // folder has no category recorded, the mixed-folder default).
+        val foldersToBackfill = try {
+            CloudFolderStore(appContext).load()
+        } catch (_: Exception) { emptyList() }
+        val totalSteps = work.size +
+            StorageRouting.DEFAULT_SECTORS.values.sumOf { it.size } +
+            foldersToBackfill.size + 1
+        var completedSteps = 0
+        fun progress(message: String, warning: Boolean = false) {
+            val event = SetupProgress(message, completedSteps, totalSteps, warning)
+            mainHandler.post {
+                onProgress(event)
+                synchronized(setupLock) { setupProgressListeners.toList() }
+                    .forEach { it(event) }
+            }
+        }
+        fun snapshot() = StorageLayout(
+            chatFolderId, rooms.toMap(), allBackupChatId,
+            sectorTopicIds.toMap(), chatFolderWarning
+        )
+        fun fail(message: String) {
+            persistLayout(snapshot())
+            progress(message, warning = true)
+            finishSetup(StorageResult.Failure(message, snapshot()), onProgress, callback)
+        }
 
-        lateinit var step: (Int) -> Unit
-        step = { index ->
-            if (index >= work.size) {
-                val built = snapshot()
-                persistLayout(built)
-                ensureChatFolderTab(built) { result ->
-                    when (result) {
-                        is StorageResult.Success -> {
-                            persistLayout(result.value)
-                            post(callback, StorageResult.Success(result.value))
-                        }
-                        // Rooms are real even if the tab failed (e.g. the
-                        // free chat-folder limit): report both facts.
-                        is StorageResult.Failure ->
-                            post(callback, StorageResult.Failure(result.message, built))
+        // Phase 3: TeleCloud tab (optional piece, warning instead of failure).
+        fun tabPhase() {
+            progress("Putting the 6 groups into the \"$CHAT_FOLDER_NAME\" tab")
+            ensureChatFolderTab(snapshot()) { result ->
+                when (result) {
+                    is StorageResult.Success -> {
+                        chatFolderId = result.value.chatFolderId
+                        chatFolderWarning = ""
                     }
+                    is StorageResult.Failure -> chatFolderWarning = result.message
                 }
+                completedSteps++
+                persistLayout(snapshot())
+                progress(
+                    if (chatFolderWarning.isBlank())
+                        "TeleCloud storage is ready: 6 groups with topics, in the " +
+                            "\"$CHAT_FOLDER_NAME\" tab."
+                    else
+                        "Groups and topics are ready. $chatFolderWarning",
+                    warning = chatFolderWarning.isNotBlank()
+                )
+                finishSetup(StorageResult.Success(snapshot()), onProgress, callback)
+            }
+        }
+
+        // Phase 2b: one separate topic per existing user folder, inside
+        // the matching category group. Idempotent: ensureFolderTopic
+        // verifies/adopts an existing topic before creating anything.
+        lateinit var folderStep: (Int) -> Unit
+        folderStep = { index ->
+            if (index >= foldersToBackfill.size) {
+                tabPhase()
             } else {
-                val (category, title) = work[index]
-                val existingId = if (category != null) rooms[category] ?: 0L else allBackupChatId
-                ensureRoom(title, existingId) { result ->
+                val folder = foldersToBackfill[index]
+                val category = folderMapping(folder.id)?.category
+                    ?: StorageCategory.OTHERS
+                progress(
+                    "Checking topic for folder \"${folder.name}\" in ${category.roomTitle}"
+                )
+                ensureFolderTopic(folder.id, folder.name, category) { result ->
                     when (result) {
                         is StorageResult.Success -> {
-                            if (category != null) rooms[category] = result.value
-                            else allBackupChatId = result.value
-                            persistLayout(snapshot())
-                            step(index + 1)
-                        }
-                        is StorageResult.Failure ->
-                            post(
-                                callback,
-                                StorageResult.Failure(
-                                    "Could not set up \"$title\": ${result.message}",
-                                    snapshot()
-                                )
+                            completedSteps++
+                            progress(
+                                "Folder \"${folder.name}\" has its own topic in " +
+                                    category.roomTitle
                             )
+                            folderStep(index + 1)
+                        }
+                        is StorageResult.Failure -> fail(
+                            "Could not create the topic for folder " +
+                                "\"${folder.name}\" in ${category.roomTitle}: " +
+                                result.message
+                        )
                     }
                 }
             }
         }
-        step(0)
+
+        // Phase 2: sector topics inside each group, one group at a time.
+        lateinit var topicStep: (Int) -> Unit
+        topicStep = { index ->
+            if (index >= work.size) {
+                folderStep(0)
+            } else {
+                val (roomKey, category, title) = work[index]
+                val chatId = if (category != null) rooms[category] ?: 0L else allBackupChatId
+                val sectors = StorageRouting.DEFAULT_SECTORS[roomKey].orEmpty()
+                progress("Creating topics in $title")
+                ensureSectorTopics(roomKey, title, chatId, sectors, sectorTopicIds,
+                    onEachDone = { sector ->
+                        completedSteps++
+                        persistLayout(snapshot())
+                        progress("Topic \"$sector\" is ready in $title")
+                    }
+                ) { result ->
+                    when (result) {
+                        is StorageResult.Success -> topicStep(index + 1)
+                        is StorageResult.Failure -> fail(result.message)
+                    }
+                }
+            }
+        }
+
+        // Phase 1: the six separate groups.
+        lateinit var roomStep: (Int) -> Unit
+        roomStep = { index ->
+            if (index >= work.size) {
+                topicStep(0)
+            } else {
+                val (_, category, title) = work[index]
+                val existingId = if (category != null) rooms[category] ?: 0L else allBackupChatId
+                progress("Checking the $title group")
+                ensureRoom(title, existingId,
+                    onStatus = { progress(it) }
+                ) { result ->
+                    when (result) {
+                        is StorageResult.Success -> {
+                            if (category != null) rooms[category] = result.value
+                            else allBackupChatId = result.value
+                            completedSteps++
+                            persistLayout(snapshot())
+                            progress("$title group is ready")
+                            roomStep(index + 1)
+                        }
+                        is StorageResult.Failure ->
+                            fail("Could not set up the \"$title\" group: ${result.message}")
+                    }
+                }
+            }
+        }
+        roomStep(0)
     }
 
-    /** Verifies an existing room or creates a new private forum supergroup. */
+    private fun finishSetup(
+        result: StorageResult<StorageLayout>,
+        onProgress: (SetupProgress) -> Unit,
+        callback: (StorageResult<StorageLayout>) -> Unit
+    ) {
+        val waiters: List<(StorageResult<StorageLayout>) -> Unit>
+        synchronized(setupLock) {
+            setupRunning = false
+            waiters = setupWaiters.toList()
+            setupWaiters.clear()
+            setupProgressListeners.clear()
+        }
+        post(callback, result)
+        waiters.forEach { post(it, result) }
+    }
+
+    /** Telegram's real error text, with a plain explanation for flood waits. */
+    private fun friendlyError(raw: String): String = when {
+        raw.contains("FLOOD_WAIT", ignoreCase = true) ||
+            raw.contains("Too Many Requests", ignoreCase = true) ->
+            "Telegram asked to slow down (flood wait): $raw. " +
+                "Wait a little, then tap Retry. Groups and topics already " +
+                "created will be reused, not duplicated."
+        else -> raw
+    }
+
+    private fun isNotFound(error: String): Boolean =
+        error.contains("not found", ignoreCase = true) ||
+            error.contains("CHAT_NOT_FOUND", ignoreCase = true)
+
+    /**
+     * Indexes existing chats once per setup run (main chat list, most
+     * recent first) so a lost mapping adopts the exact-title TeleCloud
+     * groups instead of creating duplicates. Chats that cannot be loaded
+     * are skipped; a failure to load the list itself is reported, because
+     * creating blind could duplicate groups.
+     */
+    private fun loadChatIndex(callback: (StorageResult<List<TdApi.Chat>>) -> Unit) {
+        chatIndex?.let { callback(StorageResult.Success(it)); return }
+        send(TdApi.GetChats(TdApi.ChatListMain(), 100)) { result, error ->
+            val chats = result as? TdApi.Chats
+            if (chats == null) {
+                callback(
+                    StorageResult.Failure(
+                        "Could not check your existing Telegram chats before " +
+                            "creating groups: " + friendlyError(error ?: "unknown Telegram error")
+                    )
+                )
+                return@send
+            }
+            val found = mutableListOf<TdApi.Chat>()
+            val ids = chats.chatIds.toList()
+            var index = 0
+            lateinit var next: () -> Unit
+            next = {
+                if (index >= ids.size) {
+                    chatIndex = found
+                    callback(StorageResult.Success(found))
+                } else {
+                    val chatId = ids[index++]
+                    send(TdApi.GetChat(chatId)) { chatResult, _ ->
+                        (chatResult as? TdApi.Chat)?.let { found.add(it) }
+                        next()
+                    }
+                }
+            }
+            next()
+        }
+    }
+
+    /** Finds an existing non-channel supergroup with this exact title. */
+    private fun findRoomByTitle(
+        title: String,
+        callback: (StorageResult<Long?>) -> Unit
+    ) {
+        loadChatIndex { result ->
+            when (result) {
+                is StorageResult.Failure -> callback(StorageResult.Failure(result.message))
+                is StorageResult.Success -> {
+                    val match = result.value.firstOrNull { chat ->
+                        val type = chat.type as? TdApi.ChatTypeSupergroup
+                        chat.title == title && type != null && !type.isChannel
+                    }
+                    callback(StorageResult.Success(match?.id))
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies an existing group, adopts an exact-title group when the
+     * mapping is missing/lost, or creates a new private forum supergroup.
+     * A transient verification error (network, flood wait) is a Failure,
+     * never a reason to silently create a duplicate group.
+     */
     private fun ensureRoom(
         title: String,
         existingChatId: Long,
+        onStatus: (String) -> Unit = {},
         callback: (StorageResult<Long>) -> Unit
     ) {
-        if (existingChatId == 0L) { createRoom(title, callback); return }
+        fun adoptOrCreate() {
+            onStatus("Looking for an existing \"$title\" group in your Telegram")
+            findRoomByTitle(title) { result ->
+                when (result) {
+                    is StorageResult.Failure -> callback(StorageResult.Failure(result.message))
+                    is StorageResult.Success -> {
+                        val foundId = result.value
+                        if (foundId == null) {
+                            onStatus("Creating the $title group")
+                            createRoom(title, callback)
+                        } else {
+                            onStatus("Found your existing $title group, using it")
+                            val type = chatIndex?.firstOrNull { it.id == foundId }
+                                ?.type as? TdApi.ChatTypeSupergroup
+                            if (type == null) callback(StorageResult.Success(foundId))
+                            else ensureForumMode(type.supergroupId) { forumError ->
+                                if (forumError == null) callback(StorageResult.Success(foundId))
+                                else callback(StorageResult.Failure(friendlyError(forumError)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (existingChatId == 0L) { adoptOrCreate(); return }
         send(TdApi.GetChat(existingChatId)) { result, error ->
             val chat = result as? TdApi.Chat
             val type = chat?.type as? TdApi.ChatTypeSupergroup
             when {
-                error != null || chat == null || type == null || type.isChannel ->
-                    // Gone, or not a group we can use as a room: recreate.
-                    createRoom(title, callback)
-                else -> ensureForumMode(type.supergroupId) { forumError ->
-                    if (forumError == null) callback(StorageResult.Success(existingChatId))
-                    else callback(StorageResult.Failure(forumError))
+                chat != null && type != null && !type.isChannel ->
+                    ensureForumMode(type.supergroupId) { forumError ->
+                        if (forumError == null) callback(StorageResult.Success(existingChatId))
+                        else callback(StorageResult.Failure(friendlyError(forumError)))
+                    }
+                chat != null -> adoptOrCreate() // mapped chat is not a usable group
+                error != null && isNotFound(error) -> adoptOrCreate()
+                else -> callback(
+                    StorageResult.Failure(
+                        friendlyError(error ?: "Could not verify the $title group.")
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Ensures the default sector topics exist inside one group. Existing
+     * topics are matched by exact name and reused (so retry after a flood
+     * wait creates only what is missing); each new topic id is recorded in
+     * [sectorTopicIds] and reported via [onEachDone] for persistence.
+     */
+    private fun ensureSectorTopics(
+        roomKey: String,
+        roomTitle: String,
+        chatId: Long,
+        sectors: List<String>,
+        sectorTopicIds: MutableMap<String, Int>,
+        onEachDone: (String) -> Unit,
+        callback: (StorageResult<Unit>) -> Unit
+    ) {
+        if (chatId == 0L) {
+            callback(StorageResult.Failure("The $roomTitle group is missing."))
+            return
+        }
+        listTopics(chatId, "") { listed ->
+            when (listed) {
+                is StorageResult.Failure -> callback(
+                    StorageResult.Failure(
+                        "Could not check topics in $roomTitle: ${listed.message}"
+                    )
+                )
+                is StorageResult.Success -> {
+                    val existingByName = listed.value
+                        .filter { !it.isGeneral }
+                        .associateBy { it.name.lowercase() }
+                    var index = 0
+                    lateinit var next: () -> Unit
+                    next = {
+                        if (index >= sectors.size) {
+                            callback(StorageResult.Success(Unit))
+                        } else {
+                            val sector = sectors[index++]
+                            val key = StorageRouting.sectorKey(roomKey, sector)
+                            val existing = existingByName[sector.lowercase()]
+                            when {
+                                existing != null -> {
+                                    sectorTopicIds[key] = existing.forumTopicId
+                                    onEachDone(sector)
+                                    next()
+                                }
+                                (sectorTopicIds[key] ?: 0) != 0 &&
+                                    listed.value.any { it.forumTopicId == sectorTopicIds[key] } -> {
+                                    onEachDone(sector)
+                                    next()
+                                }
+                                else -> createTopicInRoom(chatId, sector, null) { created ->
+                                    when (created) {
+                                        is StorageResult.Success -> {
+                                            sectorTopicIds[key] = created.value
+                                            onEachDone(sector)
+                                            // Small pause between creations so
+                                            // Telegram flood limits are less
+                                            // likely to stop setup halfway.
+                                            mainHandler.postDelayed({ next() }, 300L)
+                                        }
+                                        is StorageResult.Failure -> callback(
+                                            StorageResult.Failure(
+                                                "Could not create topic \"$sector\" " +
+                                                    "in $roomTitle: ${created.message}"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    next()
                 }
+            }
+        }
+    }
+
+    /** Topic list of one group (first 100; sector/folder names searched). */
+    private fun listTopics(
+        chatId: Long,
+        query: String,
+        callback: (StorageResult<List<TdApi.ForumTopicInfo>>) -> Unit
+    ) {
+        val get = TdApi.GetForumTopics().apply {
+            this.chatId = chatId
+            this.query = query
+            offsetDate = 0
+            offsetMessageId = 0L
+            offsetForumTopicId = 0
+            limit = 100
+        }
+        send(get) { result, error ->
+            val topics = result as? TdApi.ForumTopics
+            if (topics == null) {
+                callback(
+                    StorageResult.Failure(
+                        friendlyError(error ?: "Telegram did not return the topic list.")
+                    )
+                )
+            } else {
+                callback(StorageResult.Success(topics.topics.map { it.info }))
+            }
+        }
+    }
+
+    /** Creates one forum topic; Success carries the new topic id. */
+    private fun createTopicInRoom(
+        chatId: Long,
+        name: String,
+        category: StorageCategory?,
+        callback: (StorageResult<Int>) -> Unit
+    ) {
+        val create = TdApi.CreateForumTopic().apply {
+            this.chatId = chatId
+            this.name = name
+            isNameImplicit = false
+            icon = TdApi.ForumTopicIcon().apply {
+                color = category?.topicIconColor ?: 0x6FB9F0
+                customEmojiId = 0L
+            }
+        }
+        send(create) { result, error ->
+            val info = result as? TdApi.ForumTopicInfo
+            if (info != null && info.forumTopicId != 0) {
+                callback(StorageResult.Success(info.forumTopicId))
+            } else {
+                callback(
+                    StorageResult.Failure(
+                        friendlyError(error ?: "Telegram did not return the topic.")
+                    )
+                )
             }
         }
     }
@@ -392,7 +936,9 @@ class TelegramStorage(
             when {
                 chat != null -> callback(StorageResult.Success(chat.id))
                 else -> callback(
-                    StorageResult.Failure(error ?: "Telegram did not return the new group.")
+                    StorageResult.Failure(
+                        friendlyError(error ?: "Telegram did not return the new group.")
+                    )
                 )
             }
         }
@@ -533,7 +1079,7 @@ class TelegramStorage(
      * folders). An existing mapping is verified against the room's topic
      * list; a deleted topic is recreated. If the category changed since
      * the mapping was made, a new topic is created in the new room and
-     * the mapping moves — files already in the old topic stay there
+     * the mapping moves - files already in the old topic stay there
      * (Telegram has no topic move), which the caller should surface.
      */
     fun ensureFolderTopic(
@@ -549,12 +1095,20 @@ class TelegramStorage(
         }
         val roomChatId = layout().roomChatIds[category] ?: 0L
         if (roomChatId == 0L) {
-            post(
-                callback,
-                StorageResult.Failure(
-                    "TeleCloud storage is not set up yet. Run storage setup first."
-                )
-            )
+            // Self-heal: creating a folder topic first creates the groups.
+            ensureStorage { ensured ->
+                val readyRoom = (when (ensured) {
+                    is StorageResult.Success -> ensured.value
+                    is StorageResult.Failure -> ensured.partial
+                })?.roomChatIds?.get(category) ?: 0L
+                if (readyRoom != 0L) {
+                    ensureFolderTopic(folderKey, folderName, category, callback)
+                } else {
+                    val reason = (ensured as? StorageResult.Failure)?.message
+                        ?: "TeleCloud storage is not set up yet."
+                    post(callback, StorageResult.Failure(reason))
+                }
+            }
             return
         }
         val existing = folderMapping(folderKey)
@@ -600,31 +1154,36 @@ class TelegramStorage(
         roomChatId: Long,
         callback: (StorageResult<FolderTopicMapping>) -> Unit
     ) {
-        val create = TdApi.CreateForumTopic().apply {
-            chatId = roomChatId
-            this.name = name
-            isNameImplicit = false
-            icon = TdApi.ForumTopicIcon().apply {
-                color = category.topicIconColor
-                customEmojiId = 0L
-            }
-        }
-        send(create) { result, error ->
-            val info = result as? TdApi.ForumTopicInfo
-            if (info != null && info.forumTopicId != 0) {
+        // Adopt an existing exact-name topic in this group first (mapping
+        // lost, or a previous create succeeded before the app died), so a
+        // folder never gets duplicate topics on retry.
+        listTopics(roomChatId, name) { listed ->
+            val adopted = (listed as? StorageResult.Success)?.value
+                ?.firstOrNull { !it.isGeneral && it.name.equals(name, ignoreCase = true) }
+            if (adopted != null) {
                 val mapping = FolderTopicMapping(
-                    folderKey, name, category, roomChatId, info.forumTopicId
+                    folderKey, name, category, roomChatId, adopted.forumTopicId
                 )
                 persistFolderMapping(mapping)
                 post(callback, StorageResult.Success(mapping))
-            } else {
-                post(
-                    callback,
-                    StorageResult.Failure(
-                        "Could not create folder topic \"$name\": " +
-                            (error ?: "Telegram did not return the topic.")
+                return@listTopics
+            }
+            createTopicInRoom(roomChatId, name, category) { created ->
+                when (created) {
+                    is StorageResult.Success -> {
+                        val mapping = FolderTopicMapping(
+                            folderKey, name, category, roomChatId, created.value
+                        )
+                        persistFolderMapping(mapping)
+                        post(callback, StorageResult.Success(mapping))
+                    }
+                    is StorageResult.Failure -> post(
+                        callback,
+                        StorageResult.Failure(
+                            "Could not create folder topic \"$name\": ${created.message}"
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -652,8 +1211,11 @@ class TelegramStorage(
     }
 
     /**
-     * Manual upload with auto-sort: each file goes to the room matching
-     * its type (General topic), as a document. Sequential queue with
+     * Manual upload with auto-sort: each file goes to the separate group
+     * matching its type, into that group's default category topic, for
+     * example the "Photos" topic in the Photos group (the
+     * General topic only if setup has not created sector topics yet), as
+     * a document. Sequential queue with
      * per-file progress. Requires ensureStorage to have succeeded.
      */
     fun uploadAutoSorted(
@@ -663,13 +1225,17 @@ class TelegramStorage(
         onProgress: (UploadProgress) -> Unit = {},
         onComplete: (uploaded: List<UploadedFile>, failed: List<Pair<String, String>>) -> Unit
     ) {
-        val rooms = layout().roomChatIds
+        val current = layout()
+        val rooms = current.roomChatIds
         uploadQueue(
             items = items,
             targetFor = { item ->
                 val category = classify(item.fileName, item.mimeType)
                 val chatId = rooms[category] ?: 0L
-                if (chatId == 0L) null else Triple(chatId, null, category)
+                val topicId = current.sectorTopicId(
+                    category.name, StorageRouting.defaultSectorFor(category.name)
+                )
+                if (chatId == 0L) null else Triple(chatId, topicId, category)
             },
             missingTargetMessage = "TeleCloud storage is not set up yet.",
             deleteSourcesAfterUpload = deleteSourcesAfterUpload,
@@ -714,7 +1280,10 @@ class TelegramStorage(
         }
     }
 
-    /** Auto-backup upload into the All Backup room (General topic). */
+    /**
+     * Auto-backup upload into the All Backup group, into its
+     * "All Backup" topic (General only if topics are not created yet).
+     */
     fun uploadToAllBackup(
         items: List<UploadItem>,
         deleteSourcesAfterUpload: Boolean = false,
@@ -722,10 +1291,14 @@ class TelegramStorage(
         onProgress: (UploadProgress) -> Unit = {},
         onComplete: (uploaded: List<UploadedFile>, failed: List<Pair<String, String>>) -> Unit
     ) {
-        val chatId = layout().allBackupChatId
+        val current = layout()
+        val chatId = current.allBackupChatId
+        val topicId = current.sectorTopicId(
+            StorageRouting.ALL_BACKUP_KEY, StorageRouting.defaultSectorFor(StorageRouting.ALL_BACKUP_KEY)
+        )
         uploadQueue(
             items = items,
-            targetFor = { if (chatId == 0L) null else Triple(chatId, null, null) },
+            targetFor = { if (chatId == 0L) null else Triple(chatId, topicId, null) },
             missingTargetMessage = "All Backup is not set up yet.",
             deleteSourcesAfterUpload = deleteSourcesAfterUpload,
             waitForUploadComplete = waitForUploadComplete,
@@ -819,7 +1392,7 @@ class TelegramStorage(
     }
 
     /**
-     * Sends one file as a document (InputMessageDocument — Telegram does
+     * Sends one file as a document (InputMessageDocument - Telegram does
      * not transcode documents, so photos/videos keep original quality).
      * Success means: with [waitForUploadComplete], TDLib reported the
      * upload finished; without it, Telegram accepted the message and
@@ -892,7 +1465,7 @@ class TelegramStorage(
                     }
                     // Otherwise UpdateFile completion finishes it. If the
                     // send later fails, TDLib reports it via
-                    // UpdateMessageSendFailed — handled below.
+                    // UpdateMessageSendFailed - handled below.
                     watchSendFailure(message.id) { reason ->
                         finish(StorageResult.Failure(reason))
                     }
@@ -1082,7 +1655,7 @@ class TelegramStorage(
      * Saved Messages listing); a single topic uses SearchChatMessages
      * with a MessageTopicForum filter, because GetChatHistory has no
      * topic parameter. Non-file messages are skipped, so a page can
-     * contain fewer files than [limit] while more history exists —
+     * contain fewer files than [limit] while more history exists -
      * [StorageFilePage.canLoadMore] reflects the raw history, honestly.
      */
     fun listChatFiles(

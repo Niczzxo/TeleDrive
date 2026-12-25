@@ -7,6 +7,12 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,14 +35,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -59,7 +68,8 @@ data class TeleCloudFolder(
     val starred: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = 0L,
-    val telegramChatId: Long? = null
+    val telegramChatId: Long? = null,
+    val category: String = "mixed"
 )
 
 private val FolderPalette = listOf(
@@ -86,7 +96,8 @@ class CloudFolderStore(context: Context) {
                     starred = item.optBoolean("starred", false),
                     createdAt = item.optLong("createdAt", 0L),
                     lastOpenedAt = item.optLong("lastOpenedAt", 0L),
-                    telegramChatId = item.optLong("telegramChatId", 0L).takeIf { it != 0L }
+                    telegramChatId = item.optLong("telegramChatId", 0L).takeIf { it != 0L },
+                    category = item.optString("category", "mixed")
                 )
             }
         } catch (_: Exception) {
@@ -107,6 +118,7 @@ class CloudFolderStore(context: Context) {
                     .put("createdAt", folder.createdAt)
                     .put("lastOpenedAt", folder.lastOpenedAt)
                     .put("telegramChatId", folder.telegramChatId ?: 0L)
+                    .put("category", folder.category)
             )
         }
         prefs.edit().putString("folders", array.toString()).apply()
@@ -124,10 +136,11 @@ fun CloudFoldersScreen(
     onOpenLibrary: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onSearch: () -> Unit,
-    onUpload: () -> Unit,
+    onUpload: (TeleCloudFolder?) -> Unit,
     onOpenOverview: () -> Unit,
     onRefresh: () -> Unit = {},
-    vaultOpenSignal: Int = 0
+    vaultOpenSignal: Int = 0,
+    onVaultClosed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val store = remember { CloudFolderStore(context) }
@@ -137,11 +150,19 @@ fun CloudFoldersScreen(
     var editing by remember { mutableStateOf<TeleCloudFolder?>(null) }
     var deleting by remember { mutableStateOf<TeleCloudFolder?>(null) }
     var moving by remember { mutableStateOf<TeleCloudFolder?>(null) }
-    var vaultUnlocked by remember { mutableStateOf(false) }
-    var showVaultPin by remember { mutableStateOf(false) }
+    // 0 closed, 1 first-opening intro, 2 PIN pad, 3 open. One stage at a
+    // time, so repeat taps cannot double-open or flicker the vault.
+    var vaultStage by remember { mutableIntStateOf(0) }
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    fun openVault() {
+        if (vaultStage != 0) return
+        val introSeen = context.getSharedPreferences("telecloud_vault", Context.MODE_PRIVATE)
+            .getBoolean("intro_seen", false)
+        vaultStage = if (!introSeen && animationsEnabled) 1 else 2
+    }
 
     LaunchedEffect(vaultOpenSignal) {
-        if (vaultOpenSignal > 0) showVaultPin = true
+        if (vaultOpenSignal > 0) openVault()
     }
 
     fun update(next: List<TeleCloudFolder>) {
@@ -171,8 +192,8 @@ fun CloudFoldersScreen(
         currentParentId = folder.id
     }
 
-    if (vaultUnlocked) {
-        VaultScreen(onClose = { vaultUnlocked = false })
+    if (vaultStage == 3) {
+        VaultScreen(onClose = { vaultStage = 0; onVaultClosed() })
         return
     }
 
@@ -276,7 +297,7 @@ fun CloudFoldersScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(
                                 Modifier.weight(1f).height(50.dp).clip(CircleShape).background(TcCard)
-                                    .pressScaleClick(onClick = onUpload),
+                                    .pressScaleClick(onClick = { onUpload(currentFolder) }),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -286,7 +307,7 @@ fun CloudFoldersScreen(
                                 }
                             }
                             Box(
-                                Modifier.weight(0.85f).height(50.dp).clip(CircleShape)
+                                Modifier.weight(1f).height(50.dp).clip(CircleShape)
                                     .background(TcDarkPill)
                                     .pressScaleClick(onClick = { showCreate = true }),
                                 contentAlignment = Alignment.Center
@@ -477,7 +498,7 @@ fun CloudFoldersScreen(
             item {
                 Spacer(Modifier.height(16.dp))
                 // Private Vault card
-                WhiteCard(Modifier.fillMaxWidth(), onClick = { showVaultPin = true }) {
+                WhiteCard(Modifier.fillMaxWidth(), onClick = { openVault() }) {
                     Row(
                         Modifier.fillMaxWidth().padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -525,8 +546,6 @@ fun CloudFoldersScreen(
                         }
                     }
                 }
-                SectionLabel("Auto-sync")
-                AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
                 SectionLabel("On this device")
                 DeviceCountChips(rootUri = rootUri, onChooseFolder = onChooseLocalFolder)
                 Spacer(Modifier.height(16.dp))
@@ -544,18 +563,32 @@ fun CloudFoldersScreen(
                         color = TcInk
                     )
                 }
+                SectionLabel("Auto-sync")
+                AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
             }
         }
     }
 
-    if (showVaultPin) {
-        VaultPinDialog(
-            onDismiss = { showVaultPin = false },
-            onUnlocked = {
-                showVaultPin = false
-                vaultUnlocked = true
+    if (vaultStage == 1 || vaultStage == 2) {
+        // One dialog for intro and PIN: switching content inside it avoids
+        // the close-and-reopen flicker of two separate dialogs.
+        Dialog(
+            onDismissRequest = { vaultStage = 0; onVaultClosed() },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            if (vaultStage == 1) {
+                VaultIntro(onDone = {
+                    context.getSharedPreferences("telecloud_vault", Context.MODE_PRIVATE)
+                        .edit().putBoolean("intro_seen", true).apply()
+                    vaultStage = 2
+                })
+            } else {
+                VaultPinPad(
+                    onCancel = { vaultStage = 0; onVaultClosed() },
+                    onUnlocked = { vaultStage = 3 }
+                )
             }
-        )
+        }
     }
 
     if (showCreate) {
@@ -564,17 +597,34 @@ fun CloudFoldersScreen(
             initialName = "",
             initialColor = FolderPalette[folders.size % FolderPalette.size],
             confirmLabel = "Create",
+            showTypePicker = true,
             onDismiss = { showCreate = false },
-            onConfirm = { name, color ->
-                update(
-                    folders + TeleCloudFolder(
-                        id = UUID.randomUUID().toString(),
-                        name = name,
-                        colorArgb = color,
-                        parentId = currentParentId
-                    )
+            onConfirm = { name, color, type ->
+                val folder = TeleCloudFolder(
+                    id = UUID.randomUUID().toString(),
+                    name = name,
+                    colorArgb = color,
+                    parentId = currentParentId,
+                    category = type
                 )
+                update(folders + folder)
                 showCreate = false
+                if (telegramConnected) {
+                    // Each folder becomes its own topic inside its
+                    // matching category group.
+                    TelegramStorage.get(context).ensureFolderTopic(
+                        folder.id, folder.name,
+                        StorageRouting.categoryForFolderType(type)
+                    ) { result ->
+                        val text = when (result) {
+                            is StorageResult.Success ->
+                                "Topic created for ${folder.name} in its TeleCloud group."
+                            is StorageResult.Failure ->
+                                "Folder saved. Topic not created yet: ${result.message}"
+                        }
+                        Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         )
     }
@@ -586,7 +636,7 @@ fun CloudFoldersScreen(
             initialColor = folder.colorArgb,
             confirmLabel = "Save",
             onDismiss = { editing = null },
-            onConfirm = { name, color ->
+            onConfirm = { name, color, _ ->
                 update(folders.map { if (it.id == folder.id) it.copy(name = name, colorArgb = color) else it })
                 editing = null
             }
@@ -768,10 +818,16 @@ private fun FolderCard(
             .pressScaleClick(onClick = onOpen).padding(14.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                Icons.Default.Folder, null, tint = Color(folder.colorArgb),
-                modifier = Modifier.size(40.dp)
-            )
+            Box(
+                Modifier.size(46.dp).clip(RoundedCornerShape(15.dp))
+                    .background(Color(folder.colorArgb).copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Folder, null, tint = Color(folder.colorArgb),
+                    modifier = Modifier.size(28.dp)
+                )
+            }
             Spacer(Modifier.weight(1f))
             if (folder.starred) {
                 Icon(Icons.Default.Star, "Starred", tint = TcFolderYellow, modifier = Modifier.size(19.dp))
@@ -806,11 +862,13 @@ private fun FolderEditDialog(
     initialName: String,
     initialColor: Long,
     confirmLabel: String,
+    showTypePicker: Boolean = false,
     onDismiss: () -> Unit,
-    onConfirm: (String, Long) -> Unit
+    onConfirm: (String, Long, String) -> Unit
 ) {
     var name by remember { mutableStateOf(initialName) }
     var color by remember { mutableStateOf(initialColor) }
+    var type by remember { mutableStateOf("mixed") }
     AlertDialog(
         shape = RoundedCornerShape(28.dp), containerColor = TcCard,
         onDismissRequest = onDismiss,
@@ -825,6 +883,35 @@ private fun FolderEditDialog(
                     label = { Text("Folder name") },
                     placeholder = { Text("e.g. Photos, Documents") }
                 )
+                if (showTypePicker) {
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "Folder type (its topic goes in that group)",
+                        fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "photos" to "Photos", "videos" to "Videos",
+                            "audio" to "Audio", "documents" to "Docs",
+                            "mixed" to "Mixed"
+                        ).forEach { (value, label) ->
+                            val selected = type == value
+                            Box(
+                                Modifier.clip(CircleShape)
+                                    .background(if (selected) TcInk else TcPale)
+                                    .clickable { type = value }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    label, fontSize = 12.sp,
+                                    color = if (selected) Color.White else TcInk,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(16.dp))
                 Text("Colour", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Spacer(Modifier.height(10.dp))
@@ -849,7 +936,7 @@ private fun FolderEditDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(name.trim(), color) },
+                onClick = { onConfirm(name.trim(), color, type) },
                 enabled = name.isNotBlank()
             ) { Text(confirmLabel) }
         },
@@ -865,81 +952,302 @@ private fun vaultPinHash(pin: String, salt: String): String {
         .joinToString("") { "%02x".format(it) }
 }
 
+/** First-opening vault intro on a solid background, as in the UI file:
+ *  shield stage with pulse rings, staggered pills, title, tap to continue.
+ *  Copy stays honest: files are PIN-private on this device, not encrypted. */
 @Composable
-private fun VaultPinDialog(onDismiss: () -> Unit, onUnlocked: () -> Unit) {
+private fun VaultIntro(onDone: () -> Unit) {
+    var step by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        // UI file timing: pills at 1.08/1.22/1.36s, title 1.52s, sub 1.64s,
+        // hint 2.05s, auto-continue at 2.9s.
+        delay(1080); step = 1
+        delay(140); step = 2
+        delay(140); step = 3
+        delay(160); step = 4
+        delay(120); step = 5
+        delay(410); step = 6
+        delay(850); onDone()
+    }
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFFEDF1F5))
+            .clickable { onDone() }
+            .padding(horizontal = 30.dp, vertical = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(Modifier.size(172.dp), contentAlignment = Alignment.Center) {
+            val ring by animateFloatAsState(
+                if (step >= 1) 1.3f else 0.94f, tween(1500), label = "vaultRing"
+            )
+            Box(
+                Modifier.size(158.dp).graphicsLayer { scaleX = ring; scaleY = ring }
+                    .border(2.dp, TcGreen.copy(alpha = if (step >= 1) 0f else 0.4f), CircleShape)
+            )
+            Box(
+                Modifier.size(158.dp).clip(CircleShape).background(TcCard)
+                    .border(2.dp, Color(0xFFB9C4D0), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Shield, null, tint = TcInk, modifier = Modifier.size(86.dp))
+            }
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 10.dp)
+                    .size(44.dp).clip(CircleShape).background(TcGreen),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(21.dp)) }
+        }
+        Spacer(Modifier.height(22.dp))
+        listOf("PIN protected", "Kept privately on this device", "Only you can open it")
+            .forEachIndexed { index, label ->
+                AnimatedVisibility(visible = step > index, enter = fadeIn(tween(420))) {
+                    Row(
+                        Modifier.clip(CircleShape).background(TcCard)
+                            .padding(start = 12.dp, end = 22.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(27.dp).clip(CircleShape).background(TcGreen),
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(15.dp)) }
+                        Spacer(Modifier.width(9.dp))
+                        Text(label, fontSize = 16.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        AnimatedVisibility(visible = step >= 4, enter = fadeIn(tween(420))) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Private Vault", fontSize = 40.sp, fontWeight = FontWeight.Medium, color = TcInk)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Kept privately on this device, only your PIN opens it. Never stored on our servers.",
+                    color = TcMuted, fontSize = 16.sp, lineHeight = 23.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
+        }
+        Spacer(Modifier.height(28.dp))
+        AnimatedVisibility(visible = step >= 6, enter = fadeIn(tween(400))) {
+            Text("Tap to continue", color = TcMuted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/** PIN pad as in the UI file: perfect 66dp circles, 0 in the middle column,
+ *  dots, then a green open-lock ring for 580ms before the vault opens. */
+@Composable
+private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("telecloud_vault", Context.MODE_PRIVATE) }
     val hasPin = remember { prefs.contains("pin_hash") }
+    val knownLength = remember { prefs.getInt("pin_length", 0) }
+    val animationsEnabled = LocalTcAnimationsEnabled.current
     var pin by remember { mutableStateOf("") }
-    var confirmPin by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var firstPin by remember { mutableStateOf<String?>(null) }
+    var status by remember {
+        mutableStateOf(
+            if (hasPin) "Enter your PIN to open the vault"
+            else "Choose a 4-digit PIN for your vault"
+        )
+    }
+    var unlocking by remember { mutableStateOf(false) }
 
-    AlertDialog(
-        shape = RoundedCornerShape(28.dp), containerColor = TcCard,
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Default.Lock, null, tint = TcInk, modifier = Modifier.size(36.dp)) },
-        title = { Text(if (hasPin) "Unlock Private Vault" else "Set a Vault PIN") },
-        text = {
-            Column {
-                Text(
-                    if (hasPin) "Enter your PIN. Vault files stay in TeleCloud's private storage on this device."
-                    else "Choose a PIN for your vault. Files you add are kept in TeleCloud's private storage on this device, behind this PIN.",
-                    color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
-                )
-                Spacer(Modifier.height(14.dp))
-                OutlinedTextField(
-                    value = pin,
-                    onValueChange = { pin = it.filter(Char::isDigit).take(8); error = null },
-                    modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("PIN") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
-                    )
-                )
-                if (!hasPin) {
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = confirmPin,
-                        onValueChange = { confirmPin = it.filter(Char::isDigit).take(8); error = null },
-                        modifier = Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("Confirm PIN") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+    fun finishUnlock() {
+        unlocking = true
+        status = "Unlocked"
+        scope.launch {
+            delay(if (animationsEnabled) 640 else 60)
+            onUnlocked()
+        }
+    }
+
+    fun checkPin(value: String) {
+        if (unlocking) return
+        if (!hasPin) {
+            val first = firstPin
+            if (first == null) {
+                firstPin = value; pin = ""
+                status = "Enter the PIN again to confirm"
+            } else if (first == value) {
+                val salt = UUID.randomUUID().toString()
+                prefs.edit()
+                    .putString("pin_salt", salt)
+                    .putString("pin_hash", vaultPinHash(value, salt))
+                    .putInt("pin_length", value.length)
+                    .apply()
+                finishUnlock()
+            } else {
+                firstPin = null; pin = ""
+                status = "PINs do not match. Choose a 4-digit PIN"
+            }
+            return
+        }
+        val salt = prefs.getString("pin_salt", "").orEmpty()
+        if (vaultPinHash(value, salt) == prefs.getString("pin_hash", "")) {
+            finishUnlock()
+        } else {
+            pin = ""
+            status = "Wrong PIN. Try again"
+        }
+    }
+
+    fun press(digit: String) {
+        if (unlocking) return
+        if (digit == "back") {
+            pin = pin.dropLast(1)
+            return
+        }
+        val maxLength = when {
+            !hasPin -> 4
+            knownLength > 0 -> knownLength
+            else -> 8
+        }
+        if (pin.length >= maxLength) return
+        pin += digit
+        // Auto-check at the known length (4 for new PINs, as in the UI file);
+        // legacy longer PINs check on each digit from 4 up.
+        if (pin.length == maxLength || (hasPin && knownLength == 0 && pin.length >= 4 &&
+                vaultPinHash(pin, prefs.getString("pin_salt", "").orEmpty()) ==
+                prefs.getString("pin_hash", ""))
+        ) {
+            checkPin(pin)
+        }
+    }
+
+    val lockBg by animateColorAsState(
+        if (unlocking) TcGreen else TcDarkCard,
+        tween(if (animationsEnabled) 380 else 0), label = "vaultLockBg"
+    )
+    val ringScale by animateFloatAsState(
+        if (unlocking) 1.22f else 0.92f,
+        tween(if (animationsEnabled) 580 else 0), label = "vaultLockRing"
+    )
+
+    AnimatedVisibility(
+        visible = true,
+        enter = if (animationsEnabled) {
+            slideInVertically(tween(520)) { it / 3 } + fadeIn(tween(320))
+        } else fadeIn(tween(0))
+    ) {
+        Column(
+            Modifier.fillMaxSize().background(Color(0xFFEDF1F5))
+                .padding(horizontal = 24.dp, vertical = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(78.dp)
+                        .graphicsLayer { scaleX = ringScale; scaleY = ringScale }
+                        .border(
+                            2.dp,
+                            TcGreen.copy(alpha = if (unlocking) 0.55f else 0f),
+                            RoundedCornerShape(27.dp)
                         )
+                )
+                Box(
+                    Modifier.size(64.dp).clip(RoundedCornerShape(21.dp)).background(lockBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        if (unlocking) Icons.Default.LockOpen else Icons.Default.Lock,
+                        null, tint = Color.White, modifier = Modifier.size(30.dp)
                     )
-                }
-                error?.let {
-                    Spacer(Modifier.height(8.dp))
-                    Text(it, color = Color(0xFFB3261E), fontSize = 13.sp)
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                if (pin.length < 4) {
-                    error = "Use at least 4 digits."
-                } else if (!hasPin) {
-                    if (pin != confirmPin) {
-                        error = "PINs do not match."
-                    } else {
-                        val salt = UUID.randomUUID().toString()
-                        prefs.edit()
-                            .putString("pin_salt", salt)
-                            .putString("pin_hash", vaultPinHash(pin, salt))
-                            .apply()
-                        onUnlocked()
-                    }
-                } else {
-                    val salt = prefs.getString("pin_salt", "").orEmpty()
-                    if (vaultPinHash(pin, salt) == prefs.getString("pin_hash", "")) onUnlocked()
-                    else error = "Wrong PIN. Try again."
+            Spacer(Modifier.height(16.dp))
+            Text("Private Vault", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = TcInk)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                status,
+                color = if (unlocking) Color(0xFF0D7A4B) else TcMuted,
+                fontSize = 14.sp,
+                fontWeight = if (unlocking) FontWeight.Bold else FontWeight.Normal,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Text(
+                "Vault files stay in TeleCloud private storage on this device.",
+                color = TcMuted, fontSize = 12.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Spacer(Modifier.height(20.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                val dots = maxOf(4, pin.length)
+                repeat(dots) { index ->
+                    val full = index < pin.length
+                    Box(
+                        Modifier.size(15.dp).clip(CircleShape)
+                            .background(
+                                when {
+                                    full && unlocking -> TcGreen
+                                    full -> TcInk
+                                    else -> Color.Transparent
+                                }
+                            )
+                            .border(
+                                2.dp,
+                                if (full) Color.Transparent else Color(0xFF9FB0C2),
+                                CircleShape
+                            )
+                    )
                 }
-            }) { Text(if (hasPin) "Unlock" else "Set PIN") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+            }
+            Spacer(Modifier.height(22.dp))
+            val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "back")
+            keys.chunked(3).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    row.forEach { key ->
+                        if (key.isEmpty()) {
+                            Spacer(Modifier.size(66.dp))
+                        } else {
+                            Box(
+                                Modifier.size(66.dp).clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.65f))
+                                    .border(1.dp, Color(0xFFD5DDE6), CircleShape)
+                                    .pressScaleClick(enabled = !unlocking, onClick = { press(key) }),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (key == "back") {
+                                    Icon(
+                                        Icons.Default.Backspace, "Delete digit",
+                                        tint = TcInk, modifier = Modifier.size(24.dp)
+                                    )
+                                } else {
+                                    Text(key, fontSize = 23.sp, fontWeight = FontWeight.SemiBold, color = TcInk)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+            if (hasPin && knownLength == 0 && pin.length >= 4 && !unlocking) {
+                TextButton(onClick = { checkPin(pin) }) { Text("Unlock") }
+            }
+            TextButton(onClick = onCancel, enabled = !unlocking) { Text("Cancel") }
+        }
+    }
+}
+
+/** Fade-up stagger after unlock (UI file: 420ms, delays 170/240/310/360ms). */
+@Composable
+private fun VaultStagger(index: Int, content: @Composable () -> Unit) {
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    var shown by remember { mutableStateOf(!animationsEnabled) }
+    LaunchedEffect(Unit) {
+        if (animationsEnabled) {
+            delay(when (index) { 0 -> 170L; 1 -> 240L; 2 -> 310L; else -> 360L })
+            shown = true
+        }
+    }
+    val alpha by animateFloatAsState(
+        if (shown) 1f else 0f, tween(if (animationsEnabled) 420 else 0), label = "vaultStagger"
     )
+    Box(Modifier.graphicsLayer { this.alpha = alpha; translationY = (1f - alpha) * 24f }) {
+        content()
+    }
 }
 
 @Composable
@@ -998,15 +1306,43 @@ private fun VaultScreen(onClose: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(8.dp).clip(CircleShape).background(TcGreen))
                     Spacer(Modifier.width(6.dp))
-                    Text("PIN protected · on this device", color = TcMuted, fontSize = 13.sp)
+                    Text("Unlocked · PIN protected on this device", color = TcMuted, fontSize = 13.sp)
                 }
             }
-            BlackCircleButton(Icons.Default.Add, "Add files", { addPicker.launch(arrayOf("*/*")) })
+            BlackCircleButton(Icons.Default.Lock, "Lock now", onClose)
         }
+        // Equal Add / Lock now pills, as in the UI file
+        Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+            Box(
+                Modifier.weight(1f).height(52.dp).clip(CircleShape).background(TcInk)
+                    .pressScaleClick(onClick = { addPicker.launch(arrayOf("*/*")) }),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Add, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add to vault", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Box(
+                Modifier.weight(1f).height(52.dp).clip(CircleShape).background(TcCard)
+                    .border(1.5.dp, Color(0xFFD5DDE6), CircleShape)
+                    .pressScaleClick(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Lock, null, tint = TcInk, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Lock now", color = TcInk, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        SectionLabel("Vault files · ${files.size}")
         if (files.isEmpty()) {
             EmptyState(
                 Icons.Default.Lock, "Your vault is empty",
-                "Add files and they will be kept in TeleCloud's private storage behind your PIN."
+                "Add files and only your PIN opens them."
             )
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Button(
@@ -1016,7 +1352,12 @@ private fun VaultScreen(onClose: () -> Unit) {
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                items(files.sortedBy { it.name.lowercase() }, key = { it.absolutePath }) { file ->
+                items(
+                    files.sortedBy { it.name.lowercase() },
+                    key = { it.absolutePath }
+                ) { file ->
+                    val position = files.sortedBy { it.name.lowercase() }.indexOf(file)
+                    VaultStagger(position) {
                     WhiteCard(Modifier.fillMaxWidth(), onClick = {
                         try {
                             val uri = FileProvider.getUriForFile(
@@ -1045,6 +1386,17 @@ private fun VaultScreen(onClose: () -> Unit) {
                                 Icon(Icons.Default.DeleteOutline, "Remove from vault", tint = Color(0xFFB3261E))
                             }
                         }
+                    }
+                    }
+                }
+                item {
+                    Row(Modifier.padding(top = 14.dp)) {
+                        Icon(Icons.Default.Lock, null, tint = TcMuted, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "Vault files stay in TeleCloud private storage on this device. Only your PIN opens them.",
+                            color = TcMuted, fontSize = 14.sp, lineHeight = 20.sp
+                        )
                     }
                 }
             }

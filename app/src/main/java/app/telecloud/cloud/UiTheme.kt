@@ -1,23 +1,33 @@
 package app.telecloud.cloud
 
+import android.graphics.BlurMaskFilter
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.animateColor
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,72 +36,261 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Backspace
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlin.math.min
 
-/** TeleCloud shared look, sampled from the reference videos (clean-room):
- *  blue-grey gradient with a soft top glow, near-white 24-28dp cards,
- *  black pills/circles, normal sans headings. */
-val TcInk = Color(0xFF12171B)          // black pill / selected chip / icon circle
-val TcMuted = Color(0xFF656C72)        // secondary text
-val TcBlue = Color(0xFF5A8DFF)         // single accent blue everywhere
-val TcGreen = Color(0xFF1F9D55)        // checks / connected dot
-val TcCard = Color(0xFFFCFEFB)         // card / pill white
-val TcDarkCard = Color(0xFF20252B)     // dark connect / summary cards
-val TcDarkPill = Color(0xFF3D4248)     // secondary pill on a dark card
-val TcSkeleton = Color(0xFFE7ECF0)     // skeleton bars / placeholder tiles
-val TcPale = Color(0xFFF3F7FA)         // pale inset tiles
-val TcSegmentTrack = Color(0xFFECF0F3) // segmented-control track
-val TcFolderYellow = Color(0xFFF3B539) // permission-primer folder
-val TcNowPlaying = Color(0xFF090F1B)   // now-playing background
-val TcMiniPlayer = Color(0xFF00124D)   // mini-player navy
-val TcPauseBlue = TcBlue               // now-playing pause circle
+/**
+ * TeleCloud design system: Glass + Neumorphism, matched to the TeleCloud
+ * UI file (final cascade values). Frosted translucent surfaces over a
+ * colour-glow gradient, soft dual shadows (light top-left, dark
+ * bottom-right), pressed states sink into an inset well.
+ *
+ * Light theme: black pill / white text. Dark theme: white pill / black
+ * text. Provide [LocalTcDarkTheme] at the app root to switch every
+ * component in this file; the default is light, so existing screens are
+ * unchanged until the coordinator wires a dark flag.
+ *
+ * Note on blur: Compose has no cheap backdrop blur for in-flow cards, and
+ * the UI file itself drops backdrop-filter on repeated rows/cards for
+ * scroll performance (only floating layers keep it). These surfaces use
+ * the same translucent gradient fills, hairline borders and dual shadows,
+ * which read as frosted glass over the glow background without a blur
+ * layer per card.
+ */
+
+// ---------------------------------------------------------------- tokens
+
+val TcInk = Color(0xFF12171B)            // black pill / selected chip / icon circle
+val TcMuted = Color(0xFF3F4A57)          // secondary text (light, contrast pass)
+val TcFaint = Color(0xFF4E5A68)          // placeholder / faint text (light)
+val TcBlue = Color(0xFF5A8DFF)           // single accent blue everywhere
+val TcSky = Color(0xFF2F9BE8)
+val TcGreen = Color(0xFF1F9D55)          // checks / connected dot
+val TcRed = Color(0xFFD64545)
+val TcCard = Color(0xFFFCFEFB)           // card / pill white
+val TcDarkCard = Color(0xFF20252B)       // dark connect / summary cards
+val TcDarkPill = Color(0xFF3D4248)       // secondary pill on a dark card
+val TcSkeleton = Color(0xFFE7ECF0)       // skeleton bars / placeholder tiles
+val TcPale = Color(0xFFF3F7FA)           // pale inset tiles
+val TcSegmentTrack = Color(0xFFECF0F3)   // segmented-control track
+val TcFolderYellow = Color(0xFFF3B539)   // permission-primer folder
+val TcStarGold = Color(0xFFF5B921)       // star badges
+val TcNowPlaying = Color(0xFF090F1B)     // now-playing background
+val TcMiniPlayer = Color(0xFF00124D)     // mini-player navy
+val TcPauseBlue = TcBlue                 // now-playing pause circle
 val TcDivider = Color(0xFFE9EEF2)
+val TcSplashBlack = Color(0xFF05070A)    // opening splash background
+
+/** Base vertical gradient under the colour glows (UI file --phone-bg). */
 val TcGradient = Brush.verticalGradient(
-    0f to Color(0xFFECF0F3),
-    0.45f to Color(0xFFE1E6EA),
-    0.78f to Color(0xFFC2CBD4),
-    1f to Color(0xFF9BA7B3)
+    0f to Color(0xFFEEF2F6),
+    0.42f to Color(0xFFDDE6EE),
+    1f to Color(0xFFB9C7D6)
 )
+val TcDarkGradient = Brush.verticalGradient(
+    0f to Color(0xFF131C2A),
+    1f to Color(0xFF0A111E)
+)
+
+/** Card corner radii from the UI file. */
+val TcCardRadius = 26.dp     // .card
+val TcMockRadius = 24.dp     // .mockcard / file rows
+val TcTileRadius = 22.dp     // .devices .dev / result rows
+val TcDarkCardRadius = 27.dp // home dark card
+val TcPillRadius = 999.dp
+
+/** Motion curves from the UI file: --ease and --spring. */
+val TcEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+val TcSpringEasing = CubicBezierEasing(0.34f, 1.45f, 0.4f, 1f)
 
 /** Animations setting, provided at the app root so press scale, shimmer and
  *  chip colour changes honour the Tools/Settings toggle everywhere. */
 val LocalTcAnimationsEnabled = compositionLocalOf { true }
 
+/** Dark theme flag. Provide at the app root (coordinator) once a dark
+ *  setting exists; every component here reads it. Default light. */
+val LocalTcDarkTheme = compositionLocalOf { false }
+
+/** Full light/dark palette. Use [tcCurrentPalette] inside composables, or
+ *  [tcPalette] with an explicit flag outside composition. */
+data class TcPalette(
+    val dark: Boolean,
+    val ink: Color,
+    val muted: Color,
+    val faint: Color,
+    val onInk: Color,
+    val glass: List<Color>,
+    val glassStrong: List<Color>,
+    val glassSoft: Color,
+    val glassLine: Color,
+    val darkGlass: List<Color>,
+    val darkLine: Color,
+    val selected: List<Color>,
+    val selectedFg: Color,
+    val selectedBadge: Color,
+    val selectedBadgeFg: Color,
+    val navGlass: List<Color>,
+    val navUnselected: Color,
+    val dot: Color,
+    val dotOn: Color,
+    val neuLight: Color,
+    val neuDark: Color,
+    val pressedDark: Color,
+    val pressedLight: Color
+)
+
+fun tcPalette(dark: Boolean): TcPalette = if (!dark) TcPalette(
+    dark = false,
+    ink = TcInk,
+    muted = TcMuted,
+    faint = TcFaint,
+    onInk = Color.White,
+    glass = listOf(Color.White.copy(alpha = 0.70f), Color.White.copy(alpha = 0.40f)),
+    glassStrong = listOf(Color.White.copy(alpha = 0.86f), Color.White.copy(alpha = 0.66f)),
+    glassSoft = Color.White.copy(alpha = 0.46f),
+    glassLine = Color.White.copy(alpha = 0.72f),
+    darkGlass = listOf(Color(0xFF303D4E).copy(alpha = 0.80f), Color(0xFF111720).copy(alpha = 0.86f)),
+    darkLine = Color.White.copy(alpha = 0.20f),
+    selected = listOf(Color(0xFF1D242C), TcInk),
+    selectedFg = Color.White,
+    selectedBadge = Color.White,
+    selectedBadgeFg = TcInk,
+    navGlass = listOf(Color.White.copy(alpha = 0.96f), Color.White.copy(alpha = 0.88f)),
+    navUnselected = Color(0xFF333E4B),
+    dot = Color(0xFF667585),
+    dotOn = Color(0xFF2B333D),
+    neuLight = Color.White.copy(alpha = 0.90f),
+    neuDark = Color(0xFF6E84A5).copy(alpha = 0.34f),
+    pressedDark = Color(0xFF6E84A5).copy(alpha = 0.38f),
+    pressedLight = Color.White.copy(alpha = 0.85f)
+) else TcPalette(
+    dark = true,
+    ink = Color(0xFFEEF3FA),
+    muted = Color(0xFFC7D3E2),
+    faint = Color(0xFFAEBFD2),
+    onInk = TcInk,
+    glass = listOf(Color(0xFF344256).copy(alpha = 0.72f), Color(0xFF141C2A).copy(alpha = 0.78f)),
+    glassStrong = listOf(Color(0xFF344256).copy(alpha = 0.85f), Color(0xFF182130).copy(alpha = 0.90f)),
+    glassSoft = Color.White.copy(alpha = 0.10f),
+    glassLine = Color.White.copy(alpha = 0.18f),
+    darkGlass = listOf(Color(0xFF344256).copy(alpha = 0.80f), Color(0xFF111720).copy(alpha = 0.86f)),
+    darkLine = Color.White.copy(alpha = 0.20f),
+    selected = listOf(Color.White, Color(0xFFE9EEF4)),
+    selectedFg = TcInk,
+    selectedBadge = TcInk,
+    selectedBadgeFg = Color.White,
+    navGlass = listOf(Color(0xFF344256).copy(alpha = 0.78f), Color(0xFF141C2A).copy(alpha = 0.84f)),
+    navUnselected = Color(0xFFC6D3E4),
+    dot = Color.White.copy(alpha = 0.35f),
+    dotOn = Color.White,
+    neuLight = Color.White.copy(alpha = 0.08f),
+    neuDark = Color.Black.copy(alpha = 0.60f),
+    pressedDark = Color.Black.copy(alpha = 0.60f),
+    pressedLight = Color.White.copy(alpha = 0.07f)
+)
+
+@Composable
+fun tcCurrentPalette(): TcPalette = tcPalette(LocalTcDarkTheme.current)
+
+// ------------------------------------------------------------ background
+
 @Composable
 fun TeleCloudBackground(content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize().background(TcGradient)) {
-        TcTopGlow()
+    TeleCloudBackground(dark = LocalTcDarkTheme.current, content = content)
+}
+
+/** Glow gradient background: blue top-left, teal right, violet left,
+ *  warm orange bottom-right over the base gradient (UI file --phone-bg). */
+@Composable
+fun TeleCloudBackground(dark: Boolean, content: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawRect(
+                brush = Brush.verticalGradient(
+                    if (dark) listOf(Color(0xFF131C2A), Color(0xFF0A111E))
+                    else listOf(Color(0xFFEEF2F6), Color(0xFFDDE6EE), Color(0xFFB9C7D6))
+                )
+            )
+            fun glow(cx: Float, cy: Float, radiusDp: Float, color: Color, alpha: Float) {
+                val r = radiusDp.dp.toPx()
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(color.copy(alpha = alpha), Color.Transparent),
+                        center = Offset(cx, cy), radius = r
+                    ),
+                    radius = r, center = Offset(cx, cy)
+                )
+            }
+            val w = size.width
+            val h = size.height
+            if (dark) {
+                glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.34f)
+                glow(1.04f * w, 0.30f * h, 320f, Color(0xFF967CFF), 0.28f)
+            } else {
+                glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.50f)
+                glow(1.04f * w, 0.22f * h, 320f, Color(0xFF2DC4B2), 0.42f)
+                glow(-0.12f * w, 0.68f * h, 360f, Color(0xFF967CFF), 0.40f)
+                glow(1.02f * w, 0.96f * h, 320f, Color(0xFFFFB266), 0.38f)
+            }
+        }
         content()
     }
 }
 
-/** Soft bright glow in the upper centre of the background gradient. */
+/** Soft bright glow in the upper centre of the background gradient. Kept
+ *  for hosts that paint their own base gradient (MainActivity). */
 @Composable
 fun TcTopGlow() {
     Box(
@@ -103,94 +302,1048 @@ fun TcTopGlow() {
     )
 }
 
-/** Skeleton shimmer: gentle pulse between the sampled skeleton grey and a
- *  paler tint; static when animations are off. */
-@Composable
-fun Modifier.tcShimmer(): Modifier {
-    if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeleton)
-    val transition = rememberInfiniteTransition(label = "tcShimmer")
-    val color by transition.animateColor(
-        initialValue = TcSkeleton,
-        targetValue = Color(0xFFF3F7FA),
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "tcShimmerColor"
-    )
-    return this.background(color)
+// ------------------------------------------------------- glass surfaces
+
+private fun Shape.cornerRadiusPx(size: Size, density: androidx.compose.ui.unit.Density): Float {
+    val rounded = this as? RoundedCornerShape ?: return 0f
+    return min(rounded.topStart.toPx(size, density), min(size.width, size.height) / 2f)
 }
 
+/**
+ * Frosted glass surface with neumorphic dual shadows, drawn in one pass:
+ * light shadow top-left, dark shadow bottom-right, translucent gradient
+ * fill, hairline border, and (when [pressed]) an inset well. Use it
+ * instead of background+shadow+border. Do not clip a parent tightly
+ * around it or the outer shadows are cut.
+ *
+ * [darkSurface] fills with the dark-glass / selected gradient (black pill
+ * in light theme, white pill in dark theme). [strong] uses the more
+ * opaque glass. [small] uses the small raised shadow. [fillColors] and
+ * [borderColor] override the fill/border for special surfaces (PIN keys,
+ * bottom nav). [shadowScale] 0 removes the outer shadows.
+ */
 @Composable
-fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
-    Text(
-        text, modifier = modifier, fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold, fontSize = size.sp, color = TcInk, lineHeight = (size + 6).sp
-    )
-}
-
-@Composable
-fun BlackCircleButton(
-    icon: ImageVector, description: String, onClick: () -> Unit,
-    modifier: Modifier = Modifier, size: Int = 42, enabled: Boolean = true
-) {
-    Box(
-        modifier.size(size.dp).clip(CircleShape)
-            .background(if (enabled) TcInk else TcInk.copy(alpha = 0.35f))
-            .pressScaleClick(enabled, onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(icon, description, tint = Color.White, modifier = Modifier.size((size / 2).dp))
+fun Modifier.tcGlassSurface(
+    shape: Shape = RoundedCornerShape(TcCardRadius),
+    dark: Boolean? = null,
+    strong: Boolean = false,
+    small: Boolean = false,
+    pressed: Boolean = false,
+    darkSurface: Boolean = false,
+    fillColors: List<Color>? = null,
+    borderColor: Color? = null,
+    shadowScale: Float = 1f
+): Modifier {
+    val palette = tcPalette(dark ?: LocalTcDarkTheme.current)
+    return this.drawBehind {
+        val radius = shape.cornerRadiusPx(size, this)
+        val corner = CornerRadius(radius, radius)
+        if (shadowScale > 0f && !pressed) {
+            val lightColor: Color
+            val darkColor: Color
+            val lightOffset: Offset
+            val darkOffset: Offset
+            val lightBlur: Float
+            val darkBlur: Float
+            when {
+                darkSurface && !palette.dark -> {
+                    lightColor = Color.White.copy(alpha = 0.35f)
+                    darkColor = Color(0xFF0A1220).copy(alpha = 0.38f)
+                    lightOffset = Offset(-5.dp.toPx(), -5.dp.toPx())
+                    darkOffset = Offset(7.dp.toPx(), 9.dp.toPx())
+                    lightBlur = 12.dp.toPx(); darkBlur = 20.dp.toPx()
+                }
+                darkSurface && palette.dark -> {
+                    lightColor = Color.White.copy(alpha = 0.10f)
+                    darkColor = Color.Black.copy(alpha = 0.45f)
+                    lightOffset = Offset(-3.dp.toPx(), -3.dp.toPx())
+                    darkOffset = Offset(4.dp.toPx(), 6.dp.toPx())
+                    lightBlur = 8.dp.toPx(); darkBlur = 14.dp.toPx()
+                }
+                small -> {
+                    lightColor = palette.neuLight; darkColor = palette.neuDark
+                    lightOffset = Offset(-3.dp.toPx(), -3.dp.toPx())
+                    darkOffset = Offset(4.dp.toPx(), 5.dp.toPx())
+                    lightBlur = 8.dp.toPx(); darkBlur = 10.dp.toPx()
+                }
+                else -> {
+                    lightColor = palette.neuLight; darkColor = palette.neuDark
+                    lightOffset = Offset(-6.dp.toPx(), -6.dp.toPx())
+                    darkOffset = Offset(7.dp.toPx(), 8.dp.toPx())
+                    lightBlur = 14.dp.toPx(); darkBlur = 18.dp.toPx()
+                }
+            }
+            drawIntoCanvasCompat { canvas ->
+                fun shadow(offset: Offset, blur: Float, color: Color) {
+                    val c = color.copy(alpha = color.alpha * shadowScale)
+                    val paint = android.graphics.Paint().apply {
+                        this.color = android.graphics.Color.argb(
+                            (c.alpha * 255).toInt(), (c.red * 255).toInt(),
+                            (c.green * 255).toInt(), (c.blue * 255).toInt()
+                        )
+                        maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+                    }
+                    canvas.nativeCanvas.drawRoundRect(
+                        android.graphics.RectF(
+                            offset.x, offset.y,
+                            size.width + offset.x, size.height + offset.y
+                        ),
+                        radius, radius, paint
+                    )
+                }
+                shadow(lightOffset, lightBlur, lightColor)
+                shadow(darkOffset, darkBlur, darkColor)
+            }
+        }
+        val fill = fillColors ?: when {
+            darkSurface -> palette.selected
+            strong -> palette.glassStrong
+            else -> palette.glass
+        }
+        drawRoundRect(
+            brush = Brush.linearGradient(
+                fill, start = Offset.Zero, end = Offset(size.width, size.height)
+            ),
+            cornerRadius = corner
+        )
+        if (pressed) {
+            // Inset well: dark inner edge top/left, light inner edge
+            // bottom/right (UI file --neu-pressed).
+            val insetDark = when {
+                darkSurface && !palette.dark -> Color.Black.copy(alpha = 0.45f)
+                darkSurface && palette.dark -> Color.Black.copy(alpha = 0.25f)
+                else -> palette.pressedDark
+            }
+            val insetLight = when {
+                darkSurface && !palette.dark -> Color.White.copy(alpha = 0.18f)
+                darkSurface && palette.dark -> Color.White.copy(alpha = 0.60f)
+                else -> palette.pressedLight
+            }
+            val depth = if (small) 7.dp.toPx() else 9.dp.toPx()
+            val clip = Path().apply {
+                addRoundRect(
+                    androidx.compose.ui.geometry.RoundRect(
+                        0f, 0f, size.width, size.height, corner
+                    )
+                )
+            }
+            clipPath(clip) {
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        listOf(insetDark, Color.Transparent), 0f, depth
+                    ),
+                    size = Size(size.width, depth)
+                )
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        listOf(insetDark, Color.Transparent), 0f, depth
+                    ),
+                    size = Size(depth, size.height)
+                )
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        listOf(Color.Transparent, insetLight),
+                        size.height - depth, size.height
+                    ),
+                    topLeft = Offset(0f, size.height - depth),
+                    size = Size(size.width, depth)
+                )
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        listOf(Color.Transparent, insetLight),
+                        size.width - depth, size.width
+                    ),
+                    topLeft = Offset(size.width - depth, 0f),
+                    size = Size(depth, size.height)
+                )
+            }
+        } else {
+            // Top inner highlight, like inset 0 1px 0 white in the UI file.
+            drawLine(
+                color = Color.White.copy(alpha = if (palette.dark) 0.14f else 0.85f),
+                start = Offset(radius * 0.7f, 0.5.dp.toPx()),
+                end = Offset(size.width - radius * 0.7f, 0.5.dp.toPx()),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+        drawRoundRect(
+            color = borderColor ?: if (darkSurface) {
+                if (palette.dark) Color.White.copy(alpha = 0.95f) else palette.darkLine
+            } else palette.glassLine,
+            cornerRadius = corner,
+            style = Stroke(width = 1.dp.toPx())
+        )
     }
 }
 
-/** Card press scale animation, matching the reference motion. */
+private inline fun androidx.compose.ui.graphics.drawscope.DrawScope.drawIntoCanvasCompat(
+    block: (androidx.compose.ui.graphics.Canvas) -> Unit
+) {
+    with(drawContext.canvas) { block(this) }
+}
+
+/** Pressable glass surface: press scale + inset well while pressed. */
 @Composable
-fun Modifier.pressScaleClick(enabled: Boolean = true, onClick: () -> Unit): Modifier {
+fun Modifier.tcPressableGlass(
+    shape: Shape,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    dark: Boolean? = null,
+    strong: Boolean = false,
+    small: Boolean = false,
+    darkSurface: Boolean = false,
+    fillColors: List<Color>? = null,
+    borderColor: Color? = null,
+    pressedScale: Float = 0.965f
+): Modifier {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val scale by animateFloatAsState(
-        if (pressed && animationsEnabled) 0.96f else 1f,
-        tween(if (animationsEnabled) 120 else 0), label = "pressScale"
+        if (pressed && animationsEnabled && enabled) pressedScale else 1f,
+        tween(if (animationsEnabled) 160 else 0, easing = TcEase), label = "tcPressScale"
+    )
+    return this
+        .tcGlassSurface(
+            shape = shape, dark = dark, strong = strong, small = small,
+            pressed = pressed && enabled, darkSurface = darkSurface,
+            fillColors = fillColors, borderColor = borderColor
+        )
+        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .clickable(
+            interactionSource = interaction, indication = null, enabled = enabled
+        ) { onClick() }
+}
+
+/** Card press scale animation, matching the reference motion. */
+@Composable
+fun Modifier.pressScaleClick(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.96f,
+    onClick: () -> Unit
+): Modifier {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val scale by animateFloatAsState(
+        if (pressed && animationsEnabled) pressedScale else 1f,
+        tween(if (animationsEnabled) 160 else 0, easing = TcEase), label = "pressScale"
     )
     return this.graphicsLayer { scaleX = scale; scaleY = scale }
         .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onClick() }
 }
 
+/** Skeleton shimmer sweep; static when animations are off. */
 @Composable
-fun WhiteCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    var m = modifier.shadow(5.dp, RoundedCornerShape(24.dp), clip = false)
-        .clip(RoundedCornerShape(24.dp)).background(TcCard)
-    if (onClick != null) m = m.pressScaleClick(onClick = onClick)
+fun Modifier.tcShimmer(): Modifier {
+    if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeleton)
+    val transition = rememberInfiniteTransition(label = "tcShimmer")
+    val progress by transition.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Restart),
+        label = "tcShimmerProgress"
+    )
+    return this.drawBehind {
+        val w = size.width.coerceAtLeast(1f)
+        val x = -w + progress * 2f * w
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.42f),
+                    Color.White.copy(alpha = 0.78f),
+                    Color.White.copy(alpha = 0.42f)
+                ),
+                startX = x, endX = x + w
+            )
+        )
+        drawRect(color = Color(0xFFE3EAF1).copy(alpha = 0.35f))
+    }
+}
+
+// ------------------------------------------------------------------ logo
+
+/**
+ * TeleCloud logo tile: dark rounded square, blue cloud with a paper
+ * plane. There is no logo drawable in res yet, so this draws the mark
+ * clean-room; pass [bitmap] (decoded from the real asset) to render the
+ * exact artwork instead once the coordinator adds it to res/drawable.
+ * Corner radius is 24% of the tile, like the UI file .logoic.
+ */
+@Composable
+fun TeleCloudLogo(
+    modifier: Modifier = Modifier.size(48.dp),
+    bitmap: ImageBitmap? = null
+) {
+    val shape = RoundedCornerShape(percent = 24)
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap, contentDescription = "TeleCloud logo",
+            modifier = modifier.clip(shape), contentScale = ContentScale.Crop
+        )
+        return
+    }
+    Canvas(modifier.clip(shape)) {
+        val w = size.width
+        val h = size.height
+        drawRect(
+            brush = Brush.linearGradient(
+                listOf(Color(0xFF1C2636), Color(0xFF0D1420)),
+                start = Offset.Zero, end = Offset(w, h)
+            )
+        )
+        val blue = Color(0xFF5A8DFF)
+        // Cloud body.
+        drawCircle(blue, radius = 0.20f * w, center = Offset(0.40f * w, 0.50f * h))
+        drawCircle(blue, radius = 0.155f * w, center = Offset(0.57f * w, 0.44f * h))
+        drawCircle(blue, radius = 0.15f * w, center = Offset(0.29f * w, 0.60f * h))
+        drawRoundRect(
+            color = blue,
+            topLeft = Offset(0.17f * w, 0.52f * h),
+            size = Size(0.46f * w, 0.17f * h),
+            cornerRadius = CornerRadius(0.08f * w, 0.08f * w)
+        )
+        // Paper plane over the cloud, dark outline separates the shapes.
+        val plane = Path().apply {
+            moveTo(0.84f * w, 0.36f * h)
+            lineTo(0.43f * w, 0.53f * h)
+            lineTo(0.58f * w, 0.59f * h)
+            lineTo(0.63f * w, 0.76f * h)
+            lineTo(0.68f * w, 0.65f * h)
+            close()
+        }
+        drawPath(plane, color = blue)
+        drawPath(
+            plane, color = Color(0xFF0D1420),
+            style = Stroke(width = 0.035f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        // Plane fold.
+        drawLine(
+            color = Color(0xFF0D1420),
+            start = Offset(0.58f * w, 0.59f * h),
+            end = Offset(0.76f * w, 0.44f * h),
+            strokeWidth = 0.03f * w, cap = StrokeCap.Round
+        )
+    }
+}
+
+/**
+ * Opening splash: black background, small centred 80dp logo, scale and
+ * fade in over 450ms, hold (total about 1.25s), fade out over 500ms,
+ * then [onFinished]. Animations off / reduced motion: short 150ms hold,
+ * no scale, immediate finish. Splash lives in MainActivity's flow, so
+ * the coordinator wires this in front of onboarding/home, for example:
+ * `var showSplash by remember { mutableStateOf(true) }` and
+ * `if (showSplash) TcSplashScreen { showSplash = false }`.
+ */
+@Composable
+fun TcSplashScreen(
+    modifier: Modifier = Modifier,
+    logoBitmap: ImageBitmap? = null,
+    animationsEnabled: Boolean? = null,
+    onFinished: () -> Unit
+) {
+    val animations = animationsEnabled ?: LocalTcAnimationsEnabled.current
+    var entered by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
+    LaunchedEffect(animations) {
+        if (!animations) {
+            entered = true
+            delay(150)
+            onFinished()
+            return@LaunchedEffect
+        }
+        entered = true
+        delay(1250)
+        leaving = true
+        delay(500)
+        onFinished()
+    }
+    val logoScale by animateFloatAsState(
+        if (entered) 1f else 0.92f,
+        tween(if (animations) 450 else 0, easing = TcEase), label = "splashScale"
+    )
+    val logoAlpha by animateFloatAsState(
+        if (entered) 1f else 0f,
+        tween(if (animations) 450 else 0, easing = TcEase), label = "splashAlpha"
+    )
+    val screenAlpha by animateFloatAsState(
+        if (leaving) 0f else 1f,
+        tween(if (animations) 500 else 0, easing = TcEase), label = "splashFadeOut"
+    )
+    Box(
+        modifier.fillMaxSize()
+            .graphicsLayer { alpha = screenAlpha }
+            .background(TcSplashBlack),
+        contentAlignment = Alignment.Center
+    ) {
+        TeleCloudLogo(
+            modifier = Modifier.size(80.dp).graphicsLayer {
+                scaleX = logoScale; scaleY = logoScale; alpha = logoAlpha
+            },
+            bitmap = logoBitmap
+        )
+    }
+}
+
+// -------------------------------------------------------------- headings
+
+@Composable
+fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
+    val palette = tcCurrentPalette()
+    Text(
+        text, modifier = modifier, fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.ExtraBold, fontSize = size.sp, color = palette.ink,
+        lineHeight = (size * 1.14f).sp, letterSpacing = (-size * 0.02f).sp
+    )
+}
+
+@Composable
+fun SectionLabel(text: String) {
+    val palette = tcCurrentPalette()
+    Text(
+        text.uppercase(), color = palette.faint, fontSize = 12.sp,
+        fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp,
+        modifier = Modifier.padding(start = 8.dp, top = 22.dp, bottom = 10.dp)
+    )
+}
+
+// ----------------------------------------------------------------- cards
+
+/** Frosted glass card, 26dp radius, neumorphic dual shadow. Pressable
+ *  when [onClick] is given (scale 0.982, inset well). */
+@Composable
+fun TcGlassCard(
+    modifier: Modifier = Modifier,
+    radius: Dp = TcCardRadius,
+    strong: Boolean = false,
+    dark: Boolean? = null,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    val shape = RoundedCornerShape(radius)
+    val m = if (onClick != null) {
+        modifier.tcPressableGlass(shape, onClick, dark = dark, strong = strong, pressedScale = 0.982f)
+    } else {
+        modifier.tcGlassSurface(shape, dark = dark, strong = strong)
+    }
+    Box(m) { content() }
+}
+
+/** Dark glass card (storage / connected / summary), 27dp radius. */
+@Composable
+fun TcDarkGlassCard(
+    modifier: Modifier = Modifier,
+    radius: Dp = TcDarkCardRadius,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    val shape = RoundedCornerShape(radius)
+    val m = if (onClick != null) {
+        modifier.tcPressableGlass(
+            shape, onClick, fillColors = palette.darkGlass,
+            borderColor = palette.darkLine, pressedScale = 0.982f
+        )
+    } else {
+        modifier.tcGlassSurface(
+            shape, fillColors = palette.darkGlass, borderColor = palette.darkLine
+        )
+    }
     Box(m) { content() }
 }
 
 @Composable
+fun WhiteCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
+    TcGlassCard(modifier = modifier, onClick = onClick, content = content)
+}
+
+@Composable
 fun LoadingState(label: String) {
+    val palette = tcCurrentPalette()
     Column(
         Modifier.fillMaxWidth().padding(vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        CircularProgressIndicator(color = TcInk, modifier = Modifier.size(42.dp), strokeWidth = 4.dp)
+        CircularProgressIndicator(
+            color = palette.ink, modifier = Modifier.size(42.dp), strokeWidth = 4.dp
+        )
         Spacer(Modifier.height(16.dp))
-        Text(label, color = TcMuted, fontSize = 14.sp)
+        Text(label, color = palette.muted, fontSize = 14.sp)
     }
 }
 
 @Composable
 fun EmptyState(icon: ImageVector, title: String, subtitle: String) {
+    val palette = tcCurrentPalette()
     Column(
         Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(84.dp).clip(CircleShape).background(Color(0xFFDEE4EA)),
+            Modifier.size(84.dp).tcGlassSurface(CircleShape, strong = true),
             contentAlignment = Alignment.Center
-        ) { Icon(icon, null, tint = TcMuted, modifier = Modifier.size(42.dp)) }
+        ) { Icon(icon, null, tint = palette.muted, modifier = Modifier.size(42.dp)) }
         Spacer(Modifier.height(18.dp))
         HandHeading(title, size = 24)
         Spacer(Modifier.height(6.dp))
-        Text(subtitle, color = TcMuted, fontSize = 14.sp, textAlign = TextAlign.Center)
+        Text(subtitle, color = palette.muted, fontSize = 14.sp, textAlign = TextAlign.Center)
     }
 }
+
+// ----------------------------------------------------------------- pills
+
+/** Black circle button (white circle in dark theme), press scale 0.90. */
+@Composable
+fun BlackCircleButton(
+    icon: ImageVector, description: String, onClick: () -> Unit,
+    modifier: Modifier = Modifier, size: Int = 42, enabled: Boolean = true
+) {
+    val palette = tcCurrentPalette()
+    Box(
+        modifier.size(size.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.35f }
+            .tcPressableGlass(
+                CircleShape, onClick, enabled = enabled,
+                darkSurface = true, small = true, pressedScale = 0.90f
+            )
+            .semantics { contentDescription = description; role = Role.Button },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            icon, null, tint = palette.selectedFg,
+            modifier = Modifier.size((size / 2).dp)
+        )
+    }
+}
+
+/** White glass circle button with ink icon (back / close on light glass). */
+@Composable
+fun TcWhiteCircleButton(
+    icon: ImageVector, description: String, onClick: () -> Unit,
+    modifier: Modifier = Modifier, size: Int = 42, enabled: Boolean = true
+) {
+    val palette = tcCurrentPalette()
+    Box(
+        modifier.size(size.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.35f }
+            .tcPressableGlass(
+                CircleShape, onClick, enabled = enabled,
+                strong = true, small = true, pressedScale = 0.90f
+            )
+            .semantics { contentDescription = description; role = Role.Button },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, null, tint = palette.ink, modifier = Modifier.size((size / 2).dp))
+    }
+}
+
+/**
+ * Primary action pill with arrow badge: exactly 52dp high, 36dp badge
+ * circle, 18dp arrow. This is the Connect Telegram / Allow access pill.
+ * Black with white badge in light theme, white with black badge in dark
+ * theme. Badge nudges right while pressed.
+ */
+@Composable
+fun TcActionPill(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    badgeIcon: ImageVector = Icons.Default.ArrowForward,
+    showBadge: Boolean = true,
+    fontSize: Int = 16
+) {
+    val palette = tcCurrentPalette()
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val scale by animateFloatAsState(
+        if (pressed && animationsEnabled && enabled) 0.975f else 1f,
+        tween(if (animationsEnabled) 160 else 0, easing = TcEase), label = "actionPillScale"
+    )
+    val badgeShift by animateDpAsState(
+        if (pressed && animationsEnabled) 3.dp else 0.dp,
+        tween(if (animationsEnabled) 180 else 0, easing = TcEase), label = "actionBadgeShift"
+    )
+    Box(
+        modifier.height(52.dp)
+            .then(
+                if (enabled) Modifier.tcGlassSurface(
+                    CircleShape, pressed = pressed, darkSurface = true, small = true
+                ) else Modifier.tcGlassSurface(
+                    CircleShape,
+                    fillColors = listOf(Color.White.copy(alpha = 0.42f), Color.White.copy(alpha = 0.42f)),
+                    shadowScale = 0f
+                )
+            )
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clickable(
+                interactionSource = interaction, indication = null, enabled = enabled
+            ) { onClick() }
+            .padding(start = 20.dp, end = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text,
+                color = if (enabled) palette.selectedFg else Color(0xFF5D6B7A),
+                fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (showBadge) {
+                Spacer(Modifier.width(12.dp))
+                Box(
+                    Modifier.offset(x = badgeShift).size(36.dp).clip(CircleShape)
+                        .background(if (enabled) palette.selectedBadge else Color.White.copy(alpha = 0.6f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        badgeIcon, null,
+                        tint = if (enabled) palette.selectedBadgeFg else Color(0xFF5D6B7A),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Alias name for the Connect Telegram pill; same 52dp / 36dp badge. */
+@Composable
+fun TcConnectPill(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) = TcActionPill(text, onClick, modifier, enabled, fontSize = 15)
+
+/** Plain primary pill (no badge), 52dp high. [white] is the glass-white
+ *  variant used on dark cards. */
+@Composable
+fun TcBlackPill(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    white: Boolean = false,
+    fontSize: Int = 16
+) {
+    val palette = tcCurrentPalette()
+    Box(
+        modifier.height(52.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
+            .tcPressableGlass(
+                CircleShape, onClick, enabled = enabled,
+                darkSurface = !white, strong = white, small = true, pressedScale = 0.965f
+            )
+            .padding(horizontal = 22.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            color = if (white) palette.ink else palette.selectedFg,
+            fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Filter chip: glass when off, black pill when on (white in dark). */
+@Composable
+fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val fg by animateColorAsState(
+        if (selected) palette.selectedFg else palette.ink,
+        tween(if (animationsEnabled) 200 else 0), label = "chipFg"
+    )
+    Box(
+        Modifier.height(40.dp)
+            .tcPressableGlass(
+                CircleShape, onClick, darkSurface = selected, small = true,
+                pressedScale = 0.94f
+            )
+            .padding(horizontal = 15.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/**
+ * Equal-size pill group: every pill gets the same width and height,
+ * even gaps, labels centred. Use for onboarding chips (36dp), filter
+ * rows and option groups instead of hand-sized chips.
+ */
+@Composable
+fun TcEqualPillGroup(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 36.dp,
+    gap: Dp = 6.dp,
+    fontSize: Int = 13,
+    enabled: Boolean = true
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        modifier, horizontalArrangement = Arrangement.spacedBy(gap),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        labels.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            Box(
+                Modifier.weight(1f).height(height)
+                    .tcPressableGlass(
+                        CircleShape, { onSelect(index) }, enabled = enabled,
+                        darkSurface = selected, small = true, pressedScale = 0.94f
+                    )
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    label,
+                    color = if (selected) palette.selectedFg else palette.ink,
+                    fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+/** Segmented tabs: inset glass track, equal buttons, black selected. */
+@Composable
+fun TcSegmentedTabs(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        modifier.height(46.dp)
+            .tcGlassSurface(CircleShape, pressed = true, small = true)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        labels.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            Box(
+                Modifier.weight(1f).fillMaxHeight()
+                    .then(
+                        if (selected) Modifier.tcPressableGlass(
+                            CircleShape, { onSelect(index) },
+                            darkSurface = true, small = true, pressedScale = 0.96f
+                        ) else Modifier.pressScaleClick(pressedScale = 0.96f) { onSelect(index) }
+                    )
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    label,
+                    color = if (selected) palette.selectedFg else palette.navUnselected,
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/** Search pill: 52dp, inset glass well, dark slate icon in light theme. */
+@Composable
+fun TcSearchPill(
+    text: String,
+    modifier: Modifier = Modifier,
+    placeholder: Boolean = true,
+    onClick: (() -> Unit)? = null
+) {
+    val palette = tcCurrentPalette()
+    var m = modifier.height(52.dp).tcGlassSurface(CircleShape, pressed = true, small = true)
+    if (onClick != null) m = m.pressScaleClick(pressedScale = 0.985f, onClick = onClick)
+    Row(
+        m.padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            Icons.Default.Search, null,
+            tint = if (palette.dark) palette.muted else Color(0xFF2C3642),
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text,
+            color = if (placeholder) palette.faint else palette.ink,
+            fontSize = 15.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Toggle switch: 50x30 inset track, 24dp knob, black on (white in dark). */
+@Composable
+fun TcSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val knobX by animateDpAsState(
+        if (checked) 23.dp else 3.dp,
+        tween(if (animationsEnabled) 300 else 0, easing = TcSpringEasing),
+        label = "switchKnob"
+    )
+    Box(
+        modifier.size(width = 50.dp, height = 30.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
+            .then(
+                if (checked) Modifier.tcGlassSurface(
+                    CircleShape, darkSurface = true, pressed = true, small = true
+                ) else Modifier.tcGlassSurface(
+                    CircleShape, pressed = true, small = true,
+                    fillColors = listOf(
+                        Color(0xFF94A3B6).copy(alpha = if (palette.dark) 0.35f else 0.60f),
+                        Color(0xFF94A3B6).copy(alpha = if (palette.dark) 0.35f else 0.60f)
+                    )
+                )
+            )
+            .pressScaleClick(enabled = enabled, pressedScale = 0.94f) {
+                onCheckedChange(!checked)
+            }
+    ) {
+        Box(
+            Modifier.offset(x = knobX, y = 3.dp).size(24.dp).clip(CircleShape)
+                .background(
+                    if (checked && palette.dark) TcInk else Color.White
+                )
+                .border(1.dp, Color(0xFF12171B).copy(alpha = 0.14f), CircleShape)
+        )
+    }
+}
+
+// ------------------------------------------------------------ bottom nav
+
+data class TcNavItem(
+    val label: String,
+    val icon: ImageVector,
+    val showDot: Boolean = false,
+    val isCentre: Boolean = false
+)
+
+/**
+ * Floating glass bottom navigation: 64dp white-glass pill (dark glass in
+ * dark theme), equal slots, one black pill (white in dark theme) that
+ * slides between tabs revealing icon + label; the centre tab stays a
+ * circle with icon only and an optional green connected dot. Place it
+ * with 12dp side/bottom margins over the content.
+ */
+@Composable
+fun TcFloatingBottomNav(
+    items: List<TcNavItem>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val weights = items.mapIndexed { index, item ->
+        val target = if (index == selectedIndex && !item.isCentre) 1.75f else 1f
+        val animated by animateFloatAsState(
+            target,
+            tween(
+                if (animationsEnabled) 460 else 0,
+                easing = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1.05f)
+            ),
+            label = "navWeight"
+        )
+        animated
+    }
+    BoxWithConstraints(
+        modifier.fillMaxWidth().height(64.dp)
+            .tcGlassSurface(
+                CircleShape,
+                fillColors = palette.navGlass,
+                borderColor = if (palette.dark) {
+                    Color.White.copy(alpha = 0.22f)
+                } else Color.White.copy(alpha = 0.90f)
+            )
+            .padding(6.dp)
+    ) {
+        val innerWidth = maxWidth
+        val totalWeight = weights.sum().coerceAtLeast(0.01f)
+        var pillX = 0.dp
+        var pillWidth = 52.dp
+        items.forEachIndexed { index, _ ->
+            val slot = innerWidth * (weights[index] / totalWeight)
+            if (index == selectedIndex) pillWidth = slot
+            if (index < selectedIndex) pillX += slot
+        }
+        Box(
+            Modifier.offset(x = pillX).width(pillWidth).height(52.dp)
+                .tcGlassSurface(CircleShape, darkSurface = true, small = true)
+        )
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            items.forEachIndexed { index, item ->
+                val selected = index == selectedIndex
+                Box(
+                    Modifier.weight(weights[index]).fillMaxHeight()
+                        .pressScaleClick(pressedScale = 0.94f) { onSelect(index) }
+                        .semantics {
+                            contentDescription = item.label; role = Role.Tab
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                item.icon, null,
+                                tint = if (selected) palette.selectedFg else palette.navUnselected,
+                                modifier = Modifier.size(if (item.isCentre) 25.dp else 22.dp)
+                            )
+                            if (item.showDot) {
+                                Box(
+                                    Modifier.offset(x = 4.dp, y = (-3).dp)
+                                        .size(9.dp).clip(CircleShape)
+                                        .background(TcGreen)
+                                        .border(
+                                            2.dp,
+                                            if (selected) Color.Transparent else Color.White,
+                                            CircleShape
+                                        )
+                                )
+                            }
+                        }
+                        if (selected && !item.isCentre) {
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                item.label, color = palette.selectedFg,
+                                fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- PIN
+
+/** PIN dots: 13dp circles, filled ink (white in dark), hollow otherwise. */
+@Composable
+fun TcPinDots(
+    filled: Int,
+    modifier: Modifier = Modifier,
+    total: Int = 4
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        modifier, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(total) { index ->
+            Box(
+                Modifier.size(13.dp).clip(CircleShape)
+                    .then(
+                        if (index < filled) Modifier.background(palette.ink)
+                        else Modifier.border(
+                            1.5.dp,
+                            if (palette.dark) Color(0xFFAEBFD2) else Color(0xFF667585),
+                            CircleShape
+                        )
+                    )
+            )
+        }
+    }
+}
+
+/**
+ * PIN pad: perfect 60dp circles, 12dp gaps, raised slate glass keys
+ * with dark digits in light theme, translucent white keys in dark
+ * theme; pressed keys sink into the inset well. Layout is 1-9, then
+ * empty / 0 / backspace.
+ */
+@Composable
+fun TcPinPad(
+    onDigit: (Int) -> Unit,
+    onBackspace: () -> Unit,
+    modifier: Modifier = Modifier,
+    keySize: Dp = 60.dp
+) {
+    val palette = tcCurrentPalette()
+    val keyFill = if (palette.dark) {
+        listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.12f))
+    } else {
+        listOf(Color.White, Color(0xFFDFE8F1))
+    }
+    val keyBorder = if (palette.dark) {
+        Color.White.copy(alpha = 0.42f)
+    } else Color(0xFF12171B).copy(alpha = 0.24f)
+    Column(
+        modifier, verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        val rows = listOf(
+            listOf(1, 2, 3), listOf(4, 5, 6), listOf(7, 8, 9), listOf(-2, 0, -1)
+        )
+        rows.forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                row.forEach { key ->
+                    when {
+                        key == -2 -> Spacer(Modifier.size(keySize))
+                        key == -1 -> Box(
+                            Modifier.size(keySize)
+                                .tcPressableGlass(
+                                    CircleShape, onBackspace, small = true,
+                                    fillColors = keyFill, borderColor = keyBorder,
+                                    pressedScale = 0.92f
+                                )
+                                .semantics {
+                                    contentDescription = "Backspace"; role = Role.Button
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Backspace, null,
+                                tint = palette.ink, modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        else -> Box(
+                            Modifier.size(keySize)
+                                .tcPressableGlass(
+                                    CircleShape, { onDigit(key) }, small = true,
+                                    fillColors = keyFill, borderColor = keyBorder,
+                                    pressedScale = 0.92f
+                                )
+                                .semantics {
+                                    contentDescription = key.toString(); role = Role.Button
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                key.toString(), color = palette.ink,
+                                fontSize = 22.sp, fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- file kinds
 
 enum class FileKind(val label: String) {
     Images("Images"), Videos("Videos"), Audio("Audio"), Docs("Docs"),
@@ -222,25 +1375,37 @@ fun fileKindIcon(kind: FileKind, name: String?): ImageVector = when (kind) {
 }
 
 fun fileKindColor(kind: FileKind): Color = when (kind) {
-    FileKind.Images -> Color(0xFF2FA36B)
-    FileKind.Videos -> Color(0xFFE4572E)
-    FileKind.Audio -> Color(0xFF8E44AD)
-    FileKind.Docs -> TcBlue
-    FileKind.Apps -> Color(0xFF3FA34D)
-    FileKind.Archives -> Color(0xFFB7791F)
-    FileKind.Folders -> TcBlue
+    FileKind.Images -> Color(0xFF178A4C)
+    FileKind.Videos -> Color(0xFF5B3ED6)
+    FileKind.Audio -> Color(0xFF0B8577)
+    FileKind.Docs -> Color(0xFFD63A36)
+    FileKind.Apps -> Color(0xFF2E8B3E)
+    FileKind.Archives -> Color(0xFF96690F)
+    FileKind.Folders -> Color(0xFFB7791F)
     FileKind.Other -> TcMuted
 }
 
 @Composable
 fun FileTypeBadge(name: String?, isDirectory: Boolean, size: Int = 52) {
     val kind = fileKindOf(name, isDirectory)
+    val palette = tcCurrentPalette()
     Box(
-        Modifier.size(size.dp).clip(RoundedCornerShape(16.dp))
-            .background(fileKindColor(kind).copy(alpha = 0.14f)),
+        Modifier.size(size.dp)
+            .tcGlassSurface(
+                RoundedCornerShape((size * 0.31f).dp), small = true,
+                fillColors = listOf(
+                    fileKindColor(kind).copy(alpha = if (palette.dark) 0.30f else 0.16f),
+                    fileKindColor(kind).copy(alpha = if (palette.dark) 0.20f else 0.10f)
+                ),
+                borderColor = Color.White.copy(alpha = 0.42f)
+            ),
         contentAlignment = Alignment.Center
     ) {
-        Icon(fileKindIcon(kind, name), null, tint = fileKindColor(kind), modifier = Modifier.size((size / 2).dp))
+        Icon(
+            fileKindIcon(kind, name), null,
+            tint = if (palette.dark) Color.White else fileKindColor(kind),
+            modifier = Modifier.size((size / 2).dp)
+        )
     }
 }
 
@@ -252,59 +1417,50 @@ fun tcFormatSize(bytes: Long): String = when {
     else -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
-@Composable
-fun SectionLabel(text: String) {
-    Text(
-        text.uppercase(), color = TcMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-        letterSpacing = 1.2.sp, modifier = Modifier.padding(start = 8.dp, top = 22.dp, bottom = 10.dp)
-    )
-}
-
-@Composable
-fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    val animationsEnabled = LocalTcAnimationsEnabled.current
-    val bg by animateColorAsState(
-        if (selected) TcInk else TcCard,
-        tween(if (animationsEnabled) 200 else 0), label = "chipBg"
-    )
-    val fg by animateColorAsState(
-        if (selected) Color.White else TcInk,
-        tween(if (animationsEnabled) 200 else 0), label = "chipFg"
-    )
-    Box(
-        Modifier.clip(CircleShape)
-            .background(bg)
-            .pressScaleClick(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp)
-    ) {
-        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
 /** Pastel icon-tile pairs (background, glyph) for tool/library rows. */
 private val TcPastelTiles = listOf(
-    Color(0xFFE3ECFF) to TcBlue,
-    Color(0xFFE2F4E9) to TcGreen,
-    Color(0xFFFFF1D6) to Color(0xFFB7791F),
-    Color(0xFFFBE7E2) to Color(0xFFD95436),
-    Color(0xFFECE7FB) to Color(0xFF7A5FD0),
-    Color(0xFFDFF3F5) to Color(0xFF1E8A99),
-    Color(0xFFFBEAF2) to Color(0xFFC24E7E),
-    Color(0xFFEAF3E2) to Color(0xFF5B8C3E)
+    Color(0xFFE3ECFF) to Color(0xFF2F6FE0),
+    Color(0xFFE2F4E9) to Color(0xFF178A4C),
+    Color(0xFFFFF1D6) to Color(0xFF96690F),
+    Color(0xFFFBE7E2) to Color(0xFFC2432B),
+    Color(0xFFECE7FB) to Color(0xFF5B3ED6),
+    Color(0xFFDFF3F5) to Color(0xFF14707E),
+    Color(0xFFFBEAF2) to Color(0xFFA93A68),
+    Color(0xFFEAF3E2) to Color(0xFF4A752E)
 )
 
 @Composable
 fun ToolRowContent(icon: ImageVector, title: String, subtitle: String, trailing: @Composable () -> Unit = {}) {
+    val palette = tcCurrentPalette()
     val (tileBg, tileFg) = TcPastelTiles[(title.hashCode() and Int.MAX_VALUE) % TcPastelTiles.size]
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Box(
-            Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(tileBg),
+            Modifier.size(48.dp)
+                .tcGlassSurface(
+                    RoundedCornerShape(14.dp), small = true,
+                    fillColors = listOf(
+                        tileBg.copy(alpha = if (palette.dark) 0.35f else 0.85f),
+                        tileBg.copy(alpha = if (palette.dark) 0.22f else 0.60f)
+                    ),
+                    borderColor = if (palette.dark) {
+                        Color.White.copy(alpha = 0.16f)
+                    } else Color(0xFF12171B).copy(alpha = 0.13f)
+                ),
             contentAlignment = Alignment.Center
-        ) { Icon(icon, null, tint = tileFg, modifier = Modifier.size(24.dp)) }
+        ) {
+            Icon(
+                icon, null,
+                tint = if (palette.dark) Color.White else tileFg,
+                modifier = Modifier.size(24.dp)
+            )
+        }
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInk)
-            Text(subtitle, fontSize = 13.sp, color = TcMuted, lineHeight = 18.sp)
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+            Text(subtitle, fontSize = 13.sp, color = palette.muted, lineHeight = 18.sp)
         }
         trailing()
     }

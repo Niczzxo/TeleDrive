@@ -7,29 +7,90 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 fun onboardingDone(context: Context): Boolean =
     context.getSharedPreferences("telecloud_onboarding", Context.MODE_PRIVATE)
@@ -40,10 +101,18 @@ private fun markOnboardingDone(context: Context) {
         .edit().putBoolean("done", true).apply()
 }
 
+/**
+ * Onboarding matched to the TeleCloud UI file: brand + Skip row, four
+ * pages with looping mocks, dots + black next circle fixed at the
+ * bottom, then the permission primer with the Allow access pill.
+ * Animations off shows each mock in its end state with no loops.
+ */
 @Composable
 fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
     val context = LocalContext.current
+    val palette = tcCurrentPalette()
     var page by remember { mutableIntStateOf(0) } // 0..3 pages, 4 = permission primer
+    var lastTapMs by remember { mutableLongStateOf(0L) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -56,70 +125,106 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
         onFinished()
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(top = 20.dp, bottom = 28.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(TcBlue),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
-            Spacer(Modifier.width(10.dp))
-            Text("TeleCloud", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Spacer(Modifier.weight(1f))
-            Box(
-                Modifier.clip(CircleShape).background(TcCard)
-                    .pressScaleClick(onClick = { if (page < 4) page = 4 else finish() })
-                    .padding(horizontal = 18.dp, vertical = 9.dp)
+    fun goTo(next: Int) {
+        val now = System.currentTimeMillis()
+        if (animationsEnabled && now - lastTapMs < 420) return
+        lastTapMs = now
+        page = next
+    }
+
+    TeleCloudBackground(dark = palette.dark) {
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize().statusBarsPadding()
+                    .padding(horizontal = 24.dp).padding(top = 18.dp)
             ) {
-                Text(if (page < 4) "Skip" else "Not now", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
-        }
-
-        AnimatedContent(
-            targetState = page,
-            transitionSpec = {
-                if (animationsEnabled) {
-                    fadeIn(tween(250)) togetherWith fadeOut(tween(200))
-                } else {
-                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                }
-            },
-            label = "onboardingPage",
-            modifier = Modifier.weight(1f)
-        ) { current ->
-            when (current) {
-                0 -> OnboardingBackupPage(animationsEnabled)
-                1 -> OnboardingSearchPage(animationsEnabled)
-                2 -> OnboardingDevicesPage()
-                3 -> OnboardingPrivatePage(animationsEnabled)
-                else -> PermissionPrimerPage(animationsEnabled)
-            }
-        }
-
-        if (page < 4) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    repeat(4) { i ->
-                        val dotWidth by animateDpAsState(
-                            if (i == page) 30.dp else 9.dp,
-                            tween(if (animationsEnabled) 200 else 0), label = "pageDot"
-                        )
-                        Box(
-                            Modifier.height(9.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(if (i == page) TcInk else Color(0xFFB9C2D0))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TeleCloudLogo(Modifier.size(27.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "TeleCloud", fontWeight = FontWeight.ExtraBold,
+                        fontSize = 17.sp, color = palette.ink,
+                        letterSpacing = (-0.34).sp
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        Modifier.height(36.dp)
+                            .tcPressableGlass(
+                                CircleShape,
+                                { if (page < 4) goTo(4) else finish() },
+                                strong = true, small = true, pressedScale = 0.94f
+                            )
+                            .padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (page < 4) "Skip" else "Not now",
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                            color = if (palette.dark) palette.muted else Color(0xFF333E4B)
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                BlackCircleButton(
-                    Icons.Default.ArrowForward, "Next", { page++ }, size = 64
-                )
+
+                AnimatedContent(
+                    targetState = page,
+                    transitionSpec = {
+                        if (animationsEnabled) {
+                            (fadeIn(tween(280, easing = TcEase)) +
+                                slideInHorizontally(tween(380, easing = TcEase)) { 16 }) togetherWith
+                                (fadeOut(tween(200, easing = TcEase)) +
+                                    slideOutHorizontally(tween(280, easing = TcEase)) { -16 })
+                        } else {
+                            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                        }
+                    },
+                    label = "onboardingPage",
+                    modifier = Modifier.weight(1f)
+                ) { current ->
+                    when (current) {
+                        0 -> BackupPage(animationsEnabled)
+                        1 -> SearchPage(animationsEnabled)
+                        2 -> FileTypesPage(animationsEnabled)
+                        3 -> PrivatePage(animationsEnabled)
+                        else -> PermissionPrimerPage(animationsEnabled)
+                    }
+                }
             }
-        } else {
-            Box(
-                Modifier.fillMaxWidth().height(64.dp).clip(CircleShape).background(TcInk)
-                    .pressScaleClick(onClick = {
+
+            if (page < 4) {
+                Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(start = 24.dp, end = 20.dp, bottom = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        repeat(4) { i ->
+                            val dotWidth by animateDpAsState(
+                                if (i == page) 24.dp else 8.dp,
+                                tween(
+                                    if (animationsEnabled) 320 else 0,
+                                    easing = TcSpringEasing
+                                ),
+                                label = "pageDot"
+                            )
+                            Box(
+                                Modifier.height(8.dp).width(dotWidth)
+                                    .clip(CircleShape)
+                                    .background(if (i == page) palette.dotOn else palette.dot)
+                                    .pressScaleClick(pressedScale = 0.9f) { goTo(i) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    BlackCircleButton(
+                        Icons.Default.ArrowForward, "Next",
+                        { goTo(page + 1) }, size = 58
+                    )
+                }
+            } else {
+                TcActionPill(
+                    text = "Allow access",
+                    onClick = {
                         val permissions = mutableListOf<String>()
                         if (Build.VERSION.SDK_INT >= 33) {
                             permissions += Manifest.permission.READ_MEDIA_IMAGES
@@ -130,358 +235,1006 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                             permissions += Manifest.permission.READ_EXTERNAL_STORAGE
                         }
                         permissionLauncher.launch(permissions.toTypedArray())
-                    }).padding(horizontal = 24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Allow access", color = Color.White,
-                        fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
-                        modifier = Modifier.weight(1f)
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                        .fillMaxWidth().navigationBarsPadding()
+                        .padding(horizontal = 24.dp).padding(bottom = 26.dp)
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ loop timing
+
+/** Elapsed ms inside a repeating mock loop; end state when animations off. */
+@Composable
+private fun rememberLoopElapsed(enabled: Boolean, periodMs: Int, endValue: Int): Int {
+    var elapsed by remember(enabled, periodMs) {
+        mutableIntStateOf(if (enabled) 0 else endValue)
+    }
+    LaunchedEffect(enabled, periodMs) {
+        if (!enabled) {
+            elapsed = endValue
+            return@LaunchedEffect
+        }
+        var start = -1L
+        while (true) {
+            withFrameMillis { frame ->
+                if (start < 0) start = frame
+                elapsed = ((frame - start) % periodMs).toInt()
+            }
+        }
+    }
+    return elapsed
+}
+
+/** Elapsed ms since the page appeared, capped; cap value when off. */
+@Composable
+private fun rememberOnceElapsed(enabled: Boolean, capMs: Int): Int {
+    var elapsed by remember(enabled, capMs) {
+        mutableIntStateOf(if (enabled) 0 else capMs)
+    }
+    LaunchedEffect(enabled, capMs) {
+        if (!enabled) {
+            elapsed = capMs
+            return@LaunchedEffect
+        }
+        var start = -1L
+        while (elapsed < capMs) {
+            withFrameMillis { frame ->
+                if (start < 0) start = frame
+                elapsed = minOf(capMs, (frame - start).toInt())
+            }
+        }
+    }
+    return elapsed
+}
+
+private fun progressBetween(t: Int, start: Int, end: Int): Float =
+    ((t - start).toFloat() / (end - start).coerceAtLeast(1)).coerceIn(0f, 1f)
+
+private fun keyframe(fraction: Float, points: List<Pair<Float, Float>>): Float {
+    if (fraction <= points.first().first) return points.first().second
+    for (i in 1 until points.size) {
+        val (x1, y1) = points[i]
+        if (fraction <= x1) {
+            val (x0, y0) = points[i - 1]
+            val local = (fraction - x0) / (x1 - x0).coerceAtLeast(0.0001f)
+            return y0 + (y1 - y0) * local
+        }
+    }
+    return points.last().second
+}
+
+// -------------------------------------------------------------- page text
+
+@Composable
+private fun OnboardingText(
+    heading: String,
+    body: String,
+    animationsEnabled: Boolean,
+    headingTop: Int = 30
+) {
+    val palette = tcCurrentPalette()
+    var entered by remember { mutableStateOf(!animationsEnabled) }
+    LaunchedEffect(Unit) { entered = true }
+    val headProgress by animateFloatAsState(
+        if (entered) 1f else 0f,
+        tween(if (animationsEnabled) 380 else 0, delayMillis = 50, easing = TcEase),
+        label = "obHeading"
+    )
+    val subProgress by animateFloatAsState(
+        if (entered) 1f else 0f,
+        tween(if (animationsEnabled) 380 else 0, delayMillis = 130, easing = TcEase),
+        label = "obSubcopy"
+    )
+    Spacer(Modifier.height(headingTop.dp))
+    Text(
+        heading,
+        fontWeight = FontWeight.ExtraBold, fontSize = 34.sp,
+        lineHeight = 39.sp, letterSpacing = (-0.68).sp, color = palette.ink,
+        modifier = Modifier.graphicsLayer {
+            alpha = headProgress
+            translationX = (1f - headProgress) * 16f
+        }
+    )
+    Spacer(Modifier.height(10.dp))
+    Text(
+        body, color = palette.muted, fontSize = 15.sp, lineHeight = 22.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.widthIn(max = 330.dp).graphicsLayer {
+            alpha = subProgress
+            translationX = (1f - subProgress) * 16f
+        }
+    )
+}
+
+@Composable
+private fun MockCard(content: @Composable () -> Unit) {
+    Box(
+        Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f)
+            .tcGlassSurface(RoundedCornerShape(TcMockRadius), strong = true)
+            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp)
+    ) {
+        Column { content() }
+    }
+}
+
+@Composable
+private fun MockRow(
+    icon: ImageVector,
+    tileBg: Color,
+    tileFg: Color,
+    name: String,
+    detail: String,
+    alpha: Float = 1f,
+    skeleton: Boolean = false,
+    highlight: String? = null,
+    trailing: @Composable () -> Unit = {}
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 7.dp)
+            .graphicsLayer { this.alpha = alpha },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(36.dp)
+                .tcGlassSurface(
+                    RoundedCornerShape(12.dp), small = true,
+                    fillColors = if (skeleton) {
+                        listOf(Color(0xFFE3EAF1), Color(0xFFE3EAF1))
+                    } else listOf(tileBg, tileBg),
+                    borderColor = Color.White.copy(alpha = 0.42f),
+                    shadowScale = if (skeleton) 0f else 1f
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!skeleton) {
+                Icon(icon, null, tint = tileFg, modifier = Modifier.size(18.dp))
+            }
+        }
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            if (skeleton) {
+                Box(
+                    Modifier.width(118.dp).height(13.dp).clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFFE3EAF1))
+                )
+                Spacer(Modifier.height(5.dp))
+                Box(
+                    Modifier.width(74.dp).height(11.dp).clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFFE3EAF1))
+                )
+            } else {
+                Text(
+                    buildAnnotatedString {
+                        if (highlight != null && name.contains(highlight, ignoreCase = true)) {
+                            val start = name.indexOf(highlight, ignoreCase = true)
+                            append(name.substring(0, start))
+                            withStyle(
+                                SpanStyle(
+                                    background = Color(0xFFFFDE78).copy(alpha = 0.55f),
+                                    color = TcInk
+                                )
+                            ) { append(name.substring(start, start + highlight.length)) }
+                            append(name.substring(start + highlight.length))
+                        } else append(name)
+                    },
+                    fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.ink,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(detail, color = palette.muted, fontSize = 12.sp)
+            }
+        }
+        trailing()
+    }
+}
+
+// ------------------------------------------------------- page 1: backup
+
+@Composable
+private fun BackupPage(animationsEnabled: Boolean) {
+    val palette = tcCurrentPalette()
+    val t = rememberLoopElapsed(animationsEnabled, periodMs = 4200, endValue = 3900)
+    val starts = listOf(250, 1450, 2650)
+    var done = 0
+    var active = -1
+    var activeProgress = 0f
+    starts.forEachIndexed { index, start ->
+        when {
+            t >= start + 1000 -> done = index + 1
+            t >= start -> {
+                active = index
+                activeProgress = (t - start) / 1000f
+            }
+        }
+    }
+    val ringProgress = (done + if (active >= 0) activeProgress else 0f) / 3f
+    val ringAlpha = when {
+        !animationsEnabled -> 1f
+        t < 200 -> 0f
+        t > 3980 -> (1f - (t - 3980) / 220f).coerceIn(0f, 1f)
+        else -> 1f
+    }
+    val mockAlpha = if (animationsEnabled && (t > 4020 || t < 140)) 0.22f else 1f
+    val complete = done == 3
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(bottom = 116.dp)
+    ) {
+        Spacer(Modifier.height(22.dp))
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(134.dp)
+                        .tcGlassSurface(
+                            CircleShape,
+                            strong = complete,
+                            fillColors = if (complete) null else listOf(
+                                palette.glassSoft, palette.glassSoft
+                            ),
+                            borderColor = if (complete) {
+                                Color(0xFF12171B).copy(alpha = 0.55f)
+                            } else Color(0xFF5A697A).copy(alpha = 0.28f)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TeleCloudLogo(
+                        Modifier.size(72.dp).graphicsLayer {
+                            val s = if (complete) 1.07f else 1f
+                            scaleX = s; scaleY = s
+                        }
+                    )
+                }
+                Canvas(Modifier.size(140.dp)) {
+                    if (ringProgress > 0f) {
+                        drawArc(
+                            color = palette.ink.copy(alpha = ringAlpha),
+                            startAngle = -90f,
+                            sweepAngle = 360f * ringProgress,
+                            useCenter = false,
+                            topLeft = Offset(3.dp.toPx(), 3.dp.toPx()),
+                            size = androidx.compose.ui.geometry.Size(
+                                size.width - 6.dp.toPx(), size.height - 6.dp.toPx()
+                            ),
+                            style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                    }
+                }
+                // File chip flying from the card up into the ring, once
+                // per file (UI file flychip loop, 4.2s).
+                if (animationsEnabled) {
+                    val chipFraction = t / 4200f
+                    val chipY = keyframe(
+                        chipFraction,
+                        listOf(
+                            0f to 16f, 0.04f to 16f, 0.27f to -72f, 0.33f to -84f,
+                            0.37f to 16f, 0.56f to -72f, 0.62f to -84f,
+                            0.66f to 16f, 0.85f to -72f, 0.89f to -84f, 1f to -84f
+                        )
+                    )
+                    val chipAlpha = keyframe(
+                        chipFraction,
+                        listOf(
+                            0f to 0f, 0.04f to 0f, 0.09f to 1f, 0.27f to 1f,
+                            0.31f to 0f, 0.37f to 0f, 0.42f to 1f, 0.56f to 1f,
+                            0.60f to 0f, 0.66f to 0f, 0.71f to 1f, 0.85f to 1f,
+                            0.89f to 0f, 1f to 0f
+                        )
+                    )
+                    val chipScale = keyframe(
+                        chipFraction,
+                        listOf(
+                            0f to 0.8f, 0.27f to 0.6f, 0.33f to 0.52f,
+                            0.37f to 0.8f, 0.56f to 0.6f, 0.62f to 0.52f,
+                            0.66f to 0.8f, 0.85f to 0.6f, 1f to 0.52f
+                        )
                     )
                     Box(
-                        Modifier.size(42.dp).clip(CircleShape).background(TcCard),
+                        Modifier.offset(y = (86 + chipY).dp)
+                            .size(30.dp)
+                            .graphicsLayer {
+                                alpha = chipAlpha
+                                scaleX = chipScale; scaleY = chipScale
+                            }
+                            .tcGlassSurface(
+                                RoundedCornerShape(11.dp), strong = true, small = true
+                            ),
                         contentAlignment = Alignment.Center
-                    ) { Icon(Icons.Default.ArrowForward, null, tint = TcInk) }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OnboardingText(heading: String, body: String) {
-    Spacer(Modifier.height(28.dp))
-    HandHeading(heading, size = 34)
-    Spacer(Modifier.height(12.dp))
-    Text(body, color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp)
-}
-
-@Composable
-private fun OnboardingBackupPage(animationsEnabled: Boolean) {
-    var ticked by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        if (!animationsEnabled) { ticked = 3; return@LaunchedEffect }
-        while (true) {
-            ticked = 0
-            delay(600); ticked = 1
-            delay(700); ticked = 2
-            delay(700); ticked = 3
-            delay(1800)
-        }
-    }
-    Column(Modifier.fillMaxSize()) {
-        Spacer(Modifier.height(26.dp))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Box(
-                Modifier.size(190.dp).clip(CircleShape)
-                    .border(3.dp, TcInk, CircleShape)
-                    .background(Color.White.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Cloud, null, tint = TcBlue, modifier = Modifier.size(74.dp))
-                Icon(
-                    Icons.Default.Send, null, tint = Color.White,
-                    modifier = Modifier.size(30.dp).offset(x = 4.dp, y = 6.dp)
-                )
-            }
-        }
-        Spacer(Modifier.height(24.dp))
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Backing up to Telegram", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    Text("$ticked/3", color = TcMuted, fontSize = 13.sp)
-                }
-                Spacer(Modifier.height(12.dp))
-                val samples = listOf(
-                    Triple("Photo.jpg", "2.4 MB", FileKind.Images),
-                    Triple("Notes.pdf", "310 KB", FileKind.Docs),
-                    Triple("Clip.mp4", "48 MB", FileKind.Videos)
-                )
-                samples.forEachIndexed { index, (name, size, kind) ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            Modifier.size(42.dp).clip(RoundedCornerShape(13.dp))
-                                .background(fileKindColor(kind).copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(fileKindIcon(kind, name), null, tint = fileKindColor(kind), modifier = Modifier.size(21.dp))
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                            Text(size, color = TcMuted, fontSize = 12.sp)
-                            if (index == 2 && ticked < 3) {
-                                Spacer(Modifier.height(5.dp))
-                                LinearProgressIndicator(
-                                    progress = { 0.93f },
-                                    modifier = Modifier.fillMaxWidth(0.85f).height(5.dp).clip(CircleShape),
-                                    color = TcInk, trackColor = TcSkeleton
+                        Icon(
+                            Icons.Default.InsertDriveFile, null,
+                            tint = Color(0xFF6D4FE0), modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Box(
+            Modifier.fillMaxWidth().graphicsLayer { alpha = mockAlpha },
+            contentAlignment = Alignment.Center
+        ) {
+            MockCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (complete) "Backed up to Telegram" else "Backing up to Telegram",
+                        fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        color = palette.ink, modifier = Modifier.weight(1f)
+                    )
+                    Text("$done/3", color = palette.faint, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(2.dp))
+                val samples = listOf(
+                    Triple(Icons.Default.Image, "Trip.jpg", "2.4 MB") to
+                        (Color(0xFFE2F4EA) to Color(0xFF178A4C)),
+                    Triple(Icons.Default.Description, "Notes.pdf", "310 KB") to
+                        (Color(0xFFECE7FF) to Color(0xFF5B3ED6)),
+                    Triple(Icons.Default.Videocam, "Clip.mp4", "48 MB") to
+                        (Color(0xFFFFE9E3) to Color(0xFFD95436))
+                )
+                samples.forEachIndexed { index, (sample, tile) ->
+                    val (icon, name, size) = sample
+                    val isDone = index < done
+                    val isActive = index == active
+                    Column {
+                        MockRow(icon, tile.first, tile.second, name, size) {
+                            when {
+                                isDone -> Box(
+                                    Modifier.size(23.dp).clip(CircleShape)
+                                        .background(TcGreen),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Check, null, tint = Color.White,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                                isActive -> Text(
+                                    "${(activeProgress * 100).toInt()}%",
+                                    color = palette.ink, fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                else -> Text(
+                                    "Waiting", color = palette.faint, fontSize = 12.sp
                                 )
                             }
                         }
-                        AnimatedVisibility(visible = ticked > index, enter = fadeIn()) {
+                        if (isActive) {
                             Box(
-                                Modifier.size(30.dp).clip(CircleShape).background(TcGreen),
-                                contentAlignment = Alignment.Center
-                            ) { Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(17.dp)) }
-                        }
-                        if (index == 2 && ticked < 3) {
-                            Text("93%", color = TcMuted, fontSize = 12.sp)
+                                Modifier.padding(start = 47.dp, bottom = 4.dp)
+                                    .fillMaxWidth(0.8f).height(4.dp)
+                                    .clip(CircleShape).background(Color(0xFFE0E7EF))
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth(activeProgress)
+                                        .height(4.dp).clip(CircleShape)
+                                        .background(palette.ink)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
         OnboardingText(
-            "Your Telegram,\nnow a cloud drive.",
-            "Limitless storage for files of any size. Photos, videos and documents live in your own Telegram account."
+            heading = "Your Telegram,\nnow a cloud drive.",
+            body = "Room for files of every size. Photos, videos and documents " +
+                "stay inside your own Telegram account.",
+            animationsEnabled = animationsEnabled
         )
     }
 }
 
+// ------------------------------------------------------- page 2: search
+
 @Composable
-private fun OnboardingSearchPage(animationsEnabled: Boolean) {
-    var phase by remember { mutableIntStateOf(0) } // 0 skeleton, 1 typed, 2 results
-    LaunchedEffect(Unit) {
-        if (!animationsEnabled) { phase = 2; return@LaunchedEffect }
-        while (true) {
-            phase = 0; delay(1100)
-            phase = 1; delay(900)
-            phase = 2; delay(2200)
-        }
+private fun SearchPage(animationsEnabled: Boolean) {
+    val palette = tcCurrentPalette()
+    val t = rememberLoopElapsed(animationsEnabled, periodMs = 5600, endValue = 4200)
+    // 0 skeleton+placeholder, 1 typing, 2 results (All), 3 matched (Photos)
+    val phase = when {
+        t < 700 -> 0
+        t < 1900 -> 1
+        t < 3400 -> 2
+        t < 5200 -> 3
+        else -> 0
     }
-    Column(Modifier.fillMaxSize()) {
-        Spacer(Modifier.height(34.dp))
+    var manualChip by remember { mutableStateOf<Int?>(null) }
+    val effectivePhase = when (manualChip) {
+        null -> phase
+        1 -> 3
+        else -> 2
+    }
+    val query = when (effectivePhase) {
+        0 -> "Search everything"
+        1 -> "holiday".take(((t - 700) / 165).coerceIn(0, 7))
+        else -> "holiday"
+    }
+    val chipsVisible = effectivePhase >= 2
+    val caretOn = animationsEnabled && phase == 1 && (t / 500) % 2 == 0
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(bottom = 116.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Spacer(Modifier.height(30.dp))
         Row(
-            Modifier.fillMaxWidth().clip(CircleShape).background(TcCard).padding(16.dp),
+            Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f).height(52.dp)
+                .tcGlassSurface(CircleShape, strong = true, pressed = true, small = true)
+                .padding(horizontal = 17.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Search, null, tint = TcMuted)
+            Icon(
+                Icons.Default.Search, null,
+                tint = if (palette.dark) palette.muted else Color(0xFF2C3642),
+                modifier = Modifier.size(22.dp)
+            )
             Spacer(Modifier.width(10.dp))
             Text(
-                if (phase == 0) "Search files and folders" else "sample",
-                color = if (phase == 0) TcMuted else TcInk, fontSize = 15.sp
+                query + if (caretOn) "|" else "",
+                color = if (effectivePhase == 0) palette.faint else palette.ink,
+                fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1
             )
         }
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PillChip("All", true) {}
-            PillChip("Photos", false) {}
-            PillChip("Docs", false) {}
-            PillChip("Videos", false) {}
-        }
-        Spacer(Modifier.height(16.dp))
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                if (phase < 2) {
-                    repeat(4) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).tcShimmer())
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Box(Modifier.width(150.dp).height(13.dp).clip(CircleShape).tcShimmer())
-                                Spacer(Modifier.height(7.dp))
-                                Box(Modifier.width(90.dp).height(10.dp).clip(CircleShape).tcShimmer())
-                            }
-                        }
-                    }
-                } else {
-                    val samples = listOf(
-                        Triple("Folder", "Folder", FileKind.Folders),
-                        Triple("Photo.jpg", "2.4 MB", FileKind.Images),
-                        Triple("Notes.pdf", "310 KB", FileKind.Docs),
-                        Triple("Clip.mp4", "48 MB", FileKind.Videos)
-                    )
-                    samples.forEach { (name, size, kind) ->
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                Modifier.size(44.dp).clip(RoundedCornerShape(13.dp))
-                                    .background(fileKindColor(kind).copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(fileKindIcon(kind, name), null, tint = fileKindColor(kind), modifier = Modifier.size(22.dp))
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                Text(size, color = TcMuted, fontSize = 12.sp)
-                            }
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
-                        }
-                    }
-                }
-            }
-        }
-        OnboardingText(
-            "Everything,\nin its place.",
-            "Search across your files, photos and folders, and find anything in seconds."
-        )
-    }
-}
-
-@Composable
-private fun OnboardingDevicesPage() {
-    Column(Modifier.fillMaxSize()) {
-        Spacer(Modifier.height(40.dp))
-        Box(Modifier.fillMaxWidth().height(300.dp), contentAlignment = Alignment.Center) {
-            val platforms = listOf(
-                Triple(Icons.Default.PhoneAndroid, "Android", Alignment.TopStart),
-                Triple(Icons.Default.PhoneIphone, "iOS", Alignment.TopEnd),
-                Triple(Icons.Default.LaptopWindows, "Windows", Alignment.BottomStart),
-                Triple(Icons.Default.LaptopMac, "macOS", Alignment.BottomEnd)
-            )
-            platforms.forEach { (icon, label, alignment) ->
-                Column(
-                    Modifier.align(alignment).padding(10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(contentAlignment = Alignment.TopEnd) {
-                        Box(
-                            Modifier.size(78.dp).clip(RoundedCornerShape(22.dp)).background(TcCard),
-                            contentAlignment = Alignment.Center
-                        ) { Icon(icon, null, tint = TcInk, modifier = Modifier.size(38.dp)) }
-                        Box(
-                            Modifier.size(26.dp).clip(CircleShape).background(TcFolderYellow),
-                            contentAlignment = Alignment.Center
-                        ) { Icon(Icons.Default.Star, null, tint = Color.White, modifier = Modifier.size(15.dp)) }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(label, fontSize = 13.sp, color = TcMuted, fontWeight = FontWeight.Medium)
-                }
-            }
-            Box(
-                Modifier.size(112.dp).clip(CircleShape).background(TcInk),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(54.dp)) }
-        }
-        OnboardingText(
-            "Starred once,\nsynced everywhere.",
-            "Your folders follow your Telegram account, so your files are there on every device you sign in on."
-        )
-    }
-}
-
-@Composable
-private fun OnboardingPrivatePage(animationsEnabled: Boolean) {
-    var shown by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        if (!animationsEnabled) { shown = 4; return@LaunchedEffect }
-        shown = 0
-        repeat(4) { delay(420); shown++ }
-    }
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(30.dp))
+        Spacer(Modifier.height(11.dp))
         Box(
-            Modifier.size(190.dp).clip(CircleShape)
-                .border(2.dp, Color.White.copy(alpha = 0.8f), CircleShape)
-                .background(Color.White.copy(alpha = 0.35f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Default.Shield, null, tint = TcInk, modifier = Modifier.size(118.dp))
-            Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(52.dp))
-        }
-        Spacer(Modifier.height(26.dp))
-        val benefits = listOf(
-            "Limitless storage, files of any size",
-            "Lives in your own Telegram",
-            "Sign in with Telegram, no new password",
-            "Never stored on our servers"
-        )
-        benefits.forEachIndexed { index, text ->
-            AnimatedVisibility(visible = shown > index, enter = fadeIn()) {
-                Row(
-                    Modifier.clip(CircleShape).background(TcCard)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier.size(24.dp).clip(CircleShape).background(TcGreen),
-                        contentAlignment = Alignment.Center
-                    ) { Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(14.dp)) }
-                    Spacer(Modifier.width(9.dp))
-                    Text(text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f)
+                .graphicsLayer {
+                    alpha = if (chipsVisible) 1f else 0f
+                    translationY = if (chipsVisible) 0f else 5f
                 }
-            }
-            Spacer(Modifier.height(10.dp))
+        ) {
+            TcEqualPillGroup(
+                labels = listOf("All", "Photos", "Docs", "Videos"),
+                selectedIndex = manualChip ?: if (effectivePhase == 3) 1 else 0,
+                onSelect = { manualChip = it },
+                modifier = Modifier.fillMaxWidth(),
+                height = 36.dp, gap = 6.dp, fontSize = 13,
+                enabled = chipsVisible
+            )
+        }
+        Spacer(Modifier.height(11.dp))
+        MockCard {
+            val skeleton = effectivePhase < 2
+            MockRow(
+                Icons.Default.Folder, Color(0xFFFDF0D2), Color(0xFFB7791F),
+                "Holiday 2024", "Folder · 128 items",
+                alpha = if (effectivePhase == 3) 0.38f else 1f,
+                skeleton = skeleton, highlight = if (skeleton) null else "holiday"
+            )
+            MockRow(
+                Icons.Default.Image, Color(0xFFF2708A), Color.White,
+                "holiday_beach.jpg", "Photo · 3.1 MB",
+                alpha = 1f, skeleton = skeleton,
+                highlight = if (skeleton) null else "holiday"
+            )
+            MockRow(
+                Icons.Default.Description, Color(0xFFECE7FF), Color(0xFF5B3ED6),
+                "holiday_tickets.pdf", "PDF · 420 KB",
+                alpha = if (effectivePhase == 3) 0.38f else 1f,
+                skeleton = skeleton, highlight = if (skeleton) null else "holiday"
+            )
+            MockRow(
+                Icons.Default.PlayArrow, Color(0xFFC9D2DC), Color.White,
+                "Holiday reel.mp4", "Video · 64 MB",
+                alpha = if (effectivePhase == 3) 0.38f else 1f,
+                skeleton = skeleton, highlight = if (skeleton) null else "holiday"
+            )
+            Text(
+                "1 photo matches \u201Choliday\u201D",
+                color = palette.muted, fontSize = 14.sp,
+                modifier = Modifier.padding(top = 5.dp, bottom = 3.dp)
+                    .graphicsLayer { alpha = if (effectivePhase == 3) 1f else 0f }
+            )
         }
         Box(Modifier.fillMaxWidth()) {
             Column {
                 OnboardingText(
-                    "Private\nby design.",
-                    "Files stay in your own Telegram account, never on our servers. Only you hold the keys."
+                    heading = "Everything,\nin its place.",
+                    body = "Smart folders and instant search keep every file " +
+                        "on your phone easy to find.",
+                    animationsEnabled = animationsEnabled
                 )
             }
         }
     }
 }
 
-/** AnimatedVisibility without a ColumnScope receiver (for use inside Box). */
-@Composable
-private fun FadeInVisibility(visible: Boolean, content: @Composable () -> Unit) {
-    AnimatedVisibility(visible = visible, enter = fadeIn()) { content() }
-}
+// ------------------------------------------- page 3: every file, one cloud
+
+private data class OrbitTile(val label: String, val icon: ImageVector, val color: Color)
 
 @Composable
-private fun PermissionPrimerPage(animationsEnabled: Boolean) {
-    var unlocked by remember { mutableStateOf(!animationsEnabled) }
-    LaunchedEffect(Unit) {
-        if (animationsEnabled) { delay(700); unlocked = true }
-    }
-    Column(Modifier.fillMaxSize()) {
-        Spacer(Modifier.height(36.dp))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    Icons.Default.Folder, null, tint = TcFolderYellow,
-                    modifier = Modifier.size(210.dp)
-                )
-                FadeInVisibility(visible = unlocked) {
-                    Row(
-                        Modifier.offset(y = (-58).dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(FileKind.Images, FileKind.Videos, FileKind.Docs).forEach { kind ->
+private fun FileTypesPage(animationsEnabled: Boolean) {
+    val palette = tcCurrentPalette()
+    val popElapsed = rememberOnceElapsed(animationsEnabled, capMs = 1400)
+    val loopElapsed = rememberLoopElapsed(animationsEnabled, periodMs = 4600, endValue = 2600)
+    val tiles = listOf(
+        OrbitTile("Photos", Icons.Default.Image, Color(0xFF178A4C)),
+        OrbitTile("Videos", Icons.Default.Videocam, Color(0xFF5B3ED6)),
+        OrbitTile("Documents", Icons.Default.Description, Color(0xFFD63A36)),
+        OrbitTile("APK", Icons.Default.Android, Color(0xFF2E8B3E)),
+        OrbitTile("ZIP", Icons.Default.Archive, Color(0xFF96690F)),
+        OrbitTile("Music", Icons.Default.MusicNote, Color(0xFF0B8577))
+    )
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(bottom = 116.dp)
+    ) {
+        Spacer(Modifier.height(10.dp))
+        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val stageSize = minOf(300.dp, maxWidth)
+            val scale = stageSize / 300.dp
+            Box(Modifier.size(stageSize)) {
+                Box(
+                    Modifier.size(300.dp).graphicsLayer {
+                        scaleX = scale; scaleY = scale
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
+                    }
+                ) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val centre = Offset(150.dp.toPx(), 150.dp.toPx())
+                        // Dashed orbit ring through the tile centres.
+                        drawCircle(
+                            color = if (palette.dark) {
+                                Color.White.copy(alpha = 0.30f)
+                            } else Color(0xFF5A697A).copy(alpha = 0.38f),
+                            radius = 108.dp.toPx(), center = centre,
+                            style = Stroke(
+                                width = 1.5.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(
+                                    floatArrayOf(6.dp.toPx(), 6.dp.toPx())
+                                )
+                            )
+                        )
+                        // Connector lines draw in clockwise, hold, fade.
+                        tiles.forEachIndexed { index, _ ->
+                            val angle = (-90 + index * 60) * PI / 180.0
+                            val end = Offset(
+                                centre.x + (108 * cos(angle)).toFloat().dp.toPx(),
+                                centre.y + (108 * sin(angle)).toFloat().dp.toPx()
+                            )
+                            val local = loopElapsed - (150 + index * 250)
+                            val drawProgress = progressBetween(local, 0, 830)
+                            val fade = if (local > 3950) {
+                                1f - progressBetween(local, 3950, 4600)
+                            } else 1f
+                            if (drawProgress > 0f) {
+                                drawLine(
+                                    color = Color(0xFF93A2B1).copy(alpha = fade),
+                                    start = centre,
+                                    end = Offset(
+                                        centre.x + (end.x - centre.x) * drawProgress,
+                                        centre.y + (end.y - centre.y) * drawProgress
+                                    ),
+                                    strokeWidth = 2.2.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                    }
+                    // Centre logo.
+                    val hubProgress = progressBetween(popElapsed, 0, 450)
+                    TeleCloudLogo(
+                        Modifier.align(Alignment.Center).size(80.dp).graphicsLayer {
+                            alpha = hubProgress
+                            val s = 0.7f + 0.3f * hubProgress
+                            scaleX = s; scaleY = s
+                        }
+                    )
+                    // Six tiles on the orbit, clockwise from the top.
+                    tiles.forEachIndexed { index, tile ->
+                        val angle = (-90 + index * 60) * PI / 180.0
+                        val centreX = 150 + 108 * cos(angle)
+                        val centreY = 150 + 108 * sin(angle)
+                        val pop = progressBetween(popElapsed, 100 + index * 100, 600 + index * 100)
+                        val popScale = keyframe(
+                            pop, listOf(0f to 0.55f, 0.6f to 1.08f, 1f to 1f)
+                        )
+                        val starLocal = (loopElapsed - (450 + index * 250) + 4600) % 4600
+                        val starFraction = starLocal / 4600f
+                        val starScale = keyframe(
+                            starFraction,
+                            listOf(
+                                0f to 0f, 0.07f to 1.22f, 0.11f to 1f,
+                                0.86f to 1f, 0.93f to 0f, 1f to 0f
+                            )
+                        )
+                        val starAlpha = if (animationsEnabled) {
+                            keyframe(
+                                starFraction,
+                                listOf(0f to 0f, 0.07f to 1f, 0.86f to 1f, 0.93f to 0f, 1f to 0f)
+                            )
+                        } else 1f
+                        Box(
+                            Modifier.offset(
+                                x = (centreX - 37).dp, y = (centreY - 37).dp
+                            ).size(74.dp).graphicsLayer {
+                                alpha = pop
+                                scaleX = popScale; scaleY = popScale
+                            }
+                        ) {
                             Box(
-                                Modifier.size(46.dp).clip(RoundedCornerShape(13.dp)).background(TcCard),
+                                Modifier.fillMaxSize()
+                                    .tcGlassSurface(
+                                        RoundedCornerShape(TcTileRadius), strong = true
+                                    )
+                                    .padding(bottom = 15.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(fileKindIcon(kind, null), null, tint = fileKindColor(kind), modifier = Modifier.size(23.dp))
+                                Icon(
+                                    tile.icon, null, tint = tile.color,
+                                    modifier = Modifier.size(33.dp)
+                                )
+                            }
+                            Text(
+                                tile.label, fontSize = 12.sp, color = palette.muted,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.align(Alignment.BottomCenter)
+                                    .padding(bottom = 7.dp)
+                            )
+                            Box(
+                                Modifier.align(Alignment.TopEnd)
+                                    .offset(x = 9.dp, y = (-9).dp)
+                                    .size(27.dp).graphicsLayer {
+                                        alpha = starAlpha
+                                        val s = if (animationsEnabled) starScale else 1f
+                                        scaleX = s; scaleY = s
+                                        rotationZ = (1f - s) * -30f
+                                    }
+                                    .clip(CircleShape).background(TcInk),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Star, null, tint = TcStarGold,
+                                    modifier = Modifier.size(15.dp)
+                                )
                             }
                         }
                     }
                 }
-                Box(
-                    Modifier.align(Alignment.BottomEnd).size(56.dp).clip(CircleShape)
-                        .background(if (unlocked) TcGreen else TcInk),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        if (unlocked) Icons.Default.LockOpen else Icons.Default.Lock,
-                        null, tint = Color.White, modifier = Modifier.size(27.dp)
+            }
+        }
+        OnboardingText(
+            heading = "Every file,\none cloud.",
+            body = "Photos, videos, music and documents stay in step, " +
+                "share anything, it travels with you.",
+            animationsEnabled = animationsEnabled,
+            headingTop = 8
+        )
+    }
+}
+
+// ------------------------------------------------------ page 4: private
+
+@Composable
+private fun PrivatePage(animationsEnabled: Boolean) {
+    val palette = tcCurrentPalette()
+    val elapsed = rememberOnceElapsed(animationsEnabled, capMs = 4200)
+    val loopElapsed = rememberLoopElapsed(animationsEnabled, periodMs = 2600, endValue = 0)
+    val shieldProgress = progressBetween(elapsed, 0, 950)
+    val fillProgress = progressBetween(elapsed, 520, 950)
+    val tickProgress = progressBetween(elapsed, 550, 950)
+    val pulseFraction = if (elapsed > 1150) loopElapsed / 2600f else 0f
+    val pulseAlpha = if (elapsed > 1150 && animationsEnabled) {
+        keyframe(pulseFraction, listOf(0f to 0.55f, 0.7f to 0f, 1f to 0f))
+    } else 0f
+    val pulseScale = keyframe(pulseFraction, listOf(0f to 0.92f, 0.7f to 1.28f, 1f to 1.28f))
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(bottom = 116.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Spacer(Modifier.height(14.dp))
+        Box(Modifier.size(150.dp), contentAlignment = Alignment.Center) {
+            Box(
+                Modifier.size(116.dp)
+                    .tcGlassSurface(
+                        CircleShape,
+                        fillColors = listOf(palette.glassSoft, palette.glassSoft),
+                        borderColor = Color(0xFF5A697A).copy(alpha = 0.30f)
+                    )
+            )
+            Box(
+                Modifier.size(116.dp).graphicsLayer {
+                    alpha = pulseAlpha
+                    scaleX = pulseScale; scaleY = pulseScale
+                }.border(
+                    2.dp, Color(0xFF12171B).copy(alpha = 0.16f), CircleShape
+                )
+            )
+            Canvas(Modifier.size(98.dp)) {
+                val sx = size.width / 48f
+                val sy = size.height / 48f
+                fun point(x: Float, y: Float) = Offset(x * sx, y * sy)
+                val shield = Path().apply {
+                    moveTo(24f * sx, 3.5f * sy)
+                    lineTo(41f * sx, 9.5f * sy)
+                    lineTo(41f * sx, 22.5f * sy)
+                    cubicTo(
+                        41f * sx, 33f * sy, 34f * sx, 41f * sy,
+                        24f * sx, 45.5f * sy
+                    )
+                    cubicTo(
+                        14f * sx, 41f * sy, 7f * sx, 33f * sy,
+                        7f * sx, 22.5f * sy
+                    )
+                    lineTo(7f * sx, 9.5f * sy)
+                    close()
+                }
+                if (fillProgress > 0f) {
+                    drawPath(shield, color = TcInk.copy(alpha = fillProgress))
+                }
+                val measure = PathMeasure().apply { setPath(shield, false) }
+                val segment = Path()
+                measure.getSegment(
+                    0f, measure.length * shieldProgress, segment, true
+                )
+                drawPath(
+                    segment, color = TcInk,
+                    style = Stroke(
+                        width = 2f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round
+                    )
+                )
+                if (tickProgress > 0f) {
+                    val tick = Path().apply {
+                        moveTo(15.5f * sx, 24f * sy)
+                        lineTo(21.5f * sx, 30f * sy)
+                        lineTo(33f * sx, 17.5f * sy)
+                    }
+                    val tickMeasure = PathMeasure().apply { setPath(tick, false) }
+                    val tickSegment = Path()
+                    tickMeasure.getSegment(
+                        0f, tickMeasure.length * tickProgress, tickSegment, true
+                    )
+                    drawPath(
+                        tickSegment, color = Color.White,
+                        style = Stroke(
+                            width = 4f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round
+                        )
                     )
                 }
             }
         }
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "Your files · Photos · Videos · Docs",
-            color = TcMuted, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
+        Spacer(Modifier.height(34.dp))
+        val benefits = listOf(
+            "Files of any size, no storage cap",
+            "Stored in your own Telegram",
+            "Telegram sign-in, no extra password",
+            "Nothing kept on our servers"
         )
+        Column(
+            Modifier.width(IntrinsicSize.Max),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            benefits.forEachIndexed { index, text ->
+                val progress = progressBetween(elapsed, 620 + index * 160, 1070 + index * 160)
+                Row(
+                    Modifier.fillMaxWidth().height(40.dp)
+                        .graphicsLayer {
+                            alpha = progress
+                            translationY = (1f - progress) * 12f
+                        }
+                        .tcGlassSurface(CircleShape, strong = true, small = true)
+                        .padding(start = 10.dp, end = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(22.dp).clip(CircleShape).background(TcGreen),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Check, null, tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        color = palette.ink, maxLines = 1
+                    )
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth()) {
+            Column {
+                OnboardingText(
+                    heading = "Private\nby design.",
+                    body = "Your files stay in your Telegram account, not on " +
+                        "our servers, the keys stay with you.",
+                    animationsEnabled = animationsEnabled,
+                    headingTop = 36
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- permission primer
+
+@Composable
+private fun PermissionPrimerPage(animationsEnabled: Boolean) {
+    val t = rememberLoopElapsed(animationsEnabled, periodMs = 4400, endValue = 2200)
+
+    fun cardPhase(delayMs: Int): Triple<Float, Float, Float> {
+        if (!animationsEnabled) return Triple(1f, 0f, 1f)
+        val local = (t - delayMs + 4400) % 4400
+        val f = local / 4400f
+        val alpha = keyframe(
+            f, listOf(0f to 0f, 0.16f to 1f, 0.74f to 1f, 0.90f to 0f, 1f to 0f)
+        )
+        val y = keyframe(
+            f, listOf(0f to 54f, 0.16f to 0f, 0.44f to -6f, 0.74f to 0f, 0.90f to 52f, 1f to 52f)
+        )
+        val scale = keyframe(
+            f, listOf(0f to 0.84f, 0.16f to 1f, 0.74f to 1f, 0.90f to 0.86f, 1f to 0.86f)
+        )
+        return Triple(alpha, y, scale)
+    }
+
+    val lockFraction = t / 4400f
+    val lockGreen = if (!animationsEnabled) 1f else keyframe(
+        lockFraction,
+        listOf(0f to 0f, 0.08f to 0f, 0.20f to 1f, 0.78f to 1f, 0.90f to 0f, 1f to 0f)
+    )
+    val labelAlpha = if (!animationsEnabled) 1f else keyframe(
+        lockFraction,
+        listOf(0f to 0.35f, 0.10f to 0.35f, 0.24f to 1f, 0.80f to 1f, 0.92f to 0.35f, 1f to 0.35f)
+    )
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(bottom = 104.dp)
+    ) {
+        Spacer(Modifier.height(40.dp))
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 252.dp, height = 212.dp)) {
+                // Folder back and tab.
+                Box(
+                    Modifier.offset(x = 2.dp, y = 34.dp).size(width = 92.dp, height = 30.dp)
+                        .clip(RoundedCornerShape(topStart = 15.dp, topEnd = 20.dp))
+                        .background(TcFolderYellow)
+                )
+                Box(
+                    Modifier.offset(y = 52.dp).fillMaxWidth().height(160.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(TcFolderYellow)
+                )
+                // Cards popping out of the folder.
+                val photo = cardPhase(150)
+                Box(
+                    Modifier.offset(x = 24.dp, y = 8.dp).size(width = 72.dp, height = 86.dp)
+                        .graphicsLayer {
+                            alpha = photo.first
+                            translationY = photo.second
+                            scaleX = photo.third; scaleY = photo.third
+                            rotationZ = -7f
+                        }
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xFFFF9A5C), Color(0xFFF2708A), Color(0xFF4A3A8C))
+                            )
+                        )
+                ) {
+                    Box(
+                        Modifier.align(Alignment.Center).offset(y = 8.dp)
+                            .size(26.dp).clip(CircleShape)
+                            .background(Color(0xFFFFE9B8))
+                    )
+                }
+                val video = cardPhase(320)
+                Box(
+                    Modifier.offset(x = 90.dp, y = (-6).dp).size(width = 72.dp, height = 86.dp)
+                        .graphicsLayer {
+                            alpha = video.first
+                            translationY = video.second
+                            scaleX = video.third; scaleY = video.third
+                        }
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF262C34), Color(0xFF12171B))
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.22f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.PlayArrow, null, tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                val doc = cardPhase(490)
+                Column(
+                    Modifier.offset(x = 156.dp, y = 10.dp).size(width = 72.dp, height = 86.dp)
+                        .graphicsLayer {
+                            alpha = doc.first
+                            translationY = doc.second
+                            scaleX = doc.third; scaleY = doc.third
+                            rotationZ = 7f
+                        }
+                        .tcGlassSurface(RoundedCornerShape(17.dp), strong = true)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        Modifier.size(20.dp).clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFFDDD3FF))
+                    )
+                    repeat(3) { line ->
+                        Box(
+                            Modifier.fillMaxWidth(if (line == 1) 0.62f else 0.88f)
+                                .height(5.dp).clip(CircleShape)
+                                .background(Color(0xFFD5DDE6))
+                        )
+                    }
+                }
+                // Folder front with label.
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(122.dp)
+                        .tcGlassSurface(
+                            RoundedCornerShape(26.dp),
+                            fillColors = listOf(
+                                Color(0xFFFFD166).copy(alpha = 0.92f),
+                                Color(0xFFF3B539).copy(alpha = 0.88f)
+                            ),
+                            borderColor = Color.White.copy(alpha = 0.55f)
+                        )
+                ) {
+                    Column(
+                        Modifier.align(Alignment.BottomStart)
+                            .padding(start = 19.dp, bottom = 17.dp)
+                            .graphicsLayer { alpha = labelAlpha }
+                    ) {
+                        Text(
+                            "Your files", fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold, color = Color(0xFF5C4303)
+                        )
+                        Text(
+                            "Photos · Videos · Docs", fontSize = 13.sp,
+                            color = Color(0xFF7A5A10)
+                        )
+                    }
+                }
+                // Lock badge: dark, then green while cards are out.
+                Box(
+                    Modifier.align(Alignment.TopEnd)
+                        .offset(x = 17.dp, y = 2.dp)
+                        .size(55.dp).graphicsLayer {
+                            val s = 0.88f + 0.12f * lockGreen
+                            scaleX = s; scaleY = s
+                        }
+                        .clip(CircleShape)
+                        .background(lerp(Color(0xFF20252B), TcGreen, lockGreen)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        if (lockGreen > 0.5f) Icons.Default.LockOpen else Icons.Default.Lock,
+                        null, tint = Color.White, modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        }
         OnboardingText(
-            "One last thing.",
-            "TeleCloud needs access to photos, videos, audio and documents on this device to browse, search and back them up. You can change this anytime in Settings."
+            heading = "One last\nthing.",
+            body = "To show and organise your photos, videos and files, " +
+                "TeleCloud needs access to your storage. You can change " +
+                "this anytime in Settings.",
+            animationsEnabled = animationsEnabled,
+            headingTop = 56
         )
     }
 }

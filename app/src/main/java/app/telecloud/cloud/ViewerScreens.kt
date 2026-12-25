@@ -15,6 +15,9 @@ import android.net.Uri
 import android.view.View
 import android.widget.VideoView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -52,7 +55,9 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -67,7 +72,11 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
@@ -84,6 +93,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -100,6 +110,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,6 +119,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -172,6 +184,7 @@ private fun findActivity(context: Context): Activity? {
  * Download when the item is already uploaded or from the cloud. A null
  * [onShare] falls back to the system share sheet.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhotoViewerScreen(
     items: List<ViewerMediaItem>,
@@ -180,6 +193,7 @@ fun PhotoViewerScreen(
     onShare: ((ViewerMediaItem) -> Unit)? = null,
     onUpload: ((ViewerMediaItem) -> Unit)? = null,
     onDownload: ((ViewerMediaItem) -> Unit)? = null,
+    onDelete: ((ViewerMediaItem) -> Unit)? = null,
     onIndexChange: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -216,10 +230,11 @@ fun PhotoViewerScreen(
             lastInteraction = System.currentTimeMillis()
         }
     }
+    // UI file timing: photo chrome auto-hides after 4s, video after 3s
     LaunchedEffect(chromeVisible, lastInteraction) {
         if (chromeVisible) {
-            delay(3000)
-            if (System.currentTimeMillis() - lastInteraction >= 2900) chromeVisible = false
+            delay(4000)
+            if (System.currentTimeMillis() - lastInteraction >= 3900) chromeVisible = false
         }
     }
 
@@ -242,21 +257,27 @@ fun PhotoViewerScreen(
             )
         }
 
+        val chromeSlidePx = with(LocalDensity.current) { 14.dp.roundToPx() }
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
+            enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { -chromeSlidePx },
+            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { -chromeSlidePx },
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Row(
                 Modifier.fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                            listOf(
+                                Color.Black.copy(alpha = 0.78f),
+                                Color.Black.copy(alpha = 0.38f),
+                                Color.Transparent
+                            )
                         )
                     )
                     .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp)
+                    .padding(top = 8.dp, bottom = 28.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onClose) {
@@ -281,37 +302,106 @@ fun PhotoViewerScreen(
                         maxLines = 1
                     )
                 }
+                var showMore by remember { mutableStateOf(false) }
+                var showInfo by remember { mutableStateOf(false) }
+                IconButton(onClick = { interact(); showMore = true }) {
+                    Icon(
+                        Icons.Default.MoreVert, "More actions",
+                        tint = Color.White, modifier = Modifier.size(27.dp)
+                    )
+                }
+                if (showMore) {
+                    ModalBottomSheet(
+                        onDismissRequest = { showMore = false },
+                        containerColor = TcCardNow,
+                        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+                    ) {
+                        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                            Text(
+                                currentItem.name, fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold, color = TcInkNow, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                viewerMetaText(currentItem, pagerState.currentPage, items.size),
+                                color = TcMutedNow, fontSize = 14.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            ViewerMoreRow(Icons.Default.Info, "File info", viewerMetaText(currentItem, pagerState.currentPage, items.size)) {
+                                showMore = false; showInfo = true
+                            }
+                            ViewerMoreRow(
+                                if (currentItem.isUploaded) Icons.Default.CloudDownload
+                                else Icons.Default.CloudUpload,
+                                if (currentItem.isUploaded) "Download" else "Upload",
+                                if (currentItem.isUploaded) {
+                                    "Save this uploaded file to the phone"
+                                } else "Upload this file to Telegram"
+                            ) {
+                                showMore = false
+                                if (currentItem.isUploaded) onDownload?.invoke(currentItem)
+                                else onUpload?.invoke(currentItem)
+                            }
+                            ViewerMoreRow(Icons.Default.Share, "Share", "Share this photo") {
+                                showMore = false
+                                if (onShare != null) onShare(currentItem)
+                                else launchViewerShare(context, currentItem, isVideo = false)
+                            }
+                            if (onDelete != null) {
+                                ViewerMoreRow(Icons.Default.Delete, "Delete", "", danger = true) {
+                                    showMore = false; onDelete(currentItem)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showInfo) {
+                    AlertDialog(
+                        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+                        onDismissRequest = { showInfo = false },
+                        title = {
+                            Text(currentItem.name, fontWeight = FontWeight.Bold, color = TcInkNow)
+                        },
+                        text = {
+                            Text(
+                                viewerMetaText(currentItem, pagerState.currentPage, items.size) +
+                                    if (currentItem.isUploaded) " · Uploaded" else " · On this device",
+                                color = TcMutedNow
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showInfo = false }) {
+                                Text("Close", color = TcInkNow)
+                            }
+                        }
+                    )
+                }
             }
         }
 
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn() + slideInVertically { it },
-            exit = fadeOut() + slideOutVertically { it },
+            enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { chromeSlidePx },
+            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { chromeSlidePx },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Row(
                 Modifier.fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.40f),
+                                Color.Black.copy(alpha = 0.82f)
+                            )
                         )
                     )
                     .navigationBarsPadding()
                     .padding(horizontal = 34.dp)
-                    .padding(top = 18.dp, bottom = 14.dp),
+                    .padding(top = 28.dp, bottom = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ViewerBottomAction(
-                    icon = Icons.Default.Share,
-                    label = "Share",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        interact()
-                        if (onShare != null) onShare(currentItem)
-                        else launchViewerShare(context, currentItem, isVideo = false)
-                    }
-                )
+                // UI file order: Upload or Download first, then Share
                 ViewerBottomAction(
                     icon = if (currentItem.isUploaded) Icons.Default.CloudDownload
                     else Icons.Default.CloudUpload,
@@ -321,6 +411,16 @@ fun PhotoViewerScreen(
                         interact()
                         if (currentItem.isUploaded) onDownload?.invoke(currentItem)
                         else onUpload?.invoke(currentItem)
+                    }
+                )
+                ViewerBottomAction(
+                    icon = Icons.Default.Share,
+                    label = "Share",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        interact()
+                        if (onShare != null) onShare(currentItem)
+                        else launchViewerShare(context, currentItem, isVideo = false)
                     }
                 )
             }
@@ -336,15 +436,44 @@ private fun ViewerBottomAction(
     onClick: () -> Unit
 ) {
     Column(
-        modifier
+        modifier.height(64.dp)
             .clip(RoundedCornerShape(18.dp))
-            .clickable { onClick() }
-            .padding(vertical = 10.dp),
+            .pressScaleClick(onClick = onClick)
+            .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(icon, label, tint = Color.White, modifier = Modifier.size(28.dp))
         Spacer(Modifier.height(5.dp))
         Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun ViewerMoreRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().pressScaleClick(onClick = onClick)
+            .padding(vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            icon, null,
+            tint = if (danger) Color(0xFFB3261E) else TcInkNow,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                color = if (danger) Color(0xFFB3261E) else TcInkNow
+            )
+            if (subtitle.isNotBlank()) Text(subtitle, color = TcMutedNow, fontSize = 13.sp)
+        }
     }
 }
 
@@ -358,9 +487,16 @@ private fun ZoomablePhoto(
     val bitmap by produceState<Bitmap?>(null, item.uri) {
         value = withContext(Dispatchers.IO) { decodeViewerBitmap(context, item.uri) }
     }
-    var scale by remember(item.uri) { mutableFloatStateOf(1f) }
-    var offset by remember(item.uri) { mutableStateOf(Offset.Zero) }
+    // Animated zoom/pan: pinch and pan snap to the finger, double-tap
+    // animates to the tapped point with the UI file ease curve.
+    val scaleAnim = remember(item.uri) { Animatable(1f) }
+    val offsetXAnim = remember(item.uri) { Animatable(0f) }
+    val offsetYAnim = remember(item.uri) { Animatable(0f) }
+    val scale = scaleAnim.value
+    val offset = Offset(offsetXAnim.value, offsetYAnim.value)
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    val zoomScope = rememberCoroutineScope()
+    val zoomEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
 
     fun clampedOffset(candidate: Offset, forScale: Float): Offset {
         val maxX = containerSize.width * (forScale - 1f) / 2f
@@ -379,13 +515,28 @@ private fun ZoomablePhoto(
             .pointerInput(item.uri) {
                 detectTapGestures(
                     onTap = { onTap() },
-                    onDoubleTap = {
-                        if (scale > 1.01f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                        } else {
-                            scale = 2.5f
-                            offset = Offset.Zero
+                    onDoubleTap = { tap ->
+                        zoomScope.launch {
+                            if (scaleAnim.value > 1.01f) {
+                                launch { scaleAnim.animateTo(1f, tween(300, easing = zoomEase)) }
+                                launch { offsetXAnim.animateTo(0f, tween(300, easing = zoomEase)) }
+                                offsetYAnim.animateTo(0f, tween(300, easing = zoomEase))
+                            } else {
+                                val target = 2.5f
+                                val centre = Offset(
+                                    containerSize.width / 2f, containerSize.height / 2f
+                                )
+                                val targetOffset = clampedOffset(
+                                    Offset(
+                                        (centre.x - tap.x) * (target - 1f),
+                                        (centre.y - tap.y) * (target - 1f)
+                                    ),
+                                    target
+                                )
+                                launch { scaleAnim.animateTo(target, tween(300, easing = zoomEase)) }
+                                launch { offsetXAnim.animateTo(targetOffset.x, tween(300, easing = zoomEase)) }
+                                offsetYAnim.animateTo(targetOffset.y, tween(300, easing = zoomEase))
+                            }
                         }
                     }
                 )
@@ -409,26 +560,38 @@ private fun ZoomablePhoto(
                                 )
                                 val distance = hypot(first.x - second.x, first.y - second.y)
                                 if (previousDistance > 0f && distance > 0f) {
-                                    val newScale = (scale * distance / previousDistance)
-                                        .coerceIn(1f, 5f)
-                                    scale = newScale
-                                    offset = if (newScale <= 1.01f) {
+                                    val newScale = (scaleAnim.value * distance / previousDistance)
+                                        .coerceIn(1f, 4f)
+                                    zoomScope.launch { scaleAnim.snapTo(newScale) }
+                                    val snapped = if (newScale <= 1.01f) {
                                         Offset.Zero
                                     } else {
                                         clampedOffset(
-                                            offset + (centroid - previousCentroid), newScale
+                                            Offset(offsetXAnim.value, offsetYAnim.value) +
+                                                (centroid - previousCentroid),
+                                            newScale
                                         )
+                                    }
+                                    zoomScope.launch {
+                                        offsetXAnim.snapTo(snapped.x)
+                                        offsetYAnim.snapTo(snapped.y)
                                     }
                                 }
                                 previousDistance = distance
                                 previousCentroid = centroid
                                 pressed.forEach { it.consume() }
                             }
-                            pressed.size == 1 && scale > 1.01f -> {
+                            pressed.size == 1 && scaleAnim.value > 1.01f -> {
                                 val change = pressed[0]
-                                offset = clampedOffset(
-                                    offset + (change.position - change.previousPosition), scale
+                                val panned = clampedOffset(
+                                    Offset(offsetXAnim.value, offsetYAnim.value) +
+                                        (change.position - change.previousPosition),
+                                    scaleAnim.value
                                 )
+                                zoomScope.launch {
+                                    offsetXAnim.snapTo(panned.x)
+                                    offsetYAnim.snapTo(panned.y)
+                                }
                                 change.consume()
                                 previousDistance = 0f
                             }
@@ -1040,8 +1203,8 @@ fun VideoViewerScreen(
         // Centre HUD pill.
         AnimatedVisibility(
             visible = hudLabel != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Row(
@@ -1109,8 +1272,8 @@ fun VideoViewerScreen(
 
         AnimatedVisibility(
             visible = chromeVisible && !locked,
-            enter = fadeIn(),
-            exit = fadeOut()
+            enter = fadeIn(tween(250)),
+            exit = fadeOut(tween(250))
         ) {
             Column(Modifier.fillMaxSize()) {
                 Row(

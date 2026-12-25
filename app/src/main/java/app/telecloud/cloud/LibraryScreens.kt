@@ -13,17 +13,29 @@ import android.util.Size
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,9 +46,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +71,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 data class MediaItem(val id: Long, val uri: Uri, val isVideo: Boolean, val bucket: String, val dateAdded: Long, val name: String = "", val sizeBytes: Long = -1L)
 
@@ -66,6 +85,34 @@ internal fun formatBytes(bytes: Long): String {
     for (u in units) { unit = u; if (value < 1024) break; value /= 1024 }
     return String.format(java.util.Locale.US, "%.1f %s", value, unit)
 }
+
+/** Glass + neumorphic surface from the UI file, following the Sector A
+ *  light/dark palette: translucent gradient, hairline, soft raised shadow. */
+@Composable
+internal fun Modifier.tcGlass(radius: Int = 20): Modifier {
+    val palette = tcCurrentPalette()
+    return this
+        .shadow(8.dp, RoundedCornerShape(radius.dp), clip = false)
+        .clip(RoundedCornerShape(radius.dp))
+        .background(Brush.linearGradient(palette.glassStrong))
+        .border(1.dp, palette.glassLine, RoundedCornerShape(radius.dp))
+}
+
+/** Palette colours for Sector D screens, so text/icons keep contrast in
+ *  both light and dark themes. */
+internal val TcInkNow: Color @Composable get() = tcCurrentPalette().ink
+internal val TcMutedNow: Color @Composable get() = tcCurrentPalette().muted
+internal val TcCardNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color(0xFF182130) else TcCard
+internal val TcSelectedNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color.White else TcInk
+internal val TcSelectedFgNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) TcInk else Color.White
+
+/** Oval (arch) cover shape used by People in the UI file. */
+internal val TcOvalShape = RoundedCornerShape(
+    topStartPercent = 50, topEndPercent = 50, bottomStartPercent = 46, bottomEndPercent = 46
+)
 
 private fun imagesPermission(): String =
     if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
@@ -136,13 +183,15 @@ fun loadThumbnailBitmap(context: Context, uri: Uri, sizePx: Int): Bitmap? {
 }
 
 @Composable
-fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14) {
+fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14, oval: Boolean = false) {
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(null, item.uri) {
         value = withContext(Dispatchers.IO) { loadThumbnailBitmap(context, item.uri, 320) }
     }
+    val thumbShape = if (oval) TcOvalShape else RoundedCornerShape(corner.dp)
     Box(
-        modifier.clip(RoundedCornerShape(corner.dp)).background(TcSkeleton),
+        modifier.clip(thumbShape).background(TcSkeleton)
+            .border(1.dp, Color.White.copy(alpha = 0.42f), thumbShape),
         contentAlignment = Alignment.Center
     ) {
         val bmp = bitmap
@@ -157,19 +206,26 @@ fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14)
         } else {
             Icon(
                 if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image,
-                null, tint = TcMuted
+                null, tint = TcMutedNow
             )
         }
         if (item.isVideo) {
-            Box(
-                Modifier.align(Alignment.BottomEnd).padding(6.dp).size(26.dp)
-                    .clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp)) }
+            Row(
+                Modifier.align(Alignment.BottomStart).padding(7.dp)
+                    .clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+                    .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(3.dp))
+                Text("Video", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -190,8 +246,56 @@ fun GalleryScreen(onBack: () -> Unit) {
     var sortNewest by remember { mutableStateOf(true) }
     var selectMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val galleryListState = rememberLazyListState()
     var playingVideo by remember { mutableStateOf<MediaItem?>(null) }
     var viewingPhoto by remember { mutableStateOf<MediaItem?>(null) }
+    // Pinch density: live scale while pinching, clicks suppressed briefly after.
+    var pinchScale by remember { mutableFloatStateOf(1f) }
+    var suppressClickUntil by remember { mutableLongStateOf(0L) }
+    var pendingDeleteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val deleteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK && pendingDeleteIds.isNotEmpty()) {
+            items = items.orEmpty().filter { "${it.isVideo}-${it.id}" !in pendingDeleteIds }
+            selectedIds = emptySet(); selectMode = false
+            Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
+        }
+        pendingDeleteIds = emptySet()
+    }
+    fun shareSelected() {
+        val uris = items.orEmpty()
+            .filter { "${it.isVideo}-${it.id}" in selectedIds }.map { it.uri }
+        if (uris.isEmpty()) return
+        try {
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, ArrayList(uris))
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(android.content.Intent.createChooser(send, "Share media"))
+        } catch (_: Exception) { }
+    }
+    fun deleteSelected() {
+        val targets = items.orEmpty().filter { "${it.isVideo}-${it.id}" in selectedIds }
+        if (targets.isEmpty()) return
+        if (Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(context, "Deleting needs Android 11 or newer.", Toast.LENGTH_LONG).show()
+            return
+        }
+        pendingDeleteIds = selectedIds
+        try {
+            val request = MediaStore.createDeleteRequest(
+                context.contentResolver, targets.map { it.uri }
+            )
+            deleteLauncher.launch(
+                androidx.activity.result.IntentSenderRequest.Builder(request.intentSender).build()
+            )
+        } catch (_: Exception) {
+            pendingDeleteIds = emptySet()
+            Toast.makeText(context, "Could not start delete.", Toast.LENGTH_LONG).show()
+        }
+    }
 
     LaunchedEffect(granted) {
         if (granted) {
@@ -297,58 +401,45 @@ fun GalleryScreen(onBack: () -> Unit) {
             else -> true
         }
     }
-    val sources = listOf("All", "Camera", "Screenshots", "Downloads", "Other")
+    val sources = listOf("All", "Camera", "Screenshots", "Downloads", "WhatsApp", "Other")
     fun sourceOf(item: MediaItem): String = when {
         item.bucket.contains("camera", true) || item.bucket.equals("DCIM", true) -> "Camera"
         item.bucket.contains("screenshot", true) -> "Screenshots"
         item.bucket.contains("download", true) -> "Downloads"
+        item.bucket.contains("whatsapp", true) -> "WhatsApp"
         else -> "Other"
     }
     val visible = bySegment
         .filter { source == "All" || sourceOf(it) == source }
         .let { list -> if (sortNewest) list else list.sortedBy { it.dateAdded } }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            BlackCircleButton(
-                if (selectMode) Icons.Default.Close else Icons.Default.ArrowBack,
-                if (selectMode) "Exit select mode" else "Back",
-                { if (selectMode) { selectMode = false; selectedIds = emptySet() } else onBack() }
-            )
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 184.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                HandHeading(if (selectMode) "${selectedIds.size} selected" else "Gallery", size = 27)
+                HandHeading("Gallery", size = 32)
                 Text(
-                    if (items == null) "On this device"
-                    else "${all.count { !it.isVideo }} photos · ${all.count { it.isVideo }} videos",
-                    color = TcMuted, fontSize = 13.sp
+                    when {
+                        selectMode -> "${selectedIds.size} selected"
+                        items == null -> "On this device"
+                        else -> "${all.count { !it.isVideo }} photos \u00b7 ${all.count { it.isVideo }} videos"
+                    },
+                    color = TcMutedNow, fontSize = 14.sp
                 )
             }
-            if (selectMode) {
-                BlackCircleButton(Icons.Default.Share, "Share selected", {
-                    val uris = visible.filter { "${it.isVideo}-${it.id}" in selectedIds }.map { it.uri }
-                    if (uris.isNotEmpty()) {
-                        try {
-                            val send = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
-                                type = "*/*"
-                                putParcelableArrayListExtra(
-                                    android.content.Intent.EXTRA_STREAM, ArrayList(uris)
-                                )
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(android.content.Intent.createChooser(send, "Share media"))
-                        } catch (_: Exception) { }
-                    }
-                })
-                Spacer(Modifier.width(10.dp))
-            }
-            BlackCircleButton(Icons.Default.GridView, "Grid size", {
-                gridColumns = if (gridColumns == 3) 4 else 3
-            })
+            BlackCircleButton(
+                Icons.Default.GridView,
+                "Grid density: $gridColumns columns. Tap to change, or pinch the grid",
+                {
+                    gridColumns = if (gridColumns >= 5) 2 else gridColumns + 1
+                    Toast.makeText(context, "$gridColumns columns", Toast.LENGTH_SHORT).show()
+                }
+            )
             Spacer(Modifier.width(10.dp))
             var sortMenu by remember { mutableStateOf(false) }
             Box {
-                BlackCircleButton(Icons.Default.Sort, "Sort", { sortMenu = true })
+                BlackCircleButton(Icons.Default.Tune, "Sort and filter gallery", { sortMenu = true })
                 DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
                     DropdownMenuItem(text = { Text("Newest first") }, onClick = { sortNewest = true; sortMenu = false })
                     DropdownMenuItem(text = { Text("Oldest first") }, onClick = { sortNewest = false; sortMenu = false })
@@ -356,23 +447,25 @@ fun GalleryScreen(onBack: () -> Unit) {
                 }
             }
         }
-        // Segmented tabs
+        // Segmented tabs: glass track, sliding-look dark pill (colour animated)
         Row(
-            Modifier.fillMaxWidth().clip(CircleShape).background(Color.White.copy(alpha = 0.65f)).padding(5.dp),
+            Modifier.fillMaxWidth().tcGlass(999).padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             listOf("All", "Photos", "Videos", "Albums").forEach { label ->
+                val selected = segment == label
+                val bg by animateColorAsState(
+                    if (selected) TcSelectedNow else Color.Transparent, tween(250), label = "segBg"
+                )
+                val fg by animateColorAsState(
+                    if (selected) TcSelectedFgNow else TcMutedNow, tween(250), label = "segFg"
+                )
                 Box(
-                    Modifier.weight(1f).clip(CircleShape)
-                        .background(if (segment == label) TcInk else Color.Transparent)
-                        .pressScaleClick(onClick = { segment = label })
-                        .padding(vertical = 10.dp),
+                    Modifier.weight(1f).height(38.dp).clip(CircleShape).background(bg)
+                        .pressScaleClick(onClick = { segment = label }),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                        color = if (segment == label) Color.White else TcInk
-                    )
+                    Text(label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = fg)
                 }
             }
         }
@@ -383,7 +476,63 @@ fun GalleryScreen(onBack: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 sources.forEach { label ->
-                    PillChip(label, source == label) { source = label }
+                    val selected = source == label
+                    val bg by animateColorAsState(
+                        if (selected) TcSelectedNow else TcCardNow,
+                        tween(200), label = "srcBg"
+                    )
+                    Box(
+                        Modifier.width(132.dp).height(40.dp).clip(CircleShape).background(bg)
+                            .border(
+                                1.dp,
+                                if (selected) Color.Transparent else Color.White.copy(alpha = 0.85f),
+                                CircleShape
+                            )
+                            .pressScaleClick(onClick = { source = label }),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                            color = if (selected) TcSelectedFgNow else TcInkNow, maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+        // Stable select bar: fixed 48dp height, equal pills, no jump while selecting
+        AnimatedVisibility(
+            visible = selectMode,
+            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
+            exit = shrinkVertically(tween(250)) + fadeOut(tween(200))
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                listOf("Share", "Delete", "Cancel").forEach { label ->
+                    val isCancel = label == "Cancel"
+                    Box(
+                        Modifier.weight(1f).height(48.dp).clip(CircleShape)
+                            .background(if (isCancel) TcCardNow else TcSelectedNow)
+                            .border(
+                                1.dp,
+                                if (isCancel) Color.White.copy(alpha = 0.85f) else Color.Transparent,
+                                CircleShape
+                            )
+                            .pressScaleClick(onClick = {
+                                when (label) {
+                                    "Share" -> shareSelected()
+                                    "Delete" -> deleteSelected()
+                                    else -> { selectMode = false; selectedIds = emptySet() }
+                                }
+                            }),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                            color = if (isCancel) TcInkNow else TcSelectedFgNow, maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -399,8 +548,8 @@ fun GalleryScreen(onBack: () -> Unit) {
                     Button(
                         onClick = { launcher.launch(arrayOf(imagesPermission(), videoPermission())) },
                         shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcInk)
-                    ) { Text("Allow media access", color = Color.White) }
+                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                    ) { Text("Allow media access", color = TcSelectedFgNow) }
                 }
             }
             items == null -> {
@@ -431,21 +580,34 @@ fun GalleryScreen(onBack: () -> Unit) {
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(albums, key = { it.first }) { (name, albumItems) ->
-                            WhiteCard(Modifier.fillMaxWidth(), onClick = {
-                                source = when {
-                                    name.contains("camera", true) -> "Camera"
-                                    name.contains("screenshot", true) -> "Screenshots"
-                                    name.contains("download", true) -> "Downloads"
-                                    else -> "Other"
-                                }
-                                segment = "All"
-                            }) {
-                                Column(Modifier.padding(10.dp)) {
-                                    MediaThumb(albumItems.first(), Modifier.fillMaxWidth().aspectRatio(1.25f))
-                                    Spacer(Modifier.height(10.dp))
-                                    Text(name, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                    Text("${albumItems.size} items", color = TcMuted, fontSize = 12.sp)
-                                }
+                            Column(
+                                Modifier.fillMaxWidth().tcGlass(22)
+                                    .pressScaleClick(onClick = {
+                                        source = when {
+                                            name.contains("camera", true) -> "Camera"
+                                            name.contains("screenshot", true) -> "Screenshots"
+                                            name.contains("download", true) -> "Downloads"
+                                            name.contains("whatsapp", true) -> "WhatsApp"
+                                            else -> "Other"
+                                        }
+                                        segment = "All"
+                                    })
+                                    .padding(start = 9.dp, end = 9.dp, top = 9.dp, bottom = 12.dp)
+                            ) {
+                                MediaThumb(
+                                    albumItems.first(),
+                                    Modifier.fillMaxWidth().height(110.dp), corner = 15
+                                )
+                                Spacer(Modifier.height(9.dp))
+                                Text(
+                                    name, fontWeight = FontWeight.SemiBold, fontSize = 16.5.sp,
+                                    color = TcInkNow, maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                )
+                                Text(
+                                    "${albumItems.size} items", color = TcMutedNow, fontSize = 13.5.sp,
+                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                )
                             }
                         }
                     }
@@ -472,60 +634,133 @@ fun GalleryScreen(onBack: () -> Unit) {
                     else -> dateFormat.format(java.util.Date(dateAddedSec * 1000))
                 }
                 val sections = visible.groupBy { sectionLabel(it.dateAdded) }
-                LazyColumn(Modifier.fillMaxSize()) {
-                    sections.forEach { (label, sectionItems) ->
-                        item(key = "section-$label") {
-                            Row(
-                                Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                TextButton(onClick = {
-                                    selectMode = true
-                                    selectedIds = selectedIds +
-                                        sectionItems.map { "${it.isVideo}-${it.id}" }.toSet()
-                                }) { Text("Select") }
-                            }
-                        }
-                        item(key = "grid-$label") {
-                            val rows = (sectionItems.size + gridColumns - 1) / gridColumns
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(gridColumns),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                userScrollEnabled = false,
-                                modifier = Modifier.fillMaxWidth()
-                                    .height((rows * (360 / gridColumns)).dp)
-                            ) {
-                                items(sectionItems, key = { "${it.isVideo}-${it.id}" }) { item ->
-                                    val key = "${item.isVideo}-${item.id}"
-                                    Box {
-                                        MediaThumb(
-                                            item,
-                                            Modifier.aspectRatio(1f).clickable {
-                                                if (selectMode) {
-                                                    selectedIds = if (key in selectedIds) {
-                                                        selectedIds - key
-                                                    } else selectedIds + key
-                                                } else if (item.isVideo) {
-                                                    playingVideo = item
-                                                } else {
-                                                    viewingPhoto = item
-                                                }
+                val gridGap = when (gridColumns) { 2 -> 8; 5 -> 4; else -> 6 }
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val cellDp = (maxWidth.value - gridGap * (gridColumns - 1)) / gridColumns
+                    LazyColumn(
+                        state = galleryListState,
+                        modifier = Modifier.fillMaxSize()
+                            .graphicsLayer { scaleX = pinchScale; scaleY = pinchScale }
+                            .pointerInput(Unit) {
+                                // Two-finger pinch changes density 2-5, like the UI
+                                // file: desired = startCols / ratio, live scale
+                                // feedback, one-finger scroll left untouched.
+                                var startDistance = 0f
+                                var startColumns = gridColumns
+                                var pinching = false
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.size >= 2) {
+                                            val distance = hypot(
+                                                pressed[0].position.x - pressed[1].position.x,
+                                                pressed[0].position.y - pressed[1].position.y
+                                            )
+                                            if (!pinching) {
+                                                pinching = true
+                                                startDistance = distance.coerceAtLeast(1f)
+                                                startColumns = gridColumns
+                                            } else if (distance > 0f) {
+                                                val desired = (startColumns / (distance / startDistance))
+                                                    .coerceIn(2f, 5f)
+                                                val target = desired.roundToInt().coerceIn(2, 5)
+                                                if (target != gridColumns) gridColumns = target
+                                                pinchScale = (target / desired).coerceIn(0.82f, 1.22f)
                                             }
-                                        )
-                                        if (selectMode) {
-                                            Box(
-                                                Modifier.align(Alignment.TopEnd).padding(6.dp).size(26.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (key in selectedIds) TcBlue
-                                                        else Color.Black.copy(alpha = 0.35f)
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                if (key in selectedIds) {
-                                                    Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                            suppressClickUntil = System.currentTimeMillis() + 350
+                                            pressed.forEach { it.consume() }
+                                        } else if (pinching) {
+                                            pinching = false
+                                            pinchScale = 1f
+                                            suppressClickUntil = System.currentTimeMillis() + 350
+                                            Toast.makeText(
+                                                context, "$gridColumns columns", Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            }
+                    ) {
+                        sections.forEach { (label, sectionItems) ->
+                            item(key = "section-$label") {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        label, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                                        color = TcInkNow, modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = {
+                                        selectMode = true
+                                        selectedIds = selectedIds +
+                                            sectionItems.map { "${it.isVideo}-${it.id}" }.toSet()
+                                    }) { Text("Select", color = TcMutedNow, fontSize = 15.sp) }
+                                }
+                            }
+                            item(key = "grid-$label") {
+                                val rows = (sectionItems.size + gridColumns - 1) / gridColumns
+                                val gridHeight = rows * cellDp + (rows - 1).coerceAtLeast(0) * gridGap
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(gridColumns),
+                                    horizontalArrangement = Arrangement.spacedBy(gridGap.dp),
+                                    verticalArrangement = Arrangement.spacedBy(gridGap.dp),
+                                    userScrollEnabled = false,
+                                    modifier = Modifier.fillMaxWidth().height(gridHeight.dp)
+                                ) {
+                                    items(sectionItems, key = { "${it.isVideo}-${it.id}" }) { item ->
+                                        val key = "${item.isVideo}-${item.id}"
+                                        Box(Modifier.animateItem(placementSpec = tween(340))) {
+                                            MediaThumb(
+                                                item,
+                                                Modifier.aspectRatio(1f)
+                                                    .then(
+                                                        if (selectMode && key in selectedIds) {
+                                                            Modifier.border(3.dp, TcBlue, RoundedCornerShape(14.dp))
+                                                        } else Modifier
+                                                    )
+                                                    .combinedClickable(
+                                                        onClick = {
+                                                            if (System.currentTimeMillis() < suppressClickUntil) {
+                                                                return@combinedClickable
+                                                            }
+                                                            if (selectMode) {
+                                                                selectedIds = if (key in selectedIds) {
+                                                                    selectedIds - key
+                                                                } else selectedIds + key
+                                                            } else if (item.isVideo) {
+                                                                playingVideo = item
+                                                            } else {
+                                                                viewingPhoto = item
+                                                            }
+                                                        },
+                                                        onLongClick = {
+                                                            selectMode = true
+                                                            selectedIds = selectedIds + key
+                                                        }
+                                                    )
+                                            )
+                                            if (selectMode) {
+                                                val badgeSize = if (gridColumns >= 5) 20 else 25
+                                                Box(
+                                                    Modifier.align(Alignment.TopEnd)
+                                                        .padding(if (gridColumns >= 5) 4.dp else 7.dp)
+                                                        .size(badgeSize.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (key in selectedIds) TcBlue
+                                                            else Color.Black.copy(alpha = 0.45f)
+                                                        )
+                                                        .border(2.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (key in selectedIds) {
+                                                        Icon(
+                                                            Icons.Default.Check, null, tint = Color.White,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -540,190 +775,6 @@ fun GalleryScreen(onBack: () -> Unit) {
     }
 }
 
-@Composable
-private fun LocalPhotoViewer(item: MediaItem, onClose: () -> Unit) {
-    val context = LocalContext.current
-    Column(
-        Modifier.fillMaxSize().background(Color.Black)
-            .padding(horizontal = 18.dp).padding(top = 18.dp, bottom = 26.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) {
-                Icon(Icons.Default.ArrowBack, "Back", tint = Color.White)
-            }
-            Text(
-                item.bucket.ifBlank { "Photo" }, color = Color.White,
-                fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = {
-                try {
-                    val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                        type = "image/*"
-                        putExtra(android.content.Intent.EXTRA_STREAM, item.uri)
-                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    context.startActivity(android.content.Intent.createChooser(send, "Share photo"))
-                } catch (_: Exception) { }
-            }) { Icon(Icons.Default.Share, "Share", tint = Color.White) }
-        }
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            MediaThumb(item, Modifier.fillMaxWidth().aspectRatio(0.85f), corner = 18)
-        }
-    }
-}
-
-@Composable
-private fun VideoPlayerScreen(item: MediaItem, onClose: () -> Unit) {
-    val context = LocalContext.current
-    var isPlaying by remember { mutableStateOf(true) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var controlsVisible by remember { mutableStateOf(true) }
-    var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val videoViewRef = remember { mutableStateOf<android.widget.VideoView?>(null) }
-
-    LaunchedEffect(controlsVisible, lastInteraction) {
-        if (controlsVisible) {
-            delay(3000)
-            if (System.currentTimeMillis() - lastInteraction >= 2900) controlsVisible = false
-        }
-    }
-    LaunchedEffect(isPlaying) {
-        while (true) {
-            videoViewRef.value?.let { view ->
-                runCatching {
-                    positionMs = view.currentPosition.toLong()
-                    if (view.duration > 0) durationMs = view.duration.toLong()
-                }
-            }
-            delay(400)
-        }
-    }
-
-    fun interact() {
-        controlsVisible = true
-        lastInteraction = System.currentTimeMillis()
-    }
-
-    Box(
-        Modifier.fillMaxSize().background(Color.Black)
-            .clickable { if (controlsVisible) controlsVisible = false else interact() }
-    ) {
-        androidx.compose.ui.viewinterop.AndroidView(
-            factory = { ctx ->
-                android.widget.VideoView(ctx).apply {
-                    setVideoURI(item.uri)
-                    setOnPreparedListener { player ->
-                        durationMs = player.duration.toLong()
-                        start()
-                        isPlaying = true
-                    }
-                    setOnCompletionListener { isPlaying = false; interact() }
-                    videoViewRef.value = this
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-        if (controlsVisible) {
-            Column(
-                Modifier.fillMaxSize().padding(horizontal = 18.dp)
-                    .padding(top = 18.dp, bottom = 26.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.Default.ArrowBack, "Back", tint = Color.White)
-                    }
-                    Text(
-                        item.bucket.ifBlank { "Video" }, color = Color.White,
-                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1
-                    )
-                    IconButton(onClick = {
-                        try {
-                            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = "video/*"
-                                putExtra(android.content.Intent.EXTRA_STREAM, item.uri)
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(android.content.Intent.createChooser(send, "Share video"))
-                        } catch (_: Exception) { }
-                    }) { Icon(Icons.Default.Share, "Share", tint = Color.White) }
-                }
-                Spacer(Modifier.weight(1f))
-                Row(
-                    Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    IconButton(onClick = {
-                        interact()
-                        videoViewRef.value?.seekTo((positionMs - 10_000).coerceAtLeast(0).toInt())
-                    }) {
-                        Icon(Icons.Default.Replay10, "Back 10 seconds", tint = Color.White, modifier = Modifier.size(38.dp))
-                    }
-                    Spacer(Modifier.width(22.dp))
-                    Box(
-                        Modifier.size(74.dp).clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.16f))
-                            .pressScaleClick(onClick = {
-                                interact()
-                                val view = videoViewRef.value ?: return@pressScaleClick
-                                if (view.isPlaying) { view.pause(); isPlaying = false }
-                                else { view.start(); isPlaying = true }
-                            }),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            if (isPlaying) "Pause" else "Play",
-                            tint = Color.White, modifier = Modifier.size(38.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(22.dp))
-                    IconButton(onClick = {
-                        interact()
-                        videoViewRef.value?.seekTo(
-                            (positionMs + 10_000).coerceAtMost(durationMs.coerceAtLeast(0)).toInt()
-                        )
-                    }) {
-                        Icon(Icons.Default.Forward10, "Forward 10 seconds", tint = Color.White, modifier = Modifier.size(38.dp))
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                var scrubbing by remember { mutableStateOf<Float?>(null) }
-                val fraction = scrubbing ?: if (durationMs > 0) {
-                    (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-                Slider(
-                    value = fraction,
-                    onValueChange = { scrubbing = it; interact() },
-                    onValueChangeFinished = {
-                        scrubbing?.let {
-                            videoViewRef.value?.seekTo((it * durationMs).toInt())
-                        }
-                        scrubbing = null
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White, activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                    )
-                )
-                Row(Modifier.fillMaxWidth()) {
-                    Text(formatVideoTime(positionMs), color = Color.White, fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
-                    Text(formatVideoTime(durationMs), color = Color.White, fontSize = 13.sp)
-                }
-            }
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { videoViewRef.value?.stopPlayback() }
-    }
-}
-
-private fun formatVideoTime(ms: Long): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    return String.format(java.util.Locale.US, "%d:%02d", totalSec / 60, totalSec % 60)
-}
-
 private data class FacePhoto(val item: MediaItem, val faceCount: Int)
 
 private suspend fun detectFaceCount(
@@ -736,6 +787,7 @@ private suspend fun detectFaceCount(
         }
 }
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun PeopleScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -750,13 +802,57 @@ fun PeopleScreen(onBack: () -> Unit) {
     var totalToScan by remember { mutableIntStateOf(0) }
     var facePhotos by remember { mutableStateOf<List<FacePhoto>?>(null) }
     var scanError by remember { mutableStateOf<String?>(null) }
-    var selected by remember { mutableStateOf<FacePhoto?>(null) }
-    var sortMode by remember { mutableStateOf("Recent") }
+    val peopleGridState = rememberLazyGridState()
+    var selectedId by remember { mutableStateOf<Long?>(null) }
     var showFaceSettings by remember { mutableStateOf(false) }
     val appSettings = remember { AppSettings(context) }
     var faceDetectionOn by remember { mutableStateOf(appSettings.faceDetection) }
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+
+    // User organisation of detected face photos, kept on this device.
+    // Detection alone cannot tell who is who, so nothing here claims an
+    // automatic same-person group: merges and names are the user's own.
+    val peoplePrefs = remember {
+        context.getSharedPreferences("telecloud_people", Context.MODE_PRIVATE)
+    }
+    fun loadLongMap(key: String): Map<Long, Long> = try {
+        val obj = org.json.JSONObject(peoplePrefs.getString(key, "{}") ?: "{}")
+        obj.keys().asSequence().mapNotNull { k ->
+            k.toLongOrNull()?.let { it to obj.optLong(k) }
+        }.toMap()
+    } catch (_: Exception) { emptyMap() }
+    fun loadLongSet(key: String): Set<Long> = try {
+        val arr = JSONArray(peoplePrefs.getString(key, "[]") ?: "[]")
+        (0 until arr.length()).map { arr.optLong(it) }.toSet()
+    } catch (_: Exception) { emptySet() }
+    var names by remember {
+        mutableStateOf<Map<Long, String>>(try {
+            val obj = org.json.JSONObject(peoplePrefs.getString("people_names", "{}") ?: "{}")
+            obj.keys().asSequence().mapNotNull { k ->
+                k.toLongOrNull()?.let { it to obj.optString(k) }
+            }.toMap()
+        } catch (_: Exception) { emptyMap() })
+    }
+    var hiddenIds by remember { mutableStateOf(loadLongSet("people_hidden")) }
+    var removedIds by remember { mutableStateOf(loadLongSet("people_removed")) }
+    var coverIds by remember { mutableStateOf(loadLongMap("people_covers")) }
+    var mergedInto by remember { mutableStateOf(loadLongMap("people_merged")) }
+    fun savePeopleState() {
+        val nameObj = org.json.JSONObject()
+        names.forEach { (k, v) -> nameObj.put(k.toString(), v) }
+        val coverObj = org.json.JSONObject()
+        coverIds.forEach { (k, v) -> coverObj.put(k.toString(), v) }
+        val mergedObj = org.json.JSONObject()
+        mergedInto.forEach { (k, v) -> mergedObj.put(k.toString(), v) }
+        peoplePrefs.edit()
+            .putString("people_names", nameObj.toString())
+            .putString("people_covers", coverObj.toString())
+            .putString("people_merged", mergedObj.toString())
+            .putString("people_hidden", JSONArray(hiddenIds.toList()).toString())
+            .putString("people_removed", JSONArray(removedIds.toList()).toString())
+            .apply()
+    }
 
     suspend fun runScan() {
         scanning = true; scanned = 0; scanError = null
@@ -784,7 +880,7 @@ fun PeopleScreen(onBack: () -> Unit) {
                 runCatching { detector.close() }
             }
             facePhotos = found
-            context.getSharedPreferences("telecloud_people", Context.MODE_PRIVATE).edit()
+            peoplePrefs.edit()
                 .putInt("last_scanned", photos.size)
                 .putInt("last_with_faces", found.size)
                 .putLong("last_scan_ms", System.currentTimeMillis())
@@ -801,48 +897,66 @@ fun PeopleScreen(onBack: () -> Unit) {
         if (granted && faceDetectionOn && facePhotos == null && !scanning) runScan()
     }
 
-    val visible = facePhotos.orEmpty()
-        .filter { query.isBlank() || it.item.bucket.contains(query, true) }
-        .let { list ->
-            if (sortMode == "Most faces") list.sortedByDescending { it.faceCount } else list
-        }
+    fun groupPhotos(personId: Long): List<FacePhoto> = facePhotos.orEmpty().filter {
+        (it.item.id == personId || mergedInto[it.item.id] == personId) &&
+            it.item.id !in removedIds
+    }
+    fun personName(personId: Long): String = names[personId]?.takeIf { it.isNotBlank() } ?: "Unnamed"
+    fun coverPhoto(person: FacePhoto): FacePhoto =
+        groupPhotos(person.item.id).firstOrNull { it.item.id == coverIds[person.item.id] } ?: person
 
-    val current = selected
+    val people = facePhotos.orEmpty().filter { photo ->
+        photo.item.id !in hiddenIds && photo.item.id !in mergedInto.keys &&
+            groupPhotos(photo.item.id).isNotEmpty() &&
+            (query.isBlank() || personName(photo.item.id).contains(query, true) ||
+                photo.item.bucket.contains(query, true))
+    }
+
+    val current = facePhotos.orEmpty().firstOrNull { it.item.id == selectedId }
     if (current != null) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                BlackCircleButton(Icons.Default.ArrowBack, "Back to People", { selected = null })
-            }
-            Spacer(Modifier.height(16.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                MediaThumb(
-                    current.item,
-                    Modifier.size(width = 150.dp, height = 190.dp),
-                    corner = 75
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-            HandHeading("Unnamed", size = 28)
-            Text(
-                "${current.faceCount} ${if (current.faceCount == 1) "face" else "faces"} detected in this photo",
-                color = TcMuted, fontSize = 13.sp
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Same-person grouping is not ready yet, so TeleCloud does not claim this photo belongs to a named person group.",
-                color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
-            )
-            SectionLabel("Photos")
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(listOf(current), key = { it.item.id }) { photo ->
-                    MediaThumb(photo.item, Modifier.aspectRatio(1f))
+        PersonDetail(
+            person = current,
+            name = personName(current.item.id),
+            photos = groupPhotos(current.item.id),
+            cover = coverPhoto(current),
+            others = people.filter { it.item.id != current.item.id },
+            nameOf = { personName(it) },
+            countOf = { groupPhotos(it).size },
+            coverOf = { coverPhoto(it) },
+            onBack = { selectedId = null },
+            onRename = { newName ->
+                names = names + (current.item.id to newName); savePeopleState()
+                Toast.makeText(context, "Saved as $newName", Toast.LENGTH_SHORT).show()
+            },
+            onMerge = { ids ->
+                val remapped = mergedInto.mapValues { (_, target) ->
+                    if (target in ids) current.item.id else target
                 }
+                mergedInto = remapped + ids.associateWith { current.item.id }
+                savePeopleState()
+                Toast.makeText(
+                    context,
+                    "Merged ${ids.size} ${if (ids.size == 1) "person" else "people"} · " +
+                        "${groupPhotos(current.item.id).size} photos",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onChooseCover = { photoId ->
+                coverIds = coverIds + (current.item.id to photoId); savePeopleState()
+                Toast.makeText(context, "Cover photo updated", Toast.LENGTH_SHORT).show()
+            },
+            onRemovePhoto = { photoId ->
+                removedIds = removedIds + photoId; savePeopleState()
+                val left = groupPhotos(current.item.id).size
+                Toast.makeText(context, "Removed · $left photos left", Toast.LENGTH_SHORT).show()
+                if (left == 0) selectedId = null
+            },
+            onHide = {
+                hiddenIds = hiddenIds + current.item.id; savePeopleState()
+                selectedId = null
+                Toast.makeText(context, "Person hidden", Toast.LENGTH_SHORT).show()
             }
-        }
+        )
         return
     }
 
@@ -854,68 +968,59 @@ fun PeopleScreen(onBack: () -> Unit) {
                 appSettings.faceDetection = it
                 if (!it) facePhotos = null
             },
-            onClearResults = { facePhotos = null },
+            onRescan = {
+                showFaceSettings = false
+                scope.launch { runScan() }
+            },
+            onClearResults = {
+                facePhotos = null
+                names = emptyMap(); hiddenIds = emptySet(); removedIds = emptySet()
+                coverIds = emptyMap(); mergedInto = emptyMap(); savePeopleState()
+            },
             onBack = { showFaceSettings = false }
         )
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
-                    .pressScaleClick(onClick = onBack),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White, modifier = Modifier.size(23.dp)) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 184.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SkyCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                HandHeading("People", size = 28)
-                Text("Grouped by face, automatically", color = TcMuted, fontSize = 13.sp)
+                HandHeading("People", size = 32)
+                Text(
+                    when {
+                        scanning || facePhotos == null && granted && faceDetectionOn ->
+                            "Finding more people…"
+                        facePhotos != null -> "${people.size} photos with faces on this device"
+                        else -> "Grouped by face, on this device"
+                    },
+                    color = TcMutedNow, fontSize = 14.sp
+                )
             }
-            Box(
-                Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
-                    .pressScaleClick(onClick = { searching = !searching }),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.Search, "Search people", tint = Color.White, modifier = Modifier.size(23.dp)) }
+            SkyCircleButton(Icons.Default.Search, "Search people", { searching = !searching })
             Spacer(Modifier.width(10.dp))
-            var filterMenu by remember { mutableStateOf(false) }
-            Box {
-                Box(
-                    Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
-                        .pressScaleClick(onClick = { filterMenu = true }),
-                    contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.Tune, "Filter", tint = Color.White, modifier = Modifier.size(23.dp)) }
-                DropdownMenu(expanded = filterMenu, onDismissRequest = { filterMenu = false }) {
-                    listOf("Recent", "Most faces").forEach { mode ->
-                        DropdownMenuItem(
-                            text = { Text(mode) },
-                            onClick = { sortMode = mode; filterMenu = false }
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("Face Grouping settings") },
-                        onClick = { filterMenu = false; showFaceSettings = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Rescan photos") },
-                        onClick = {
-                            filterMenu = false
-                            scope.launch { runScan() }
-                        }
-                    )
-                }
-            }
+            SkyCircleButton(Icons.Default.Tune, "Face grouping settings", { showFaceSettings = true })
         }
-        if (searching) {
+        AnimatedVisibility(
+            visible = searching,
+            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
+            exit = shrinkVertically(tween(250)) + fadeOut(tween(200))
+        ) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                singleLine = true, placeholder = { Text("Search by album or folder name") },
-                leadingIcon = { Icon(Icons.Default.Search, null) },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                singleLine = true, placeholder = { Text("Search people") },
+                leadingIcon = { Icon(Icons.Default.Search, null, tint = TcMutedNow) },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
-                    focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
+                    focusedContainerColor = TcCardNow,
+                    unfocusedContainerColor = TcCardNow,
+                    focusedBorderColor = Color.White, unfocusedBorderColor = Color.White,
+                    focusedTextColor = TcInkNow, unfocusedTextColor = TcInkNow
                 )
             )
         }
@@ -923,14 +1028,14 @@ fun PeopleScreen(onBack: () -> Unit) {
             !faceDetectionOn -> {
                 EmptyState(
                     Icons.Default.People, "Face detection is off",
-                    "Turn it on in Face Grouping settings to look for faces in photos on this device."
+                    "Turn face detection on to group people. Face data never leaves this phone."
                 )
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Button(
                         onClick = { showFaceSettings = true },
                         shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcBlue)
-                    ) { Text("Face Grouping settings", color = Color.White) }
+                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                    ) { Text("Face Grouping settings", color = TcSelectedFgNow) }
                 }
             }
             !granted -> {
@@ -950,7 +1055,7 @@ fun PeopleScreen(onBack: () -> Unit) {
             scanning -> {
                 LoadingState(
                     if (totalToScan > 0) "Finding faces… scanned $scanned of $totalToScan photos"
-                    else "Finding faces in your photos…"
+                    else "Finding more people…"
                 )
                 if (totalToScan > 0) {
                     LinearProgressIndicator(
@@ -959,55 +1064,72 @@ fun PeopleScreen(onBack: () -> Unit) {
                     )
                 }
             }
-            facePhotos == null -> LoadingState("Preparing face scan…")
+            facePhotos == null -> LoadingState("Finding more people…")
             else -> {
-                WhiteCard(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                    Column(Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Info, null, tint = TcBlue)
-                            Spacer(Modifier.width(10.dp))
-                            Text("Grouping is not ready yet", fontWeight = FontWeight.SemiBold)
-                        }
-                        Spacer(Modifier.height(6.dp))
+                Column(
+                    Modifier.fillMaxWidth().tcGlass(22).padding(16.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Info, null, tint = TcBlue)
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            "On-device detection found faces in ${facePhotos!!.size} of $totalToScan scanned photos. " +
-                                "Detection alone cannot tell who is who, so TeleCloud shows real photos with faces below " +
-                                "instead of inventing person groups. Same-person grouping will arrive with an on-device recognition model.",
-                            color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                            "Grouping is not ready yet", fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp, color = TcInkNow
                         )
-                        scanError?.let {
-                            Spacer(Modifier.height(6.dp))
-                            Text(it, color = Color(0xFFB3261E), fontSize = 13.sp)
-                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Detection found faces in ${facePhotos!!.size} of $totalToScan scanned photos. " +
+                            "Detection alone cannot tell who is who, so these are real photos with faces, " +
+                            "not automatic person groups. You can name, merge and hide entries yourself; " +
+                            "same-person grouping will arrive with an on-device recognition model.",
+                        color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
+                    )
+                    scanError?.let {
+                        Spacer(Modifier.height(6.dp))
+                        Text(it, color = Color(0xFFB3261E), fontSize = 13.sp)
                     }
                 }
-                if (visible.isEmpty()) {
+                Spacer(Modifier.height(14.dp))
+                if (people.isEmpty()) {
                     EmptyState(
-                        Icons.Default.People, "No faces found",
-                        "No faces were detected in the scanned photos."
+                        Icons.Default.People, "No people found",
+                        "Face grouping will find people in your photos."
                     )
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Button(
+                            onClick = { scope.launch { runScan() } },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                        ) { Text("Scan again", color = TcSelectedFgNow) }
+                    }
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        state = peopleGridState,
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(visible, key = { it.item.id }) { photo ->
+                        items(people, key = { it.item.id }) { photo ->
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable { selected = photo }
+                                modifier = Modifier.animateItem(placementSpec = tween(300))
+                                    .pressScaleClick(onClick = { selectedId = photo.item.id })
                             ) {
                                 MediaThumb(
-                                    photo.item,
-                                    Modifier.size(width = 92.dp, height = 118.dp),
-                                    corner = 46
+                                    coverPhoto(photo).item,
+                                    Modifier.size(width = 86.dp, height = 99.dp),
+                                    oval = true
                                 )
                                 Spacer(Modifier.height(8.dp))
-                                Text("Unnamed", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text(
-                                    "${photo.faceCount} ${if (photo.faceCount == 1) "face" else "faces"}",
-                                    color = TcMuted, fontSize = 12.sp
+                                    personName(photo.item.id), fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.5.sp, color = TcInkNow, maxLines = 1
+                                )
+                                Text(
+                                    "${groupPhotos(photo.item.id).size} photos",
+                                    color = TcMutedNow, fontSize = 13.5.sp
                                 )
                             }
                         }
@@ -1019,9 +1141,392 @@ fun PeopleScreen(onBack: () -> Unit) {
 }
 
 @Composable
+private fun SkyCircleButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier.size(44.dp).clip(CircleShape)
+            .background(
+                Brush.linearGradient(listOf(Color(0xFF3DB2F2), Color(0xFF2F9BE8)))
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.42f), CircleShape)
+            .pressScaleClick(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, description, tint = Color.White, modifier = Modifier.size(22.dp)) }
+}
+
+@Composable
+private fun WhiteCircleButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier.size(44.dp).clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.92f))
+            .border(1.dp, Color.White.copy(alpha = 0.85f), CircleShape)
+            .pressScaleClick(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, description, tint = TcInk, modifier = Modifier.size(22.dp)) }
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun PersonDetail(
+    person: FacePhoto,
+    name: String,
+    photos: List<FacePhoto>,
+    cover: FacePhoto,
+    others: List<FacePhoto>,
+    nameOf: (Long) -> String,
+    countOf: (Long) -> Int,
+    coverOf: (FacePhoto) -> FacePhoto,
+    onBack: () -> Unit,
+    onRename: (String) -> Unit,
+    onMerge: (Set<Long>) -> Unit,
+    onChooseCover: (Long) -> Unit,
+    onRemovePhoto: (Long) -> Unit,
+    onHide: () -> Unit
+) {
+    val context = LocalContext.current
+    var sheet by remember { mutableStateOf<String?>(null) }
+    var longPressed by remember { mutableStateOf<FacePhoto?>(null) }
+    var viewingIndex by remember { mutableStateOf<Int?>(null) }
+    var renameText by remember(name) { mutableStateOf(if (name == "Unnamed") "" else name) }
+    var mergeSelection by remember { mutableStateOf<Set<Long>>(emptySet()) }
+
+    val viewing = viewingIndex
+    if (viewing != null && photos.isNotEmpty()) {
+        PhotoViewerScreen(
+            items = photos.map {
+                ViewerMediaItem(it.item.uri, it.item.name.ifBlank { it.item.bucket }, it.item.sizeBytes)
+            },
+            initialIndex = viewing.coerceIn(0, photos.lastIndex),
+            onClose = { viewingIndex = null }
+        )
+        return
+    }
+
+    Column(Modifier.fillMaxSize().padding(bottom = 184.dp)) {
+        // Teal detail header with oval cover, like the UI file
+        Column(
+            Modifier.fillMaxWidth()
+                .background(Brush.linearGradient(listOf(Color(0xFF0F766E), Color(0xFF14B8A6))))
+                .padding(horizontal = 18.dp)
+                .padding(top = 18.dp, bottom = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(Modifier.fillMaxWidth()) {
+                WhiteCircleButton(Icons.Default.ArrowBack, "Back to People", onBack)
+                Spacer(Modifier.weight(1f))
+                WhiteCircleButton(Icons.Default.MoreVert, "Person options", { sheet = "more" })
+            }
+            Spacer(Modifier.height(6.dp))
+            Box(
+                Modifier.border(3.dp, Color.White.copy(alpha = 0.65f), TcOvalShape)
+            ) {
+                MediaThumb(cover.item, Modifier.size(width = 104.dp, height = 120.dp), oval = true)
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(name, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "${photos.size} photos with faces",
+                color = Color.White.copy(alpha = 0.88f), fontSize = 15.sp
+            )
+        }
+        Column(Modifier.padding(horizontal = 18.dp)) {
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Same-person grouping is not ready yet. This entry is organised by you, " +
+                    "not matched automatically.",
+                color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
+            )
+            Spacer(Modifier.height(16.dp))
+            Text("Photos", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+            Spacer(Modifier.height(10.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(photos, key = { it.item.id }) { photo ->
+                    MediaThumb(
+                        photo.item,
+                        Modifier.aspectRatio(1f).combinedClickable(
+                            onClick = { viewingIndex = photos.indexOf(photo) },
+                            onLongClick = { longPressed = photo }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    longPressed?.let { photo ->
+        AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            onDismissRequest = { longPressed = null },
+            title = { Text("This photo", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            text = {
+                Column {
+                    MediaThumb(photo.item, Modifier.fillMaxWidth().height(170.dp), corner = 20)
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "${photo.item.name.ifBlank { photo.item.bucket }} · $name",
+                        color = TcMutedNow, fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    PersonActionRow(Icons.Default.VisibilityOff, "Not this person", "Remove this photo from the group") {
+                        longPressed = null; onRemovePhoto(photo.item.id)
+                    }
+                    PersonActionRow(Icons.Default.Image, "Use as cover", "Show this photo on the person card") {
+                        longPressed = null; onChooseCover(photo.item.id)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { longPressed = null }) { Text("Cancel", color = TcInkNow) }
+            }
+        )
+    }
+
+    when (sheet) {
+        "more" -> ModalBottomSheet(
+            onDismissRequest = { sheet = null },
+            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Text(name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+                Text("${photos.size} photos", color = TcMutedNow, fontSize = 14.sp)
+                Spacer(Modifier.height(10.dp))
+                PersonActionRow(Icons.Default.Edit, "Rename person", "") { sheet = "rename" }
+                PersonActionRow(Icons.Default.People, "Merge people", "Combine another face group into this one") {
+                    mergeSelection = emptySet(); sheet = "merge"
+                }
+                PersonActionRow(Icons.Default.Image, "Choose cover photo", "") { sheet = "cover" }
+                PersonActionRow(Icons.Default.VisibilityOff, "Not this person", "Remove photos that do not belong") {
+                    sheet = "not"
+                }
+                PersonActionRow(Icons.Default.Share, "Share photos", "Share these photos") {
+                    sheet = null
+                    try {
+                        val send = android.content.Intent(
+                            android.content.Intent.ACTION_SEND_MULTIPLE
+                        ).apply {
+                            type = "image/*"
+                            putParcelableArrayListExtra(
+                                android.content.Intent.EXTRA_STREAM,
+                                ArrayList(photos.map { it.item.uri })
+                            )
+                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(
+                            android.content.Intent.createChooser(send, "Share photos")
+                        )
+                    } catch (_: Exception) { }
+                }
+                PersonActionRow(
+                    Icons.Default.VisibilityOff, "Hide this person",
+                    "Remove from People, keep photos", danger = true
+                ) { sheet = "hide" }
+            }
+        }
+        "merge" -> ModalBottomSheet(
+            onDismissRequest = { sheet = null },
+            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Text("Merge people", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+                Text("Select people to merge into $name", color = TcMutedNow, fontSize = 14.sp)
+                Spacer(Modifier.height(12.dp))
+                if (others.isEmpty()) {
+                    Text("No other entries to merge.", color = TcMutedNow, fontSize = 14.sp)
+                }
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(others, key = { it.item.id }) { other ->
+                        val on = other.item.id in mergeSelection
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .pressScaleClick(onClick = {
+                                    mergeSelection = if (on) {
+                                        mergeSelection - other.item.id
+                                    } else mergeSelection + other.item.id
+                                })
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MediaThumb(
+                                coverOf(other).item,
+                                Modifier.size(width = 46.dp, height = 52.dp), oval = true
+                            )
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    nameOf(other.item.id), fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp, color = TcInkNow
+                                )
+                                Text(
+                                    "${countOf(other.item.id)} photos",
+                                    color = TcMutedNow, fontSize = 13.sp
+                                )
+                            }
+                            Box(
+                                Modifier.size(28.dp).clip(CircleShape)
+                                    .background(if (on) Color(0xFF2F6FE0) else Color.Transparent)
+                                    .border(
+                                        2.dp,
+                                        if (on) Color(0xFF2F6FE0) else TcInkNow.copy(alpha = 0.18f),
+                                        CircleShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (on) {
+                                    Icon(
+                                        Icons.Default.Check, null, tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = {
+                        val ids = mergeSelection
+                        sheet = null
+                        if (ids.isNotEmpty()) onMerge(ids)
+                    },
+                    enabled = mergeSelection.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcSelectedNow, disabledContainerColor = Color(0xFFCCD4DE)
+                    )
+                ) {
+                    Text(
+                        "Merge ${mergeSelection.size} into this person",
+                        color = if (mergeSelection.isEmpty()) TcMutedNow else TcSelectedFgNow
+                    )
+                }
+            }
+        }
+        "cover", "not" -> ModalBottomSheet(
+            onDismissRequest = { sheet = null },
+            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+        ) {
+            val choosingCover = sheet == "cover"
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Text(
+                    if (choosingCover) "Choose cover photo" else "Not this person",
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow
+                )
+                Text(
+                    if (choosingCover) name else "Tap a photo to remove it from $name",
+                    color = TcMutedNow, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.heightIn(max = 380.dp)
+                ) {
+                    items(photos, key = { it.item.id }) { photo ->
+                        MediaThumb(
+                            photo.item,
+                            Modifier.aspectRatio(1f).clickable {
+                                sheet = null
+                                if (choosingCover) onChooseCover(photo.item.id)
+                                else onRemovePhoto(photo.item.id)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        "rename" -> AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            onDismissRequest = { sheet = null },
+            title = { Text("Rename person", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            text = {
+                Column {
+                    Text("Give this face group a name.", color = TcMutedNow, fontSize = 14.sp)
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = renameText, onValueChange = { renameText = it.take(60) },
+                        placeholder = { Text("Name") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameText.isNotBlank(),
+                    onClick = { sheet = null; onRename(renameText.trim()) }
+                ) { Text("Save", color = TcInkNow, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { sheet = null }) { Text("Cancel", color = TcMutedNow) }
+            }
+        )
+        "hide" -> AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            onDismissRequest = { sheet = null },
+            title = { Text("Hide this person?", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            text = { Text("They disappear from People. Photos are not deleted.", color = TcMutedNow) },
+            confirmButton = {
+                TextButton(onClick = { sheet = null; onHide() }) {
+                    Text("Hide", color = Color(0xFFB3261E), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { sheet = null }) { Text("Cancel", color = TcMutedNow) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PersonActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().pressScaleClick(onClick = onClick)
+            .padding(vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            icon, null,
+            tint = if (danger) Color(0xFFB3261E) else TcInkNow,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                color = if (danger) Color(0xFFB3261E) else TcInkNow
+            )
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, color = TcMutedNow, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
 private fun FaceGroupingSettingsScreen(
     detectionOn: Boolean,
     onToggle: (Boolean) -> Unit,
+    onRescan: () -> Unit,
     onClearResults: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -1031,27 +1536,27 @@ private fun FaceGroupingSettingsScreen(
     var withFaces by remember { mutableIntStateOf(prefs.getInt("last_with_faces", 0)) }
     var confirmClear by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
-                    .pressScaleClick(onClick = onBack),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White, modifier = Modifier.size(23.dp)) }
+            WhiteCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
-            HandHeading("Face Grouping", size = 28)
+            HandHeading("Face Grouping", size = 32)
         }
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                .background(Color(0xFFE3EEFD)).padding(18.dp)
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(23.dp))
+                .background(Color(0xFFE3EEFB))
+                .border(1.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(23.dp))
+                .padding(horizontal = 18.dp, vertical = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Face detection", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Text("Face detection", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = TcInk)
                     Text(
-                        "Find faces in photos on this device. Detection runs entirely " +
-                            "on-device; photos and face data never leave your phone.",
-                        color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                        "Faces are detected and grouped on this device only. Face data " +
+                            "never leaves your phone and is not uploaded to Telegram. " +
+                            "Same-person grouping is not ready yet, so entries are " +
+                            "organised by you.",
+                        color = Color(0xFF47617E), fontSize = 14.5.sp, lineHeight = 20.sp
                     )
                 }
                 Spacer(Modifier.width(12.dp))
@@ -1061,29 +1566,41 @@ private fun FaceGroupingSettingsScreen(
                 )
             }
         }
-        Spacer(Modifier.height(14.dp))
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(18.dp)) {
-                Text("Indexing status", fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    if (scanned == 0) "No scan has run yet."
-                    else "Last scan checked $scanned photos and found faces in $withFaces.",
-                    color = TcMuted, fontSize = 13.sp
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Same-person grouping is not ready yet: detection alone cannot tell " +
-                        "who is who, so TeleCloud shows real photos with faces instead of " +
-                        "inventing person groups.",
-                    color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
-                )
+        Spacer(Modifier.height(22.dp))
+        Text("Indexing status", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+        Spacer(Modifier.height(10.dp))
+        Column(Modifier.fillMaxWidth().tcGlass(22).padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape).background(Color(0xFFEEF2F6)),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.Face, null, tint = TcInk, modifier = Modifier.size(24.dp)) }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (scanned == 0) "No scan has run yet"
+                        else "$withFaces photos with faces",
+                        fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = TcInkNow
+                    )
+                    Text(
+                        if (scanned == 0) "Rescan to look for faces on this device."
+                        else "$scanned photos scanned · up to date",
+                        color = TcMutedNow, fontSize = 13.5.sp
+                    )
+                }
             }
         }
         Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onRescan,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+        ) { Text("Rescan photos", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
+        Spacer(Modifier.height(14.dp))
         OutlinedButton(
             onClick = { confirmClear = true },
-            modifier = Modifier.fillMaxWidth().height(54.dp),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = CircleShape,
             border = androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFFB3261E))
         ) {
@@ -1091,21 +1608,21 @@ private fun FaceGroupingSettingsScreen(
         }
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.Top) {
-            Icon(Icons.Default.Lock, null, tint = TcMuted, modifier = Modifier.size(19.dp))
+            Icon(Icons.Default.Lock, null, tint = TcMutedNow, modifier = Modifier.size(19.dp))
             Spacer(Modifier.width(9.dp))
             Text(
                 "Face data never leaves this device. It is not uploaded to Telegram " +
                     "and not stored on any server.",
-                color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
             )
         }
     }
     if (confirmClear) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
             onDismissRequest = { confirmClear = false },
             title = { Text("Clear face scan results?") },
-            text = { Text("Stored scan counts will be removed. Your photos are not touched.") },
+            text = { Text("People groups are removed. Photos stay untouched.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -1139,7 +1656,7 @@ fun StarredScreen(onBack: () -> Unit) {
             Spacer(Modifier.width(14.dp))
             Column {
                 HandHeading("Starred", size = 28)
-                Text("Your starred cloud folders", color = TcMuted, fontSize = 13.sp)
+                Text("Your starred cloud folders", color = TcMutedNow, fontSize = 13.sp)
             }
         }
         if (starredFolders.isEmpty()) {
