@@ -1,0 +1,675 @@
+package app.telecloud.cloud
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private fun cloudKind(file: TelegramCloudFile): FileKind = when {
+    file.mimeType.startsWith("image/") -> FileKind.Images
+    file.mimeType.startsWith("video/") -> FileKind.Videos
+    file.mimeType.startsWith("audio/") -> FileKind.Audio
+    file.mimeType.contains("pdf") || file.mimeType.contains("document") ||
+        file.mimeType.startsWith("text/") -> FileKind.Docs
+    file.name.endsWith(".apk", true) -> FileKind.Apps
+    file.mimeType.contains("zip") || file.mimeType.contains("archive") -> FileKind.Archives
+    else -> fileKindOf(file.name, false)
+}
+
+@Composable
+fun CloudSkeletonRows() {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        repeat(5) {
+            WhiteCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xFFE6EAF1)))
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Box(Modifier.width(170.dp).height(14.dp).clip(CircleShape).background(Color(0xFFE6EAF1)))
+                        Spacer(Modifier.height(8.dp))
+                        Box(Modifier.width(100.dp).height(11.dp).clip(CircleShape).background(Color(0xFFEEF1F6)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ResponsibilityDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Shield, null, tint = TcInk, modifier = Modifier.size(40.dp)) },
+        title = { Text("Your Telegram account, your responsibility") },
+        text = { ResponsibilityBullets() },
+        confirmButton = {
+            Button(
+                onClick = onDismiss, shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = TcInk),
+                modifier = Modifier.fillMaxWidth().height(52.dp)
+            ) { Text("I understand", color = Color.White, fontWeight = FontWeight.SemiBold) }
+        }
+    )
+}
+
+@Composable
+fun CloudOverviewScreen(
+    state: TelegramAuthUiState,
+    folderCount: Int,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenGallery: () -> Unit,
+    onBackUpEntirePhone: () -> Unit
+) {
+    val files = state.cloudFiles
+    val knownBytes = files.sumOf { it.size.coerceAtLeast(0L) }
+    val storage = remember { phoneStorage() }
+    val byKind = files.groupBy { cloudKind(it) }
+        .mapValues { entry -> entry.value.size to entry.value.sumOf { it.size.coerceAtLeast(0L) } }
+    val kindOrder = listOf(
+        FileKind.Images, FileKind.Videos, FileKind.Audio, FileKind.Docs,
+        FileKind.Apps, FileKind.Archives, FileKind.Other
+    )
+    val kindLabels = mapOf(
+        FileKind.Images to "Photos", FileKind.Videos to "Videos", FileKind.Audio to "Audio",
+        FileKind.Docs to "Documents", FileKind.Apps to "APKs", FileKind.Archives to "Archives",
+        FileKind.Other to "Other", FileKind.Folders to "Folders"
+    )
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp).padding(bottom = 140.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                HandHeading("Cloud overview", size = 28)
+                Text("Saved Messages and linked folders", color = TcMuted, fontSize = 13.sp)
+            }
+            BlackCircleButton(Icons.Default.Refresh, "Refresh", onRefresh)
+        }
+        Spacer(Modifier.height(10.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk).padding(20.dp)
+        ) {
+            Text("In your Telegram cloud", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(tcFormatSize(knownBytes), color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "${files.size} files loaded from Saved Messages · storage is unlimited in your Telegram account",
+                color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp, lineHeight = 19.sp
+            )
+            if (state.cloudLoading) {
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = Color.White)
+            }
+        }
+
+        SectionLabel("Structure")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StructureTile("Cloud folders", "$folderCount", Modifier.weight(1f))
+                    StructureTile("Linked chats", "${state.folders.size}", Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StructureTile("In Saved Messages", "${files.size} files", Modifier.weight(1f))
+                    StructureTile(
+                        "Loaded size", tcFormatSize(knownBytes), Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        SectionLabel("By type")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                if (knownBytes > 0) {
+                    Row(
+                        Modifier.fillMaxWidth().height(14.dp).clip(CircleShape)
+                            .background(Color(0xFFF0F2F6))
+                    ) {
+                        kindOrder.forEach { kind ->
+                            val bytes = byKind[kind]?.second ?: 0L
+                            if (bytes > 0) {
+                                Box(
+                                    Modifier.fillMaxHeight()
+                                        .weight(bytes.toFloat() / knownBytes.toFloat())
+                                        .background(fileKindColor(kind))
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+                kindOrder.forEach { kind ->
+                    val (count, bytes) = byKind[kind] ?: (0 to 0L)
+                    val percent = if (knownBytes > 0) (bytes * 100 / knownBytes).toInt() else 0
+                    val clickable = count > 0 && (kind == FileKind.Images || kind == FileKind.Videos)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .then(if (clickable) Modifier.pressScaleClick(onClick = onOpenGallery) else Modifier)
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(44.dp).clip(RoundedCornerShape(14.dp))
+                                .background(fileKindColor(kind).copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(fileKindIcon(kind, null), null, tint = fileKindColor(kind), modifier = Modifier.size(22.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(kindLabels[kind] ?: kind.label, fontWeight = FontWeight.Medium)
+                            Text("$count files · $percent%", color = TcMuted, fontSize = 12.sp)
+                        }
+                        Text(tcFormatSize(bytes), color = TcMuted, fontSize = 13.sp)
+                        if (clickable) {
+                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        }
+                    }
+                }
+                Text(
+                    "Counts cover files loaded so far. Load older messages in the Cloud tab for a fuller picture.",
+                    color = TcMuted, fontSize = 12.sp
+                )
+            }
+        }
+
+        SectionLabel("Largest folders")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                if (state.folders.isEmpty()) {
+                    Text("No linked groups or channels found yet.", color = TcMuted, fontSize = 13.sp)
+                } else {
+                    state.folders.take(6).forEach { folder ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Folder, null, tint = TcBlue)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder.title, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(folder.kind, color = TcMuted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Text(
+                        "Folder sizes are counted when a folder is opened in the Cloud tab.",
+                        color = TcMuted, fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        SectionLabel("Largest files")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                val largest = files.sortedByDescending { it.size }.take(8)
+                if (largest.isEmpty()) {
+                    Text("No cloud files loaded yet.", color = TcMuted, modifier = Modifier.padding(8.dp))
+                }
+                largest.forEach { file ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FileTypeBadge(file.name, false, size = 44)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(file.name, maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text("Saved Messages", color = TcMuted, fontSize = 12.sp)
+                        }
+                        Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        SectionLabel("Activity")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StructureTile("Uploaded this week", "—", Modifier.weight(1f))
+                    StructureTile("Uploaded this month", "—", Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Upload activity is not tracked yet, so TeleCloud shows no invented numbers here.",
+                    color = TcMuted, fontSize = 12.sp
+                )
+            }
+        }
+
+        SectionLabel("Phone vs cloud")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("Phone storage", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Text("${storage.percent}%", fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { storage.percent / 100f },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                    color = TcInk, trackColor = Color(0xFFF0F2F6)
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used · " +
+                        "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free",
+                    color = TcMuted, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "${files.size} files (${tcFormatSize(knownBytes)}) are loaded from your Telegram cloud.",
+                    color = TcMuted, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    Modifier.fillMaxWidth().height(56.dp).clip(CircleShape).background(TcInk)
+                        .pressScaleClick(onClick = onBackUpEntirePhone),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CloudUpload, null, tint = Color.White)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "Back up entire phone", color = Color.White,
+                            fontWeight = FontWeight.SemiBold, fontSize = 16.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Starts photo auto-sync for existing photos too, in batches. " +
+                        "Duplicates are skipped by content hash.",
+                    color = TcMuted, fontSize = 12.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun StructureTile(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier.clip(RoundedCornerShape(18.dp)).background(Color(0xFFF4F6FA)).padding(14.dp)
+    ) {
+        Text(value, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+        Text(label, color = TcMuted, fontSize = 12.sp)
+    }
+}
+
+@Composable
+fun CloudGalleryScreen(
+    state: TelegramAuthUiState,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onDownload: (Int) -> Unit,
+    onSaveToDevice: (TelegramCloudFile) -> Unit,
+    onDelete: (Long) -> Unit
+) {
+    var filter by remember { mutableStateOf("All") }
+    var viewerIndex by remember { mutableStateOf<Int?>(null) }
+    val media = state.cloudFiles.filter {
+        val kind = cloudKind(it)
+        when (filter) {
+            "Photos" -> kind == FileKind.Images
+            "Videos" -> kind == FileKind.Videos
+            else -> kind == FileKind.Images || kind == FileKind.Videos
+        }
+    }
+
+    val index = viewerIndex
+    if (index != null && media.getOrNull(index) != null) {
+        CloudPhotoViewer(
+            files = media, index = index,
+            onIndexChange = { viewerIndex = it },
+            onClose = { viewerIndex = null },
+            onDownload = onDownload,
+            onSaveToDevice = onSaveToDevice,
+            onDelete = { messageId ->
+                onDelete(messageId)
+                viewerIndex = null
+            }
+        )
+        return
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                HandHeading("Cloud gallery", size = 28)
+                Text("${media.size} items in Telegram", color = TcMuted, fontSize = 13.sp)
+            }
+            BlackCircleButton(Icons.Default.Refresh, "Refresh", onRefresh)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Photos", "Videos").forEach { label ->
+                PillChip(label, filter == label) { filter = label }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        when {
+            state.cloudLoading && media.isEmpty() -> CloudSkeletonRows()
+            media.isEmpty() -> EmptyState(
+                Icons.Default.PhotoLibrary, "No cloud media yet",
+                "Photos and videos in Saved Messages will appear here."
+            )
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(media, key = { it.messageId }) { file ->
+                    val position = media.indexOf(file)
+                    Box(
+                        Modifier.aspectRatio(1f).clip(RoundedCornerShape(20.dp))
+                            .background(Color(0xFFD8DEE9))
+                            .pressScaleClick(onClick = { viewerIndex = position }),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CloudThumb(file)
+                        if (cloudKind(file) == FileKind.Videos) {
+                            Box(
+                                Modifier.align(Alignment.BottomEnd).padding(8.dp).size(30.dp)
+                                    .clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudThumb(file: TelegramCloudFile) {
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, file.downloadedPath) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                if (file.downloadedPath.isNotBlank() && File(file.downloadedPath).isFile) {
+                    BitmapFactory.decodeFile(file.downloadedPath)?.asImageBitmap()
+                } else null
+            } catch (_: Exception) { null }
+        }
+    }
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(bmp, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+    } else {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(12.dp)) {
+            Icon(
+                fileKindIcon(cloudKind(file), file.name), null,
+                tint = fileKindColor(cloudKind(file)), modifier = Modifier.size(42.dp)
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(file.name, maxLines = 2, fontSize = 12.sp, color = TcMuted)
+            Text(tcFormatSize(file.size), fontSize = 11.sp, color = TcMuted)
+        }
+    }
+}
+
+@Composable
+private fun CloudPhotoViewer(
+    files: List<TelegramCloudFile>,
+    index: Int,
+    onIndexChange: (Int) -> Unit,
+    onClose: () -> Unit,
+    onDownload: (Int) -> Unit,
+    onSaveToDevice: (TelegramCloudFile) -> Unit,
+    onDelete: (Long) -> Unit
+) {
+    val context = LocalContext.current
+    val file = files[index]
+    var shareLinkDialog by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier.fillMaxSize().background(Color.Black)
+            .padding(horizontal = 18.dp).padding(top = 18.dp, bottom = 26.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Default.ArrowBack, "Back", tint = Color.White)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(file.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(
+                    "${tcFormatSize(file.size)} · ${index + 1} of ${files.size}",
+                    color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp
+                )
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            CloudThumb(file)
+            if (index > 0) {
+                IconButton(
+                    onClick = { onIndexChange(index - 1) },
+                    modifier = Modifier.align(Alignment.CenterStart)
+                ) { Icon(Icons.Default.ChevronLeft, "Previous", tint = Color.White) }
+            }
+            if (index < files.lastIndex) {
+                IconButton(
+                    onClick = { onIndexChange(index + 1) },
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                ) { Icon(Icons.Default.ChevronRight, "Next", tint = Color.White) }
+            }
+        }
+        if (file.progress in 1..99) {
+            LinearProgressIndicator(
+                progress = { file.progress / 100f },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                color = Color.White
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ViewerAction(Icons.Default.Download, "Download") {
+                if (file.progress == 100 && file.downloadedPath.isNotBlank()) onSaveToDevice(file)
+                else onDownload(file.fileId)
+            }
+            ViewerAction(Icons.Default.Share, "Share") {
+                val local = File(file.downloadedPath)
+                if (file.downloadedPath.isNotBlank() && local.isFile) {
+                    try {
+                        val uri = FileProvider.getUriForFile(
+                            context, context.packageName + ".fileprovider", local
+                        )
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = file.mimeType.ifBlank { "*/*" }
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(send, "Share file"))
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "This file cannot be shared yet.", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Toast.makeText(context, "Download the file first, then share it.", Toast.LENGTH_SHORT).show()
+                    onDownload(file.fileId)
+                }
+            }
+            ViewerAction(Icons.Default.Link, "Share link") { shareLinkDialog = true }
+            ViewerAction(Icons.Default.Delete, "Delete") { confirmDelete = true }
+        }
+    }
+
+    if (shareLinkDialog) {
+        AlertDialog(
+            onDismissRequest = { shareLinkDialog = false },
+            title = { Text("Share links are not available yet") },
+            text = {
+                Text(
+                    "TeleCloud has no server or bot to host a public link, so it cannot create one honestly. " +
+                        "Download the file and share it with any app instead."
+                )
+            },
+            confirmButton = { TextButton(onClick = { shareLinkDialog = false }) { Text("OK") } }
+        )
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete from Telegram?") },
+            text = { Text("\"${file.name}\" will be deleted from your Telegram cloud.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete(file.messageId) }) {
+                    Text("Delete", color = Color(0xFFB3261E))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun ViewerAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String, onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.pressScaleClick(onClick = onClick).padding(8.dp)
+    ) {
+        Icon(icon, label, tint = Color.White, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(5.dp))
+        Text(label, color = Color.White, fontSize = 12.sp)
+    }
+}
+
+@Composable
+fun CloudSearchScreen(
+    state: TelegramAuthUiState,
+    folderNames: List<String>,
+    onBack: () -> Unit,
+    onDownload: (Int) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var chip by remember { mutableStateOf("All") }
+    val chips = listOf("All", "Photos", "Videos", "Documents", "Audio")
+    val results = state.cloudFiles.filter { file ->
+        val kind = cloudKind(file)
+        val chipMatches = when (chip) {
+            "Photos" -> kind == FileKind.Images
+            "Videos" -> kind == FileKind.Videos
+            "Documents" -> kind == FileKind.Docs
+            "Audio" -> kind == FileKind.Audio
+            else -> true
+        }
+        chipMatches && (query.isBlank() || file.name.contains(query, true))
+    }
+    val folderResults = folderNames.filter { query.isNotBlank() && it.contains(query, true) }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
+            Spacer(Modifier.width(12.dp))
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                modifier = Modifier.weight(1f), singleLine = true,
+                placeholder = { Text("Search your cloud") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear") }
+                    }
+                },
+                shape = RoundedCornerShape(28.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
+                )
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            chips.forEach { label -> PillChip(label, chip == label) { chip = label } }
+        }
+        Spacer(Modifier.height(14.dp))
+        when {
+            query.isBlank() && chip == "All" -> EmptyState(
+                Icons.Default.Search, "Search all your cloud files",
+                "Saved Messages, folders and linked conversations"
+            )
+            results.isEmpty() && folderResults.isEmpty() -> EmptyState(
+                Icons.Default.Search, "No matches",
+                "No loaded cloud files match \"$query\". Load older messages in the Cloud tab to search more."
+            )
+            else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                items(folderResults, key = { "folder-$it" }) { name ->
+                    WhiteCard(Modifier.fillMaxWidth()) {
+                        ToolRowContent(Icons.Default.Folder, name, "Cloud folder") {
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        }
+                    }
+                }
+                items(results, key = { it.messageId }) { file ->
+                    WhiteCard(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FileTypeBadge(file.name, false)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(file.name, maxLines = 1, fontWeight = FontWeight.Medium)
+                                Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                            }
+                            IconButton(onClick = { onDownload(file.fileId) }) {
+                                Icon(Icons.Default.Download, "Download", tint = TcMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

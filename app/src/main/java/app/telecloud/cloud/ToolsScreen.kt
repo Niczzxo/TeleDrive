@@ -3,16 +3,29 @@ package app.telecloud.cloud
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -21,120 +34,320 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.core.content.FileProvider
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-private data class ToolEntry(val file: DocumentFile, val relativePath: String)
+private data class ToolEntry(val file: DocumentFile, val relativePath: String) {
+    val size: Long get() = file.length().coerceAtLeast(0L)
+    val name: String get() = file.name ?: relativePath.substringAfterLast('/')
+}
+
 private data class ToolRow(val title: String, val subtitle: String, val icon: ImageVector, val action: String)
 
+data class StorageInfo(val used: Long, val total: Long) {
+    val percent: Int get() = if (total > 0) (used * 100 / total).toInt().coerceIn(0, 100) else 0
+}
+
+fun phoneStorage(): StorageInfo {
+    return try {
+        val stat = StatFs(Environment.getDataDirectory().absolutePath)
+        val total = stat.totalBytes
+        val available = stat.availableBytes
+        StorageInfo((total - available).coerceAtLeast(0L), total)
+    } catch (_: Exception) {
+        StorageInfo(0L, 0L)
+    }
+}
+
+private fun scanRoot(context: Context, rootUri: Uri?, includeHidden: Boolean): List<ToolEntry> {
+    val root = rootUri?.let { DocumentFile.fromTreeUri(context, it) } ?: return emptyList()
+    val result = mutableListOf<ToolEntry>()
+    fun walk(dir: DocumentFile, prefix: String, depth: Int) {
+        if (depth > 14 || result.size > 20000) return
+        dir.listFiles().forEach { child ->
+            val name = child.name ?: return@forEach
+            if (!includeHidden && name.startsWith(".")) return@forEach
+            val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+            if (child.isDirectory) walk(child, rel, depth + 1)
+            else result.add(ToolEntry(child, rel))
+        }
+    }
+    walk(root, "", 0)
+    return result
+}
+
+private fun sha256Of(context: Context, uri: Uri): String? {
+    return try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n <= 0) break
+                digest.update(buffer, 0, n)
+            }
+        } ?: return null
+        digest.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) { null }
+}
+
+/** App-managed recycle bin: private copies + metadata, kept for 30 days. */
+class RecycleBinStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("telecloud_recycle_bin", Context.MODE_PRIVATE)
+    val dir: File = File(appContext.filesDir, "recycle_bin").apply { mkdirs() }
+
+    data class Item(
+        val storedName: String, val originalName: String, val size: Long,
+        val deletedAt: Long, val originalPath: String
+    ) {
+        val daysLeft: Int
+            get() = (30 - ((System.currentTimeMillis() - deletedAt) / 86_400_000L).toInt()).coerceAtLeast(0)
+    }
+
+    fun load(): List<Item> {
+        val raw = prefs.getString("items", "[]") ?: "[]"
+        val fromMeta = try {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                val obj = array.optJSONObject(i) ?: return@mapNotNull null
+                val stored = obj.optString("stored", "")
+                if (stored.isBlank() || !File(dir, stored).isFile) null else Item(
+                    storedName = stored,
+                    originalName = obj.optString("name", stored),
+                    size = obj.optLong("size", File(dir, stored).length()),
+                    deletedAt = obj.optLong("deletedAt", File(dir, stored).lastModified()),
+                    originalPath = obj.optString("path", "")
+                )
+            }
+        } catch (_: Exception) { emptyList() }
+        val known = fromMeta.map { it.storedName }.toSet()
+        val legacy = dir.listFiles().orEmpty()
+            .filter { it.isFile && it.name !in known }
+            .map { Item(it.name, it.name, it.length(), it.lastModified(), "") }
+        return (fromMeta + legacy).sortedByDescending { it.deletedAt }
+    }
+
+    private fun save(items: List<Item>) {
+        val array = JSONArray()
+        items.forEach { item ->
+            array.put(
+                JSONObject()
+                    .put("stored", item.storedName).put("name", item.originalName)
+                    .put("size", item.size).put("deletedAt", item.deletedAt)
+                    .put("path", item.originalPath)
+            )
+        }
+        prefs.edit().putString("items", array.toString()).apply()
+    }
+
+    /** Copies [entry] into the bin, then deletes the original. Returns error or null. */
+    fun moveToBin(entry: ToolEntry): String? {
+        return try {
+            val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+            val storedName = "${System.currentTimeMillis()}_$safeName"
+            val saved = File(dir, storedName)
+            appContext.contentResolver.openInputStream(entry.file.uri)?.use { input ->
+                saved.outputStream().use { output -> input.copyTo(output) }
+            } ?: return "Could not read this file."
+            if (!entry.file.delete()) {
+                saved.delete()
+                return "Android could not remove the original file."
+            }
+            save(load() + Item(storedName, entry.name, saved.length(), System.currentTimeMillis(), entry.relativePath))
+            null
+        } catch (e: Exception) {
+            "Could not move file: ${e.message ?: "unknown error"}"
+        }
+    }
+
+    fun purgeExpired() {
+        val items = load()
+        val expired = items.filter { it.daysLeft <= 0 && System.currentTimeMillis() - it.deletedAt > 30L * 86_400_000L }
+        expired.forEach { File(dir, it.storedName).delete() }
+        if (expired.isNotEmpty()) save(items - expired.toSet())
+    }
+
+    fun deleteForever(item: Item) {
+        File(dir, item.storedName).delete()
+        save(load().filterNot { it.storedName == item.storedName })
+    }
+
+    fun removeRecord(item: Item) = save(load().filterNot { it.storedName == item.storedName })
+}
+
 @Composable
-fun ToolsScreen(rootUri: Uri?, onChooseFolder: () -> Unit) {
+fun ToolsScreen(
+    rootUri: Uri?,
+    onChooseFolder: () -> Unit,
+    telegramConnected: Boolean = false,
+    onConnectTelegram: () -> Unit = {}
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var page by remember { mutableStateOf<String?>(null) }
     var entries by remember { mutableStateOf<List<ToolEntry>>(emptyList()) }
+    var duplicateGroups by remember { mutableStateOf<List<List<ToolEntry>>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
+    var busyLabel by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var downloadsUri by remember { mutableStateOf<Uri?>(null) }
     var trashRefresh by remember { mutableIntStateOf(0) }
+    var progressFraction by remember { mutableStateOf<Float?>(null) }
     val settingsPrefs = remember { context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE) }
     var includeHiddenStorage by remember { mutableStateOf(settingsPrefs.getBoolean("include_hidden_storage", false)) }
     var showFullPaths by remember { mutableStateOf(settingsPrefs.getBoolean("show_full_paths", true)) }
+    var confirmBeforeDeleting by remember { mutableStateOf(settingsPrefs.getBoolean("confirm_before_deleting", true)) }
+    var showHiddenInBrowser by remember { mutableStateOf(settingsPrefs.getBoolean("show_hidden_browser", false)) }
+    val recycleBin = remember { RecycleBinStore(context) }
+    val storage = remember(page) { phoneStorage() }
 
-    fun scan(includeHidden: Boolean = true): List<ToolEntry> {
-        val root = rootUri?.let { DocumentFile.fromTreeUri(context, it) } ?: return emptyList()
-        val result = mutableListOf<ToolEntry>()
-        fun walk(dir: DocumentFile, prefix: String, depth: Int) {
-            if (depth > 12) return
-            dir.listFiles().forEach { child ->
-                val name = child.name ?: return@forEach
-                if (!includeHidden && name.startsWith(".")) return@forEach
-                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
-                if (child.isDirectory) walk(child, rel, depth + 1) else result.add(ToolEntry(child, rel))
+    fun runScan(label: String, work: suspend () -> Unit) {
+        busy = true; busyLabel = label; progressFraction = null
+        scope.launch {
+            try { work() } catch (e: Exception) {
+                status = "Scan failed: ${e.message ?: "unknown error"}"
             }
+            busy = false
         }
-        walk(root, "", 0)
-        return result
     }
 
     val destinationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { destUri ->
-        val zipUri = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).getString("pending_zip", null)?.let(Uri::parse)
+        val zipUri = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+            .getString("pending_zip", null)?.let(Uri::parse)
         if (destUri != null && zipUri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(destUri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                val dest = DocumentFile.fromTreeUri(context, destUri) ?: error("Destination folder is unavailable.")
-                var count = 0
-                context.contentResolver.openInputStream(zipUri)?.use { raw ->
-                    ZipInputStream(raw).use { zis ->
-                        while (true) {
-                            val entry = zis.nextEntry ?: break
-                            val clean = entry.name.replace('\\', '/')
-                            val parts = clean.split('/').filter { it.isNotBlank() && it != "." }
-                            require(!clean.startsWith("/") && parts.none { it == ".." }) { "Unsafe archive path rejected." }
-                            if (parts.isNotEmpty()) {
-                                var parent = dest
-                                parts.dropLast(1).forEach { segment ->
-                                    parent = parent.findFile(segment)?.takeIf { it.isDirectory } ?: parent.createDirectory(segment)
-                                    ?: error("Could not create folder $segment")
-                                }
-                                if (entry.isDirectory) {
-                                    parent.findFile(parts.last()) ?: parent.createDirectory(parts.last())
-                                } else {
-                                    val out = parent.createFile("application/octet-stream", parts.last()) ?: error("Could not create ${parts.last()}")
-                                    context.contentResolver.openOutputStream(out.uri)?.use { output -> zis.copyTo(output) }
-                                        ?: error("Could not write extracted file.")
-                                    count++
+            busy = true; busyLabel = "Extracting archive…"; progressFraction = null
+            scope.launch {
+                try {
+                    val count = withContext(Dispatchers.IO) {
+                        context.contentResolver.takePersistableUriPermission(
+                            destUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        )
+                        val dest = DocumentFile.fromTreeUri(context, destUri)
+                            ?: error("Destination folder is unavailable.")
+                        var extracted = 0
+                        context.contentResolver.openInputStream(zipUri)?.use { raw ->
+                            ZipInputStream(raw).use { zis ->
+                                while (true) {
+                                    val entry = zis.nextEntry ?: break
+                                    val clean = entry.name.replace('\\', '/')
+                                    val parts = clean.split('/').filter { it.isNotBlank() && it != "." }
+                                    require(!clean.startsWith("/") && parts.none { it == ".." }) {
+                                        "Unsafe archive path rejected."
+                                    }
+                                    if (parts.isNotEmpty()) {
+                                        var parent = dest
+                                        parts.dropLast(1).forEach { segment ->
+                                            parent = parent.findFile(segment)?.takeIf { it.isDirectory }
+                                                ?: parent.createDirectory(segment)
+                                                ?: error("Could not create folder $segment")
+                                        }
+                                        if (entry.isDirectory) {
+                                            parent.findFile(parts.last()) ?: parent.createDirectory(parts.last())
+                                        } else {
+                                            val out = parent.createFile("application/octet-stream", parts.last())
+                                                ?: error("Could not create ${parts.last()}")
+                                            context.contentResolver.openOutputStream(out.uri)?.use { output ->
+                                                zis.copyTo(output)
+                                            } ?: error("Could not write extracted file.")
+                                            extracted++
+                                            withContext(Dispatchers.Main) {
+                                                busyLabel = "Extracted $extracted files…"
+                                            }
+                                        }
+                                    }
+                                    zis.closeEntry()
                                 }
                             }
-                            zis.closeEntry()
-                        }
+                        } ?: error("Could not read ZIP archive.")
+                        extracted
                     }
-                } ?: error("Could not read ZIP archive.")
-                status = "Extracted $count files successfully."
-            } catch (e: Exception) {
-                status = "Extraction failed: ${e.message ?: "Unknown error"}"
-            } finally {
-                context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit().remove("pending_zip").apply()
+                    status = "Extracted $count files successfully."
+                    Toast.makeText(context, "Extracted $count files", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    status = "Extraction failed: ${e.message ?: "unknown error"}"
+                } finally {
+                    context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                        .edit().remove("pending_zip").apply()
+                    busy = false
+                }
             }
         }
     }
     val extractPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { zipUri ->
         if (zipUri != null) {
             status = "Choose a destination folder to extract the archive."
-            // The selected archive is kept until the destination picker returns.
-            context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit().putString("pending_zip", zipUri.toString()).apply()
+            context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                .edit().putString("pending_zip", zipUri.toString()).apply()
             destinationPicker.launch(null)
         }
     }
     val createZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { outUri ->
         if (outUri != null) {
-            try {
-                val encoded = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).getString("zip_uris", "").orEmpty()
-                val uris = encoded.split("|").filter { it.isNotBlank() }.map { Uri.parse(Uri.decode(it)) }
-                context.contentResolver.openOutputStream(outUri)?.use { raw ->
-                    ZipOutputStream(raw).use { zos ->
-                        uris.forEachIndexed { index, uri ->
-                            val name = displayName(context, uri) ?: "file_${index + 1}"
-                            zos.putNextEntry(ZipEntry(name))
-                            context.contentResolver.openInputStream(uri)?.use { it.copyTo(zos) } ?: error("Could not read $name")
-                            zos.closeEntry()
-                        }
+            busy = true; busyLabel = "Compressing…"; progressFraction = 0f
+            scope.launch {
+                try {
+                    val count = withContext(Dispatchers.IO) {
+                        val encoded = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                            .getString("zip_uris", "").orEmpty()
+                        val uris = encoded.split("|").filter { it.isNotBlank() }
+                            .map { Uri.parse(Uri.decode(it)) }
+                        context.contentResolver.openOutputStream(outUri)?.use { raw ->
+                            ZipOutputStream(raw).use { zos ->
+                                val usedNames = mutableSetOf<String>()
+                                uris.forEachIndexed { index, uri ->
+                                    var name = displayName(context, uri) ?: "file_${index + 1}"
+                                    if (!usedNames.add(name)) {
+                                        val base = name.substringBeforeLast('.', name)
+                                        val ext = name.substringAfterLast('.', "")
+                                        name = if (ext.isBlank()) "${base}_${index + 1}"
+                                        else "${base}_${index + 1}.$ext"
+                                        usedNames.add(name)
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        busyLabel = "Compressing ${index + 1} of ${uris.size} files…"
+                                        progressFraction = if (uris.isEmpty()) 1f
+                                        else index.toFloat() / uris.size.toFloat()
+                                    }
+                                    zos.putNextEntry(ZipEntry(name))
+                                    context.contentResolver.openInputStream(uri)?.use { it.copyTo(zos) }
+                                        ?: error("Could not read $name")
+                                    zos.closeEntry()
+                                }
+                            }
+                        } ?: error("Could not create ZIP file.")
+                        uris.size
                     }
-                } ?: error("Could not create ZIP file.")
-                status = "Created ZIP archive with ${uris.size} files."
-            } catch (e: Exception) {
-                status = "Compression failed: ${e.message ?: "Unknown error"}"
-            } finally {
-                context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit().remove("zip_uris").apply()
+                    progressFraction = 1f
+                    status = "Saved archive with $count files."
+                    Toast.makeText(context, "Saved archive to the location you chose", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    status = "Compression failed: ${e.message ?: "unknown error"}"
+                } finally {
+                    context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                        .edit().remove("zip_uris").apply()
+                    busy = false
+                }
             }
         }
     }
@@ -148,302 +361,1022 @@ fun ToolsScreen(rootUri: Uri?, onChooseFolder: () -> Unit) {
     val downloadsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
                 downloadsUri = uri
                 page = "Downloads"
             } catch (_: Exception) { status = "Could not access that folder." }
         }
     }
 
-    val rows = listOf(
-        ToolRow("Storage analyzer", "See used space, file types and the largest files", Icons.Default.DonutLarge, "Storage analyzer"),
+    val cleanUpRows = listOf(
         ToolRow("Large files", "Files over 50 MB, biggest first", Icons.Default.InsertDriveFile, "Large files"),
         ToolRow("Duplicates", "Find identical copies taking extra space", Icons.Default.ContentCopy, "Duplicates"),
-        ToolRow("Recycle bin", "Restore or permanently delete files removed here", Icons.Default.Delete, "Recycle bin"),
+        ToolRow("Recycle bin", "Deleted files are kept for 30 days", Icons.Default.Delete, "Recycle bin")
+    )
+    val fileRows = listOf(
         ToolRow("Downloads", "Open your Downloads folder", Icons.Default.Download, "Downloads"),
         ToolRow("Hidden files", "Dot-files and hidden folders", Icons.Default.VisibilityOff, "Hidden files"),
         ToolRow("Compress", "Create ZIP archives from selected files", Icons.Default.Archive, "Compress"),
         ToolRow("Extract", "Unpack ZIP archives into a folder", Icons.Default.Unarchive, "Extract"),
-        ToolRow("Apps", "Installed apps, app info and APK sharing", Icons.Default.Android, "Apps"),
-        ToolRow("Settings", "Manage file visibility and deletion preferences", Icons.Default.Settings, "Settings")
+        ToolRow("Apps", "Installed apps, app info and APK sharing", Icons.Default.Android, "Apps")
     )
 
     fun openTool(action: String) {
         status = null
         page = action
         when (action) {
-            "Large files" -> { busy = true; entries = scan().filter { it.file.length() >= 50L * 1024L * 1024L }.sortedByDescending { it.file.length() }; busy = false }
-            "Duplicates" -> {
-                busy = true
-                val groups = scan().mapNotNull { entry ->
-                    sha256(context, entry.file.uri)?.let { hash -> (entry.file.length().toString() + ":" + hash) to entry }
-                }.groupBy({ it.first }, { it.second }).values.filter { it.size > 1 }
-                entries = groups.flatten().sortedBy { it.relativePath }
-                busy = false
+            "Large files" -> runScan("Scanning for large files…") {
+                entries = withContext(Dispatchers.IO) {
+                    scanRoot(context, rootUri, true)
+                        .filter { it.size > 50L * 1024L * 1024L }
+                        .sortedByDescending { it.size }
+                }
             }
-            "Hidden files" -> { busy = true; entries = scan(true).filter { it.relativePath.split('/').any { part -> part.startsWith(".") } }; busy = false }
-            "Storage analyzer" -> { busy = true; entries = scan(includeHiddenStorage).sortedByDescending { it.file.length() }; busy = false }
+            "Duplicates" -> runScan("Scanning files…") {
+                val all = withContext(Dispatchers.IO) { scanRoot(context, rootUri, true) }
+                val sameSize = all.filter { it.size > 0 }.groupBy { it.size }.values.filter { it.size > 1 }
+                val candidates = sameSize.flatten()
+                val hashed = mutableListOf<Pair<String, ToolEntry>>()
+                candidates.forEachIndexed { i, entry ->
+                    withContext(Dispatchers.Main) {
+                        busyLabel = "Comparing ${i + 1} of ${candidates.size}"
+                        progressFraction = if (candidates.isEmpty()) 1f
+                        else (i + 1).toFloat() / candidates.size.toFloat()
+                    }
+                    val hash = withContext(Dispatchers.IO) { sha256Of(context, entry.file.uri) }
+                    if (hash != null) hashed.add("${entry.size}:$hash" to entry)
+                }
+                duplicateGroups = hashed.groupBy({ it.first }, { it.second })
+                    .values.filter { it.size > 1 }
+                    .sortedByDescending { group -> group.first().size * (group.size - 1) }
+                entries = duplicateGroups.flatten()
+            }
+            "Hidden files" -> runScan("Scanning for hidden files…") {
+                entries = withContext(Dispatchers.IO) {
+                    scanRoot(context, rootUri, true)
+                        .filter { it.relativePath.split('/').any { part -> part.startsWith(".") } }
+                        .sortedBy { it.relativePath.lowercase() }
+                }
+            }
+            "Storage analyzer" -> runScan("Analyzing storage…") {
+                entries = withContext(Dispatchers.IO) {
+                    scanRoot(context, rootUri, includeHiddenStorage).sortedByDescending { it.size }
+                }
+            }
             "Downloads" -> if (downloadsUri == null) downloadsPicker.launch(null)
             "Compress" -> compressPicker.launch(arrayOf("*/*"))
             "Extract" -> extractPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
-            "Recycle bin", "Apps", "Settings" -> Unit
+            else -> Unit
         }
     }
 
-    if (page == null) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
-            Text("Storage", fontSize = 18.sp, color = Color(0xFF858581), modifier = Modifier.padding(top = 22.dp, bottom = 16.dp, start = 8.dp))
-            ToolCard(rows.take(1), ::openTool)
-            Text("Clean up", fontSize = 18.sp, color = Color(0xFF858581), modifier = Modifier.padding(top = 22.dp, bottom = 16.dp, start = 8.dp))
-            ToolCard(rows.drop(1).take(3), ::openTool)
-            Text("Files", fontSize = 18.sp, color = Color(0xFF858581), modifier = Modifier.padding(top = 22.dp, bottom = 16.dp, start = 8.dp))
-            ToolCard(rows.drop(4).take(5), ::openTool)
-            Text("Preferences", fontSize = 18.sp, color = Color(0xFF858581), modifier = Modifier.padding(top = 22.dp, bottom = 16.dp, start = 8.dp))
-            ToolCard(rows.takeLast(1), ::openTool)
-            if (status != null) Text(status!!, color = Color(0xFF267A45), modifier = Modifier.padding(12.dp))
-        }
-    } else {
-        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { page = null; status = null }) { Icon(Icons.Default.ArrowBack, "Back") }
-                Text(page!!, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
-                if (page in listOf("Large files", "Duplicates", "Hidden files")) IconButton(onClick = { openTool(page!!) }) { Icon(Icons.Default.Refresh, "Rescan") }
+    AnimatedContent(
+        targetState = page,
+        transitionSpec = {
+            (fadeIn() + slideInHorizontally { it / 6 }) togetherWith
+                (fadeOut() + slideOutHorizontally { -it / 6 })
+        },
+        label = "toolsPage"
+    ) { currentPage ->
+        if (currentPage == null) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp).padding(bottom = 140.dp)
+            ) {
+                HandHeading("Tools", Modifier.padding(top = 20.dp), size = 32)
+                Text("Clean up and manage your files", color = TcMuted, fontSize = 14.sp)
+                Spacer(Modifier.height(16.dp))
+                // Dark storage analyzer card
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk)
+                        .pressScaleClick(onClick = { openTool("Storage analyzer") }).padding(20.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Default.DonutLarge, null, tint = Color.White) }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Storage analyzer", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            Text("See what's taking up space", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+                        }
+                        Box(
+                            Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Default.ArrowForward, null, tint = Color.White, modifier = Modifier.size(19.dp)) }
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used",
+                            color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text("${storage.percent}%", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { storage.percent / 100f },
+                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                        color = Color.White, trackColor = Color.White.copy(alpha = 0.25f)
+                    )
+                }
+                if (busy) {
+                    Spacer(Modifier.height(14.dp))
+                    WhiteCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(busyLabel.ifBlank { "Working…" }, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Spacer(Modifier.height(8.dp))
+                            val fraction = progressFraction
+                            if (fraction != null) {
+                                LinearProgressIndicator(
+                                    progress = { fraction.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(), color = TcInk
+                                )
+                            } else {
+                                LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInk)
+                            }
+                        }
+                    }
+                }
+                SectionLabel("Clean up")
+                ToolCard(cleanUpRows, ::openTool)
+                SectionLabel("Files")
+                ToolCard(fileRows, ::openTool)
+                SectionLabel("Preferences")
+                ToolCard(
+                    listOf(
+                        ToolRow("Settings", "File visibility and deletion preferences", Icons.Default.Settings, "Settings")
+                    ), ::openTool
+                )
+                if (status != null) {
+                    Text(status!!, color = Color(0xFF267A45), fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                }
             }
-            when (page) {
-                "Large files", "Duplicates", "Hidden files" -> {
-                    if (rootUri == null) {
-                        Text("Choose a folder first to scan your files.", color = Color.Gray)
-                        Button(onClick = onChooseFolder) { Text("Choose folder") }
-                    } else if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else if (entries.isEmpty()) Text("No matching files found.", color = Color.Gray)
-                    else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(entries, key = { it.file.uri.toString() }) { entry ->
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White).padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.InsertDriveFile, null, tint = Color(0xFF4385F5))
-                                Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(entry.file.name ?: entry.relativePath, maxLines = 1, fontWeight = FontWeight.Medium)
-                                    Text(if (showFullPaths) "${formatToolSize(entry.file.length())} · ${entry.relativePath}" else formatToolSize(entry.file.length()), color = Color.Gray, fontSize = 12.sp, maxLines = 2)
-                                }
-                                IconButton(onClick = {
-                                    try {
-                                        val trash = File(context.filesDir, "recycle_bin").apply { mkdirs() }
-                                        val safeName = "${System.currentTimeMillis()}_${(entry.file.name ?: "file").replace(Regex("[^A-Za-z0-9._-]"), "_")}"
-                                        val saved = File(trash, safeName)
-                                        context.contentResolver.openInputStream(entry.file.uri)?.use { input -> saved.outputStream().use { input.copyTo(it) } }
-                                            ?: error("Cannot read this file.")
-                                        if (!entry.file.delete()) { saved.delete(); error("Android could not remove the original file.") }
-                                        entries = entries.filterNot { it.file.uri == entry.file.uri }
-                                        status = "Moved to Recycle bin. Restore it from there if needed."
-                                        trashRefresh++
-                                    } catch (e: Exception) { status = "Could not move file: ${e.message}" }
-                                }) { Icon(Icons.Default.DeleteOutline, "Move to Recycle bin", tint = Color(0xFFB3261E)) }
-                            }
-                        }
+        } else {
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BlackCircleButton(Icons.Default.ArrowBack, "Back", { page = null; status = null })
+                    Spacer(Modifier.width(14.dp))
+                    HandHeading(currentPage, Modifier.weight(1f), size = 27)
+                    if (currentPage in listOf("Large files", "Duplicates", "Hidden files", "Storage analyzer")) {
+                        BlackCircleButton(Icons.Default.Refresh, "Rescan", { openTool(currentPage) })
                     }
                 }
-                "Storage analyzer" -> {
-                    if (rootUri == null) {
-                        Text("Choose a folder to analyze its storage.", color = Color.Gray)
-                        Button(onClick = onChooseFolder) { Text("Choose folder") }
-                    } else if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else {
-                        val totalBytes = entries.sumOf { it.file.length().coerceAtLeast(0L) }
-                        val categories = entries.groupBy {
-                            it.file.name?.substringAfterLast('.', "")?.takeIf { ext -> ext.isNotBlank() }?.uppercase() ?: "NO EXTENSION"
-                        }.mapValues { group -> group.value.sumOf { it.file.length().coerceAtLeast(0L) } }
-                            .toList().sortedByDescending { it.second }
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White).padding(18.dp)) {
-                            Text("Selected folder usage", color = Color.Gray, fontSize = 13.sp)
-                            Text(formatToolSize(totalBytes), fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                            Text("${entries.size} files scanned", color = Color.Gray, fontSize = 13.sp)
-                            HorizontalDivider(Modifier.padding(vertical = 14.dp))
-                            Text("Space by file type", fontWeight = FontWeight.SemiBold)
-                            categories.take(12).forEach { (extension, bytes) ->
-                                Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(extension, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                                        Text(formatToolSize(bytes), color = Color.Gray, fontSize = 12.sp)
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { if (totalBytes > 0L) bytes.toFloat() / totalBytes.toFloat() else 0f },
-                                        modifier = Modifier.fillMaxWidth().padding(top = 5.dp)
-                                    )
-                                }
-                            }
-                            if (categories.isEmpty()) Text("No files found.", color = Color.Gray)
-                        }
-                        Text("Largest files", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 18.dp, bottom = 8.dp))
-                        entries.take(10).forEach { entry ->
-                            Row(Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.InsertDriveFile, null, tint = Color(0xFF4385F5))
-                                Spacer(Modifier.width(10.dp))
-                                Text(entry.file.name ?: entry.relativePath, modifier = Modifier.weight(1f), maxLines = 1)
-                                Text(formatToolSize(entry.file.length()), color = Color.Gray, fontSize = 12.sp)
-                            }
-                        }
+                if (busy && currentPage !in listOf("Compress", "Extract")) {
+                    LoadingState(busyLabel.ifBlank { "Working…" })
+                    progressFraction?.let { fraction ->
+                        LinearProgressIndicator(
+                            progress = { fraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(), color = TcInk
+                        )
                     }
-                }
-                "Settings" -> {
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White).padding(18.dp)) {
-                        Text("File management", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                        Row(Modifier.fillMaxWidth().padding(vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Include hidden files in storage analysis", fontWeight = FontWeight.Medium)
-                                Text("Include dot-files and hidden folders when calculating folder usage.", color = Color.Gray, fontSize = 12.sp)
-                            }
-                            Switch(checked = includeHiddenStorage, onCheckedChange = {
-                                includeHiddenStorage = it
-                                settingsPrefs.edit().putBoolean("include_hidden_storage", it).apply()
-                            })
-                        }
-                        HorizontalDivider()
-                        Row(Modifier.fillMaxWidth().padding(vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Show full file paths", fontWeight = FontWeight.Medium)
-                                Text("Display the folder path under each scan result.", color = Color.Gray, fontSize = 12.sp)
-                            }
-                            Switch(checked = showFullPaths, onCheckedChange = {
-                                showFullPaths = it
-                                settingsPrefs.edit().putBoolean("show_full_paths", it).apply()
-                            })
-                        }
-                    }
-                }
-                "Downloads" -> {
-                    val dir = downloadsUri?.let { DocumentFile.fromTreeUri(context, it) }
-                    if (dir == null) {
-                        Text("Select your Downloads folder to browse it.")
-                        Button(onClick = { downloadsPicker.launch(null) }) { Text("Choose Downloads folder") }
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${dir.listFiles().size} items", color = Color.Gray)
-                            Spacer(Modifier.weight(1f))
-                            TextButton(onClick = { downloadsPicker.launch(downloadsUri) }) { Text("Change folder") }
-                        }
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(dir.listFiles().toList(), key = { it.uri.toString() }) { f ->
-                                Row(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(if (f.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile, null, tint = Color(0xFF4385F5))
+                } else when (currentPage) {
+                    "Large files", "Hidden files" -> {
+                        if (currentPage == "Hidden files") {
+                            WhiteCard(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Visibility, null, tint = TcInk)
                                     Spacer(Modifier.width(12.dp))
-                                    Column(Modifier.weight(1f)) { Text(f.name ?: "Unnamed"); Text(if (f.isDirectory) "Folder" else formatToolSize(f.length()), color = Color.Gray, fontSize = 12.sp) }
-                                    IconButton(onClick = { openDocument(context, f.uri, f.type) }) { Icon(Icons.Default.OpenInNew, "Open") }
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Show hidden files in browser", fontWeight = FontWeight.Medium)
+                                        Text("Files and folders starting with a dot", color = TcMuted, fontSize = 12.sp)
+                                    }
+                                    Switch(checked = showHiddenInBrowser, onCheckedChange = {
+                                        showHiddenInBrowser = it
+                                        settingsPrefs.edit().putBoolean("show_hidden_browser", it).apply()
+                                    })
                                 }
                             }
                         }
+                        EntryList(
+                            entries = entries, rootUri = rootUri, showFullPaths = showFullPaths,
+                            emptyTitle = if (currentPage == "Large files") "No large files" else "No hidden files",
+                            emptySubtitle = if (currentPage == "Large files")
+                                "No files over 50 MB were found in the selected folder."
+                            else "No dot-files were found in the selected folder.",
+                            confirmBeforeDeleting = confirmBeforeDeleting,
+                            onChooseFolder = onChooseFolder,
+                            onDelete = { entry ->
+                                scope.launch {
+                                    val error = withContext(Dispatchers.IO) { recycleBin.moveToBin(entry) }
+                                    if (error == null) {
+                                        entries = entries.filterNot { it.file.uri == entry.file.uri }
+                                        status = "Moved to Recycle bin. It will be kept for 30 days."
+                                        trashRefresh++
+                                    } else status = error
+                                }
+                            }
+                        )
                     }
+                    "Duplicates" -> DuplicatesPage(
+                        groups = duplicateGroups, rootUri = rootUri, showFullPaths = showFullPaths,
+                        confirmBeforeDeleting = confirmBeforeDeleting,
+                        onChooseFolder = onChooseFolder,
+                        onRemove = { toRemove ->
+                            scope.launch {
+                                var removed = 0
+                                var firstError: String? = null
+                                withContext(Dispatchers.IO) {
+                                    toRemove.forEach { entry ->
+                                        val error = recycleBin.moveToBin(entry)
+                                        if (error == null) removed++ else if (firstError == null) firstError = error
+                                    }
+                                }
+                                val removedUris = toRemove.map { it.file.uri }.toSet()
+                                duplicateGroups = duplicateGroups
+                                    .map { group -> group.filterNot { it.file.uri in removedUris } }
+                                    .filter { it.size > 1 }
+                                status = if (firstError == null)
+                                    "Moved $removed extra ${if (removed == 1) "copy" else "copies"} to Recycle bin."
+                                else "Removed $removed copies. $firstError"
+                                trashRefresh++
+                            }
+                        }
+                    )
+                    "Storage analyzer" -> StorageAnalyzerPage(
+                        storage = storage, entries = entries, rootUri = rootUri,
+                        onChooseFolder = onChooseFolder
+                    )
+                    "Settings" -> SettingsPage(
+                        includeHiddenStorage = includeHiddenStorage,
+                        onIncludeHiddenStorage = {
+                            includeHiddenStorage = it
+                            settingsPrefs.edit().putBoolean("include_hidden_storage", it).apply()
+                        },
+                        showFullPaths = showFullPaths,
+                        onShowFullPaths = {
+                            showFullPaths = it
+                            settingsPrefs.edit().putBoolean("show_full_paths", it).apply()
+                        },
+                        showHiddenInBrowser = showHiddenInBrowser,
+                        onShowHiddenInBrowser = {
+                            showHiddenInBrowser = it
+                            settingsPrefs.edit().putBoolean("show_hidden_browser", it).apply()
+                        },
+                        confirmBeforeDeleting = confirmBeforeDeleting,
+                        onConfirmBeforeDeleting = {
+                            confirmBeforeDeleting = it
+                            settingsPrefs.edit().putBoolean("confirm_before_deleting", it).apply()
+                        },
+                        telegramConnected = telegramConnected,
+                        onConnectTelegram = onConnectTelegram
+                    )
+                    "Downloads" -> DownloadsPage(
+                        downloadsUri = downloadsUri,
+                        onPick = { downloadsPicker.launch(downloadsUri) }
+                    )
+                    "Compress" -> {
+                        if (busy) {
+                            WhiteCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(18.dp)) {
+                                    Text(busyLabel.ifBlank { "Compressing…" }, fontWeight = FontWeight.SemiBold)
+                                    Spacer(Modifier.height(10.dp))
+                                    val fraction = progressFraction
+                                    if (fraction != null) {
+                                        LinearProgressIndicator(
+                                            progress = { fraction.coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth(), color = TcInk
+                                        )
+                                    } else LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInk)
+                                }
+                            }
+                        } else {
+                            EmptyState(
+                                Icons.Default.Archive, "Compress files",
+                                "Pick files, then choose where the ZIP archive is saved."
+                            )
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Button(
+                                    onClick = { compressPicker.launch(arrayOf("*/*")) },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                                ) { Text("Choose files to compress", color = Color.White) }
+                            }
+                        }
+                    }
+                    "Extract" -> {
+                        if (busy) LoadingState(busyLabel.ifBlank { "Extracting…" })
+                        else {
+                            EmptyState(
+                                Icons.Default.Unarchive, "Extract an archive",
+                                "Choose a ZIP archive, then a destination folder. Unsafe paths inside archives are rejected."
+                            )
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Button(
+                                    onClick = {
+                                        extractPicker.launch(
+                                            arrayOf("application/zip", "application/x-zip-compressed", "*/*")
+                                        )
+                                    },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                                ) { Text("Choose ZIP archive", color = Color.White) }
+                            }
+                        }
+                    }
+                    "Recycle bin" -> RecycleBinPage(
+                        rootUri = rootUri, refresh = trashRefresh,
+                        recycleBin = recycleBin,
+                        confirmBeforeDeleting = confirmBeforeDeleting
+                    ) { trashRefresh++ }
+                    "Apps" -> InstalledAppsPage()
                 }
-                "Compress" -> Text("Select files in Android's file picker. A ZIP archive will be saved to the location you choose.", color = Color.Gray)
-                "Extract" -> Text("Choose a ZIP archive, then choose the destination folder. Unsafe paths in archives are rejected.", color = Color.Gray)
-                "Recycle bin" -> RecycleBinPage(rootUri, trashRefresh) { trashRefresh++ }
-                "Apps" -> InstalledAppsPage()
+                if (status != null && !busy) {
+                    Text(status!!, color = Color(0xFF267A45), fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
+                }
             }
-            if (status != null) Text(status!!, color = Color(0xFF267A45), modifier = Modifier.padding(top = 12.dp))
         }
     }
 }
 
 @Composable
 private fun ToolCard(rows: List<ToolRow>, onClick: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Color.White).padding(horizontal = 18.dp)) {
-        rows.forEachIndexed { index, item ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 92.dp).clickable { onClick(item.action) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(58.dp).clip(CircleShape).background(Color(0xFFF0F0ED)), contentAlignment = Alignment.Center) {
-                    Icon(item.icon, null, tint = Color(0xFF111111), modifier = Modifier.size(27.dp))
+    WhiteCard(Modifier.fillMaxWidth()) {
+        Column {
+            rows.forEachIndexed { index, item ->
+                Box(Modifier.pressScaleClick(onClick = { onClick(item.action) })) {
+                    ToolRowContent(item.icon, item.title, item.subtitle) {
+                        Icon(Icons.Default.ChevronRight, null, tint = Color(0xFFC4C9D4))
+                    }
                 }
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(item.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    Text(item.subtitle, fontSize = 14.sp, color = Color(0xFF858581), lineHeight = 19.sp)
+                if (index != rows.lastIndex) {
+                    HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
                 }
-                Icon(Icons.Default.ChevronRight, null, tint = Color.LightGray)
             }
-            if (index != rows.lastIndex) HorizontalDivider(color = Color(0xFFF0F0EE), modifier = Modifier.padding(start = 74.dp))
         }
     }
 }
 
 @Composable
-private fun RecycleBinPage(rootUri: Uri?, refresh: Int, onChanged: () -> Unit) {
-    val context = LocalContext.current
-    val trashDir = remember { File(context.filesDir, "recycle_bin").apply { mkdirs() } }
-    var files by remember(refresh) { mutableStateOf(trashDir.listFiles()?.toList().orEmpty()) }
-    var message by remember { mutableStateOf<String?>(null) }
-    Text("Files moved to this app's recycle bin are stored privately on this device.", color = Color.Gray, fontSize = 13.sp)
-    if (files.isEmpty()) Text("Recycle bin is empty.", color = Color.Gray, modifier = Modifier.padding(top = 18.dp))
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(files, key = { it.absolutePath }) { file ->
-            Row(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.DeleteOutline, null, tint = Color.Gray)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) { Text(file.name); Text(formatToolSize(file.length()), color = Color.Gray, fontSize = 12.sp) }
-                TextButton(onClick = {
-                    val dest = rootUri?.let { DocumentFile.fromTreeUri(context, it) }
-                    val target = dest?.createFile("application/octet-stream", file.name)
-                    if (target != null) {
-                        file.inputStream().use { input -> context.contentResolver.openOutputStream(target.uri)?.use { input.copyTo(it) } }
-                        file.delete()
-                        files = trashDir.listFiles()?.toList().orEmpty()
-                        message = "File restored to the selected folder."
-                        onChanged()
-                    } else message = "Choose a writable folder before restoring."
-                }) { Text("Restore") }
-                IconButton(onClick = { file.delete(); files = trashDir.listFiles()?.toList().orEmpty(); onChanged() }) { Icon(Icons.Default.DeleteForever, "Delete permanently") }
+private fun EntryList(
+    entries: List<ToolEntry>,
+    rootUri: Uri?,
+    showFullPaths: Boolean,
+    emptyTitle: String,
+    emptySubtitle: String,
+    confirmBeforeDeleting: Boolean,
+    onChooseFolder: () -> Unit,
+    onDelete: (ToolEntry) -> Unit
+) {
+    var pendingDelete by remember { mutableStateOf<ToolEntry?>(null) }
+    when {
+        rootUri == null -> {
+            EmptyState(Icons.Default.FolderOpen, "Choose a folder first", "Pick a folder so TeleCloud can scan its files.")
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Button(
+                    onClick = onChooseFolder, shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                ) { Text("Choose folder", color = Color.White) }
+            }
+        }
+        entries.isEmpty() -> EmptyState(Icons.Default.CheckCircle, emptyTitle, emptySubtitle)
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+            items(entries, key = { it.file.uri.toString() }) { entry ->
+                WhiteCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FileTypeBadge(entry.name, false)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.name, maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (showFullPaths) "${tcFormatSize(entry.size)} · ${entry.relativePath}"
+                                else tcFormatSize(entry.size),
+                                color = TcMuted, fontSize = 12.sp, maxLines = 2
+                            )
+                        }
+                        IconButton(onClick = {
+                            if (confirmBeforeDeleting) pendingDelete = entry else onDelete(entry)
+                        }) {
+                            Icon(Icons.Default.DeleteOutline, "Move to Recycle bin", tint = Color(0xFFB3261E))
+                        }
+                    }
+                }
             }
         }
     }
-    if (message != null) Text(message!!, color = Color(0xFF267A45))
+    pendingDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Move to Recycle bin?") },
+            text = { Text("\"${entry.name}\" (${tcFormatSize(entry.size)}) will be kept in the Recycle bin for 30 days.") },
+            confirmButton = {
+                TextButton(onClick = { pendingDelete = null; onDelete(entry) }) {
+                    Text("Move", color = Color(0xFFB3261E))
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
+        )
+    }
 }
+
+@Composable
+private fun DuplicatesPage(
+    groups: List<List<ToolEntry>>,
+    rootUri: Uri?,
+    showFullPaths: Boolean,
+    confirmBeforeDeleting: Boolean,
+    onChooseFolder: () -> Unit,
+    onRemove: (List<ToolEntry>) -> Unit
+) {
+    var confirmAll by remember { mutableStateOf(false) }
+    var confirmGroup by remember { mutableStateOf<List<ToolEntry>?>(null) }
+    val extraCopies = groups.flatMap { it.drop(1) }
+    val reclaimable = extraCopies.sumOf { it.size }
+
+    when {
+        rootUri == null -> {
+            EmptyState(Icons.Default.FolderOpen, "Choose a folder first", "Pick a folder so TeleCloud can compare its files.")
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Button(
+                    onClick = onChooseFolder, shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                ) { Text("Choose folder", color = Color.White) }
+            }
+        }
+        groups.isEmpty() -> EmptyState(
+            Icons.Default.ContentCopy, "No duplicates found",
+            "No identical copies were found in the selected folder."
+        )
+        else -> Column(Modifier.fillMaxSize()) {
+            Box(
+                Modifier.fillMaxWidth().clip(CircleShape).background(TcInk)
+                    .pressScaleClick(onClick = {
+                        if (confirmBeforeDeleting) confirmAll = true else onRemove(extraCopies)
+                    }).padding(horizontal = 20.dp, vertical = 16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Remove all extra copies · ${tcFormatSize(reclaimable)}",
+                        color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier.size(30.dp).clip(CircleShape).background(Color.White),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Default.Delete, null, tint = TcInk, modifier = Modifier.size(17.dp)) }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
+                items(groups, key = { it.first().file.uri.toString() }) { group ->
+                    WhiteCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "${group.size} copies · ${tcFormatSize(group.first().size)} each",
+                                    color = TcMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    if (confirmBeforeDeleting) confirmGroup = group
+                                    else onRemove(group.drop(1))
+                                }) { Text("Keep one") }
+                            }
+                            group.forEachIndexed { index, entry ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FileTypeBadge(entry.name, false, size = 44)
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(entry.name, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                        Text(
+                                            if (showFullPaths) entry.relativePath else tcFormatSize(entry.size),
+                                            color = TcMuted, fontSize = 12.sp, maxLines = 1
+                                        )
+                                    }
+                                    if (index == 0) {
+                                        Text("Keep", color = TcGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    } else {
+                                        IconButton(onClick = { onRemove(listOf(entry)) }) {
+                                            Icon(Icons.Default.DeleteOutline, "Remove this copy", tint = Color(0xFFB3261E))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (confirmAll) {
+        AlertDialog(
+            onDismissRequest = { confirmAll = false },
+            title = { Text("Remove extra copies?") },
+            text = {
+                Text("${extraCopies.size} extra copies (${tcFormatSize(reclaimable)}) will move to the Recycle bin. One copy of each file is kept.")
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmAll = false; onRemove(extraCopies) }) {
+                    Text("Remove", color = Color(0xFFB3261E))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmAll = false }) { Text("Cancel") } }
+        )
+    }
+    confirmGroup?.let { group ->
+        AlertDialog(
+            onDismissRequest = { confirmGroup = null },
+            title = { Text("Keep one copy?") },
+            text = { Text("${group.size - 1} extra copies will move to the Recycle bin. The first copy is kept.") },
+            confirmButton = {
+                TextButton(onClick = { confirmGroup = null; onRemove(group.drop(1)) }) {
+                    Text("Keep one", color = Color(0xFFB3261E))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmGroup = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun StorageAnalyzerPage(
+    storage: StorageInfo,
+    entries: List<ToolEntry>,
+    rootUri: Uri?,
+    onChooseFolder: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk).padding(20.dp)
+        ) {
+            Text("Phone storage", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used",
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("${storage.percent}%", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { storage.percent / 100f },
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                color = Color.White, trackColor = Color.White.copy(alpha = 0.25f)
+            )
+        }
+        if (rootUri == null) {
+            EmptyState(
+                Icons.Default.FolderOpen, "Choose a folder to analyze",
+                "Phone totals above are real. Pick a folder for the by-type and largest-folder breakdown."
+            )
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Button(
+                    onClick = onChooseFolder, shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                ) { Text("Choose folder", color = Color.White) }
+            }
+            return@Column
+        }
+        val folderBytes = entries.sumOf { it.size }
+        SectionLabel("In selected folder")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp)) {
+                Text(tcFormatSize(folderBytes), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                Text("${entries.size} files scanned", color = TcMuted, fontSize = 13.sp)
+                Spacer(Modifier.height(14.dp))
+                Text("Space by type", fontWeight = FontWeight.SemiBold)
+                val byKind = entries.groupBy { fileKindOf(it.name, false) }
+                    .mapValues { group -> group.value.sumOf { it.size } }
+                    .toList().sortedByDescending { it.second }
+                byKind.forEach { (kind, bytes) ->
+                    Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(10.dp).clip(CircleShape).background(fileKindColor(kind)))
+                            Spacer(Modifier.width(8.dp))
+                            Text(kind.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                            Text(tcFormatSize(bytes), color = TcMuted, fontSize = 12.sp)
+                        }
+                        LinearProgressIndicator(
+                            progress = { if (folderBytes > 0) bytes.toFloat() / folderBytes.toFloat() else 0f },
+                            modifier = Modifier.fillMaxWidth().padding(top = 5.dp).height(6.dp).clip(CircleShape),
+                            color = fileKindColor(kind), trackColor = Color(0xFFF0F2F6)
+                        )
+                    }
+                }
+                if (byKind.isEmpty()) Text("No files found.", color = TcMuted)
+            }
+        }
+        SectionLabel("Largest folders")
+        val folderSizes = mutableMapOf<String, Long>()
+        entries.forEach { entry ->
+            val parent = entry.relativePath.substringBeforeLast('/', "")
+            if (parent.isNotBlank()) {
+                val top = parent.substringBefore('/')
+                folderSizes[top] = (folderSizes[top] ?: 0L) + entry.size
+            }
+        }
+        val largestFolders = folderSizes.toList().sortedByDescending { it.second }.take(8)
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp)) {
+                if (largestFolders.isEmpty()) {
+                    Text("No subfolders with files were found.", color = TcMuted, fontSize = 13.sp)
+                }
+                largestFolders.forEach { (folder, bytes) ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Folder, null, tint = TcBlue, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(folder, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium, maxLines = 1)
+                            Text(tcFormatSize(bytes), color = TcMuted, fontSize = 12.sp)
+                        }
+                        LinearProgressIndicator(
+                            progress = {
+                                val max = largestFolders.first().second
+                                if (max > 0) bytes.toFloat() / max.toFloat() else 0f
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(top = 5.dp).height(6.dp).clip(CircleShape),
+                            color = TcBlue, trackColor = Color(0xFFF0F2F6)
+                        )
+                    }
+                }
+            }
+        }
+        SectionLabel("Largest files")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                entries.take(10).forEach { entry ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FileTypeBadge(entry.name, false, size = 44)
+                        Spacer(Modifier.width(10.dp))
+                        Text(entry.name, modifier = Modifier.weight(1f), maxLines = 1)
+                        Text(tcFormatSize(entry.size), color = TcMuted, fontSize = 12.sp)
+                    }
+                }
+                if (entries.isEmpty()) Text("No files found.", color = TcMuted, modifier = Modifier.padding(8.dp))
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun SettingsPage(
+    includeHiddenStorage: Boolean, onIncludeHiddenStorage: (Boolean) -> Unit,
+    showFullPaths: Boolean, onShowFullPaths: (Boolean) -> Unit,
+    showHiddenInBrowser: Boolean, onShowHiddenInBrowser: (Boolean) -> Unit,
+    confirmBeforeDeleting: Boolean, onConfirmBeforeDeleting: (Boolean) -> Unit,
+    telegramConnected: Boolean, onConnectTelegram: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        SectionLabel("Auto-sync")
+        AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
+        SectionLabel("File management")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
+                SettingToggle(
+                    "Show hidden files in browser", "Files and folders starting with a dot",
+                    showHiddenInBrowser, onShowHiddenInBrowser
+                )
+                HorizontalDivider(color = Color(0xFFF0F2F6))
+                SettingToggle(
+                    "Include hidden files in storage analysis",
+                    "Include dot-files when calculating folder usage",
+                    includeHiddenStorage, onIncludeHiddenStorage
+                )
+                HorizontalDivider(color = Color(0xFFF0F2F6))
+                SettingToggle(
+                    "Show full file paths", "Display the folder path under scan results",
+                    showFullPaths, onShowFullPaths
+                )
+                HorizontalDivider(color = Color(0xFFF0F2F6))
+                SettingToggle(
+                    "Confirm before deleting", "Ask before moving files to the Recycle bin",
+                    confirmBeforeDeleting, onConfirmBeforeDeleting
+                )
+                HorizontalDivider(color = Color(0xFFF0F2F6))
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Use recycle bin", fontWeight = FontWeight.Medium)
+                        Text("Deleted files are kept for 30 days", color = TcMuted, fontSize = 12.sp)
+                    }
+                    Switch(checked = true, onCheckedChange = null, enabled = false)
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun SettingToggle(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = TcMuted, fontSize = 12.sp, lineHeight = 17.sp)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
+    val context = LocalContext.current
+    val dir = downloadsUri?.let { DocumentFile.fromTreeUri(context, it) }
+    if (dir == null) {
+        EmptyState(
+            Icons.Default.Download, "Downloads folder",
+            "Select your Downloads folder once and TeleCloud will browse it here."
+        )
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Button(
+                onClick = onPick, shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+            ) { Text("Choose Downloads folder", color = Color.White) }
+        }
+        return
+    }
+    var files by remember(downloadsUri) { mutableStateOf<List<DocumentFile>?>(null) }
+    LaunchedEffect(downloadsUri) {
+        files = withContext(Dispatchers.IO) {
+            dir.listFiles().toList().sortedWith(
+                compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase().orEmpty() })
+            )
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("${files?.size ?: 0} items", color = TcMuted, fontSize = 13.sp)
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = onPick) { Text("Change folder") }
+    }
+    when {
+        files == null -> LoadingState("Loading Downloads…")
+        files!!.isEmpty() -> EmptyState(Icons.Default.Download, "Downloads is empty", "Nothing was found in this folder.")
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+            items(files!!, key = { it.uri.toString() }) { file ->
+                WhiteCard(Modifier.fillMaxWidth(), onClick = {
+                    if (!file.isDirectory) openDocument(context, file.uri, file.type)
+                }) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FileTypeBadge(file.name, file.isDirectory)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(file.name ?: "Unnamed", maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                if (file.isDirectory) "Folder" else tcFormatSize(file.length()),
+                                color = TcMuted, fontSize = 12.sp
+                            )
+                        }
+                        if (!file.isDirectory) {
+                            Icon(Icons.Default.OpenInNew, null, tint = TcMuted, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecycleBinPage(
+    rootUri: Uri?,
+    refresh: Int,
+    recycleBin: RecycleBinStore,
+    confirmBeforeDeleting: Boolean,
+    onChanged: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var items by remember(refresh) { mutableStateOf<List<RecycleBinStore.Item>?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<RecycleBinStore.Item?>(null) }
+    val dateFormat = remember { SimpleDateFormat("d MMM yyyy", Locale.US) }
+
+    LaunchedEffect(refresh) {
+        items = withContext(Dispatchers.IO) {
+            recycleBin.purgeExpired()
+            recycleBin.load()
+        }
+    }
+
+    Text(
+        "Files deleted in TeleCloud are kept here for 30 days, then removed permanently.",
+        color = TcMuted, fontSize = 13.sp
+    )
+    Spacer(Modifier.height(12.dp))
+    when {
+        items == null -> LoadingState("Loading Recycle bin…")
+        items!!.isEmpty() -> EmptyState(
+            Icons.Default.DeleteOutline, "Recycle bin is empty",
+            "Deleted files will appear here for 30 days."
+        )
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+            items(items!!, key = { it.storedName }) { item ->
+                WhiteCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FileTypeBadge(item.originalName, false)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.originalName, maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                "${tcFormatSize(item.size)} · deleted ${dateFormat.format(Date(item.deletedAt))} · ${item.daysLeft} days left",
+                                color = TcMuted, fontSize = 12.sp, maxLines = 2
+                            )
+                        }
+                        TextButton(onClick = {
+                            scope.launch {
+                                val restored = withContext(Dispatchers.IO) {
+                                    val dest = rootUri?.let { DocumentFile.fromTreeUri(context, it) }
+                                    val target = dest?.createFile("application/octet-stream", item.originalName)
+                                    if (target != null) {
+                                        File(recycleBin.dir, item.storedName).inputStream().use { input ->
+                                            context.contentResolver.openOutputStream(target.uri)?.use { output ->
+                                                input.copyTo(output)
+                                            }
+                                        }
+                                        File(recycleBin.dir, item.storedName).delete()
+                                        recycleBin.removeRecord(item)
+                                        true
+                                    } else false
+                                }
+                                message = if (restored) "Restored to the selected folder."
+                                else "Choose a writable folder in Files before restoring."
+                                if (restored) onChanged()
+                            }
+                        }) { Text("Restore") }
+                        IconButton(onClick = {
+                            if (confirmBeforeDeleting) pendingDelete = item
+                            else scope.launch {
+                                withContext(Dispatchers.IO) { recycleBin.deleteForever(item) }
+                                onChanged()
+                            }
+                        }) {
+                            Icon(Icons.Default.DeleteForever, "Delete permanently", tint = Color(0xFFB3261E))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (message != null) {
+        Text(message!!, color = Color(0xFF267A45), fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+    }
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete permanently?") },
+            text = { Text("\"${item.originalName}\" will be removed forever. This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { recycleBin.deleteForever(item) }
+                        onChanged()
+                    }
+                }) { Text("Delete", color = Color(0xFFB3261E)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+private data class InstalledApp(
+    val name: String, val packageName: String, val version: String,
+    val sizeBytes: Long, val sourceDir: String
+)
 
 @Composable
 private fun InstalledAppsPage() {
     val context = LocalContext.current
-    val apps = remember {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        context.packageManager.queryIntentActivities(intent, 0)
-            .distinctBy { it.activityInfo.packageName }
-            .sortedBy { it.loadLabel(context.packageManager).toString().lowercase() }
-    }
-    Text("Launchable apps installed on this device. Android may limit which apps are visible.", color = Color.Gray, fontSize = 13.sp)
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(apps, key = { it.activityInfo.packageName }) { info ->
-            Row(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).clickable {
-                val launch = context.packageManager.getLaunchIntentForPackage(info.activityInfo.packageName)
-                if (launch != null) context.startActivity(launch)
-            }.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Android, null, tint = Color(0xFF4385F5), modifier = Modifier.size(28.dp))
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(info.loadLabel(context.packageManager).toString(), fontWeight = FontWeight.Medium)
-                    Text(info.activityInfo.packageName, color = Color.Gray, fontSize = 11.sp)
+    var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            context.packageManager.queryIntentActivities(intent, 0)
+                .distinctBy { it.activityInfo.packageName }
+                .map { info ->
+                    val pkg = info.activityInfo.packageName
+                    val version = try {
+                        context.packageManager.getPackageInfo(pkg, 0).versionName ?: "—"
+                    } catch (_: Exception) { "—" }
+                    val sourceDir = info.activityInfo.applicationInfo.sourceDir.orEmpty()
+                    InstalledApp(
+                        name = info.loadLabel(context.packageManager).toString(),
+                        packageName = pkg,
+                        version = version,
+                        sizeBytes = try { File(sourceDir).length() } catch (_: Exception) { 0L },
+                        sourceDir = sourceDir
+                    )
                 }
-                IconButton(onClick = {
-                    try {
-                        val apk = File(info.activityInfo.applicationInfo.sourceDir)
-                        val apkUri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", apk)
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/vnd.android.package-archive"
-                            putExtra(Intent.EXTRA_STREAM, apkUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .sortedBy { it.name.lowercase() }
+        }
+    }
+    when {
+        apps == null -> LoadingState("Looking through your apps…")
+        apps!!.isEmpty() -> EmptyState(Icons.Default.Android, "No apps found", "Android did not report any launchable apps.")
+        else -> {
+            Text("${apps!!.size} apps", color = TcMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 10.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                items(apps!!, key = { it.packageName }) { app ->
+                    WhiteCard(Modifier.fillMaxWidth(), onClick = {
+                        context.packageManager.getLaunchIntentForPackage(app.packageName)
+                            ?.let { context.startActivity(it) }
+                    }) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AppIcon(app.packageName)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(app.name, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(
+                                    "v${app.version} · ${tcFormatSize(app.sizeBytes)}",
+                                    color = TcMuted, fontSize = 12.sp, maxLines = 1
+                                )
+                            }
+                            IconButton(onClick = {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${app.packageName}")
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "App info is unavailable.", Toast.LENGTH_SHORT).show()
+                                }
+                            }) { Icon(Icons.Default.Info, "App info", tint = TcMuted) }
+                            IconButton(onClick = {
+                                try {
+                                    val apkUri = FileProvider.getUriForFile(
+                                        context, context.packageName + ".fileprovider", File(app.sourceDir)
+                                    )
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/vnd.android.package-archive"
+                                        putExtra(Intent.EXTRA_STREAM, apkUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(send, "Share APK"))
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "This APK cannot be shared.", Toast.LENGTH_SHORT).show()
+                                }
+                            }) { Icon(Icons.Default.Share, "Share APK", tint = TcMuted) }
                         }
-                        context.startActivity(Intent.createChooser(send, "Share APK"))
-                    } catch (_: Exception) { }
-                }) { Icon(Icons.Default.Share, "Share APK", tint = Color.Gray) }
+                    }
+                }
             }
         }
     }
 }
 
-private fun sha256(context: Context, uri: Uri): String? {
-    return try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) { val n = input.read(buffer); if (n <= 0) break; digest.update(buffer, 0, n) }
-        } ?: return null
-        digest.digest().joinToString("") { "%02x".format(it) }
-    } catch (_: Exception) { null }
+@Composable
+private fun AppIcon(packageName: String) {
+    val context = LocalContext.current
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, packageName) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val drawable = context.packageManager.getApplicationIcon(packageName)
+                val bmp = android.graphics.Bitmap.createBitmap(
+                    96, 96, android.graphics.Bitmap.Config.ARGB_8888
+                )
+                val canvas = android.graphics.Canvas(bmp)
+                drawable.setBounds(0, 0, canvas.width, canvas.height)
+                drawable.draw(canvas)
+                bmp.asImageBitmap()
+            } catch (_: Exception) { null }
+        }
+    }
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(bmp, null, modifier = Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)))
+    } else {
+        Box(
+            Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFFF0F2F6)),
+            contentAlignment = Alignment.Center
+        ) { Icon(Icons.Default.Android, null, tint = TcBlue) }
+    }
 }
 
 private fun displayName(context: Context, uri: Uri): String? =
@@ -453,13 +1386,11 @@ private fun displayName(context: Context, uri: Uri): String? =
 
 private fun openDocument(context: Context, uri: Uri, mime: String?) {
     try {
-        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-    } catch (_: Exception) { }
-}
-
-private fun formatToolSize(bytes: Long): String = when {
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
-    bytes < 1024L * 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
-    else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime ?: "*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        )
+    } catch (_: Exception) {
+        Toast.makeText(context, "No app found to open this file.", Toast.LENGTH_SHORT).show()
+    }
 }

@@ -41,6 +41,30 @@ data class TelegramCloudFile(
  * Real Telegram user authentication backed by Telegram's official TDLib Java/JNI client.
  * Never logs phone numbers, API hashes, login codes, or 2FA passwords.
  */
+/**
+ * Single shared TDLib client for the UI and background auto-sync work.
+ * Two clients on the same TDLib database directory would conflict, so both
+ * must go through this hub.
+ */
+object TelegramClientHub {
+    @Volatile var listener: ((TelegramAuthUiState) -> Unit)? = null
+    @Volatile var lastState: TelegramAuthUiState = TelegramAuthUiState()
+        private set
+    @Volatile private var manager: TelegramClientManager? = null
+
+    fun get(context: Context): TelegramClientManager {
+        return manager ?: synchronized(this) {
+            manager ?: TelegramClientManager(
+                context.applicationContext,
+                TelegramApiCredentialsStore(context.applicationContext)
+            ) { state ->
+                lastState = state
+                listener?.invoke(state)
+            }.also { manager = it }
+        }
+    }
+}
+
 class TelegramClientManager(
     context: Context,
     private val credentialsStore: TelegramApiCredentialsStore,
@@ -58,6 +82,11 @@ class TelegramClientManager(
     @Volatile private var knownFolders: List<TelegramCloudFolder> = emptyList()
     private val folderPrefs = appContext.getSharedPreferences("telegram_cloud_folders", Context.MODE_PRIVATE)
     @Volatile private var latestCloudFiles: List<TelegramCloudFile> = emptyList()
+    /** True once TDLib reports the account is signed in and ready. */
+    @Volatile var isAuthorized: Boolean = false
+        private set
+    /** True once the Saved Messages chat id is known. */
+    val isSavedMessagesReady: Boolean get() = savedMessagesChatId != 0L
     // Source files must remain intact until TDLib reports that the remote upload is complete.
     private val pendingUploadSources = ConcurrentHashMap.newKeySet<String>()
 
@@ -166,7 +195,7 @@ class TelegramClientManager(
                 parameters.systemLanguageCode = appContext.resources.configuration.locales[0].toLanguageTag().ifBlank { "en" }
                 parameters.deviceModel = Build.MODEL ?: "Android"
                 parameters.systemVersion = Build.VERSION.RELEASE ?: "Android"
-                parameters.applicationVersion = "0.1.0"
+                parameters.applicationVersion = "0.3.0"
                 client?.send(parameters) { result ->
                     if (result is TdApi.Error) {
                         publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "Telegram setup failed: ${result.message}"))
@@ -184,6 +213,7 @@ class TelegramClientManager(
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.WAITING_FOR_PASSWORD, "Your Telegram account has Two-Step Verification enabled. Enter its password."))
             }
             is TdApi.AuthorizationStateReady -> {
+                isAuthorized = true
                 client?.send(TdApi.GetMe()) { result ->
                     if (result is TdApi.User) {
                         val name = listOf(result.firstName, result.lastName).filter { it.isNotBlank() }.joinToString(" ")
@@ -205,6 +235,7 @@ class TelegramClientManager(
             is TdApi.AuthorizationStateWaitPremiumPurchase ->
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "Telegram requires Premium for this login method."))
             is TdApi.AuthorizationStateClosed -> {
+                isAuthorized = false
                 client = null
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.IDLE, "Telegram session closed."))
             }
@@ -495,15 +526,23 @@ class TelegramClientManager(
      * Telegram client or the device. Each temporary source file is removed
      * after TDLib has finished processing that upload.
      */
-    fun uploadFiles(files: List<Pair<String, String>>) {
-        if (files.isEmpty()) return
-        val chatId = activeCloudChatId.takeIf { it != 0L } ?: savedMessagesChatId
+    fun uploadFiles(
+        files: List<Pair<String, String>>,
+        toSavedMessages: Boolean = false,
+        onComplete: ((uploadedNames: List<String>, failedNames: List<String>) -> Unit)? = null
+    ) {
+        if (files.isEmpty()) { onComplete?.invoke(emptyList(), emptyList()); return }
+        val chatId = if (toSavedMessages) savedMessagesChatId
+            else activeCloudChatId.takeIf { it != 0L } ?: savedMessagesChatId
         val telegramClient = client
         if (chatId == 0L || telegramClient == null) {
             files.forEach { File(it.first).delete() }
             publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Telegram is not ready. Please reconnect and try again.", cloudFiles = latestCloudFiles))
+            onComplete?.invoke(emptyList(), files.map { it.second })
             return
         }
+        val uploadedNames = mutableListOf<String>()
+        val failedNames = mutableListOf<String>()
 
         var uploaded = 0
         var failed = 0
@@ -518,6 +557,7 @@ class TelegramClientManager(
                     "Uploaded $uploaded of ${files.size}; $failed failed. Please retry the failed files."
                 }
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, summary, cloudFiles = latestCloudFiles))
+                onComplete?.invoke(uploadedNames.toList(), failedNames.toList())
             } else {
                 val current = files[nextIndex]
                 val itemNumber = nextIndex + 1
@@ -526,6 +566,7 @@ class TelegramClientManager(
                 val source = File(localPath)
                 if (!source.isFile || source.length() <= 0L) {
                     failed++
+                    failedNames.add(fileName)
                     source.delete()
                     source.parentFile?.delete()
                     sendNext()
@@ -542,11 +583,13 @@ class TelegramClientManager(
                     telegramClient.send(TdApi.SendMessage(chatId, null, null, null, null, input)) { result ->
                         if (result is TdApi.Error) {
                             failed++
+                            failedNames.add(fileName)
                             pendingUploadSources.remove(source.absolutePath)
                             source.delete()
                             source.parentFile?.delete()
                         } else {
                             uploaded++
+                            uploadedNames.add(fileName)
                         }
                         sendNext()
                     }
@@ -597,6 +640,7 @@ class TelegramClientManager(
     }
 
     fun logout() {
+        isAuthorized = false
         client?.send(TdApi.LogOut()) { result ->
             if (result is TdApi.Error) {
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "Could not log out: ${result.message}"))

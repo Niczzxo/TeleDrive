@@ -1,47 +1,69 @@
 package app.telecloud.cloud
 
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.documentfile.provider.DocumentFile
-import java.io.File
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-private val Canvas = Color(0xFFF4F3F0)
 private val Blue = Color(0xFF4385F5)
 private val Muted = Color(0xFF8D8D8B)
 private val Ink = Color(0xFF080808)
@@ -53,22 +75,39 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { Home, Files, Telegram, Search, More }
+private enum class Tab { Home, Files, Telegram, Search, Tools }
 
 @Composable
 private fun TeleCloudApp() {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("telecloud_storage", android.content.Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences("telecloud_storage", Context.MODE_PRIVATE) }
+    val appSettings = remember { AppSettings(context) }
+    var appearanceVersion by remember { mutableIntStateOf(0) }
+    val animationsEnabled = remember(appearanceVersion) { appSettings.animations }
+    var showOnboarding by remember { mutableStateOf(!onboardingDone(context)) }
     var selected by remember { mutableStateOf(Tab.Home) }
+    var libraryPage by remember { mutableStateOf<String?>(null) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var overviewOpen by remember { mutableStateOf(false) }
+    var cloudGalleryOpen by remember { mutableStateOf(false) }
+    var cloudSearchOpen by remember { mutableStateOf(false) }
+    var nowPlayingOpen by remember { mutableStateOf(false) }
+    var vaultSignal by remember { mutableIntStateOf(0) }
     var phone by remember { mutableStateOf("") }
-    val credentialStore = remember { TelegramApiCredentialsStore(context) }
     val apiId = BuildConfig.TELEGRAM_API_ID
     val apiHash = BuildConfig.TELEGRAM_API_HASH
     val apiConfigured = apiId.toIntOrNull()?.let { it > 0 } == true &&
         apiHash.matches(Regex("^[a-fA-F0-9]{32}$"))
     var countryCode by remember { mutableStateOf("+880") }
-    val telegramAuthState = remember { mutableStateOf(TelegramAuthUiState()) }
-    val telegramManager = remember { TelegramClientManager(context, credentialStore) { state -> telegramAuthState.value = state } }
+    var countryFlag by remember { mutableStateOf("🇧🇩") }
+    val telegramAuthState = remember { mutableStateOf(TelegramClientHub.lastState) }
+    val telegramManager = remember { TelegramClientHub.get(context) }
+    val musicController = remember { MusicController(context.applicationContext) }
+
+    DisposableEffect(Unit) {
+        TelegramClientHub.listener = { state -> telegramAuthState.value = state }
+        onDispose { TelegramClientHub.listener = null }
+    }
     LaunchedEffect(apiId, apiHash) {
         if (apiConfigured) telegramManager.initialize(apiId, apiHash)
         else telegramAuthState.value = TelegramAuthUiState(
@@ -76,6 +115,39 @@ private fun TeleCloudApp() {
             "Telegram login is not configured in this app build. Please contact the app developer."
         )
     }
+    // App lock: ask for the device credential once when the app opens.
+    val lockLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { /* If cancelled, the app stays usable; lock is a deterrent, not a vault. */ }
+    LaunchedEffect(Unit) {
+        if (appSettings.appLock) {
+            val keyguard = context.getSystemService(KeyguardManager::class.java)
+            if (keyguard?.isDeviceSecure == true) {
+                @Suppress("DEPRECATION")
+                val intent = keyguard.createConfirmDeviceCredentialIntent(
+                    "Unlock TeleCloud", "Confirm it is you to open TeleCloud"
+                )
+                if (intent != null) {
+                    try { lockLauncher.launch(intent) } catch (_: Exception) { }
+                }
+            }
+        }
+        // Keep background photo sync scheduled across restarts.
+        AutoSyncScheduler.schedule(context)
+    }
+    // MediaStore observer: sync soon after new photos appear while running.
+    DisposableEffect(Unit) {
+        val observer = autoSyncContentObserver(context)
+        try {
+            context.contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer
+            )
+        } catch (_: Exception) { }
+        onDispose {
+            try { context.contentResolver.unregisterContentObserver(observer) } catch (_: Exception) { }
+        }
+    }
+
     var loginCode by remember { mutableStateOf("") }
     var twoStepPassword by remember { mutableStateOf("") }
     val uploadScope = rememberCoroutineScope()
@@ -102,11 +174,7 @@ private fun TeleCloudApp() {
                         val name = metadata.first
                         val expectedSize = metadata.second
                         val localCopy = withContext(Dispatchers.IO) {
-                            // Keep the byte-for-byte source in app files until TDLib confirms upload completion.
                             val uploadRoot = File(context.filesDir, "cloud_uploads").apply { mkdirs() }
-                            // TDLib derives the Telegram document filename from the local source path.
-                            // Give each upload a private directory so the actual basename remains unchanged,
-                            // including spaces, Unicode characters, and the original extension.
                             val originalName = name.substringAfterLast('/').substringAfterLast('\\')
                                 .takeIf { it.isNotBlank() && it != "." && it != ".." }
                                 ?: "upload_${System.currentTimeMillis()}"
@@ -167,22 +235,18 @@ private fun TeleCloudApp() {
         pendingExportPath = null
         pendingExportSize = 0L
     }
+
     var rootUri by remember { mutableStateOf(prefs.getString("tree_uri", null)?.let(Uri::parse)) }
-    var documents by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
-    var folderStack by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var folderStack by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
     var storageError by remember { mutableStateOf<String?>(null) }
 
-    fun loadFolder(uri: Uri?) {
-        if (uri == null) {
-            documents = emptyList()
-            return
-        }
-        val folder = DocumentFile.fromTreeUri(context, uri)
-        if (folder == null || !folder.isDirectory) {
+    fun resetFolderStack(uri: Uri?) {
+        val root = uri?.let { DocumentFile.fromTreeUri(context, it) }
+        if (uri != null && (root == null || !root.isDirectory)) {
             storageError = "The selected folder is no longer available. Please choose it again."
-            documents = emptyList()
+            folderStack = emptyList()
         } else {
-            documents = folder.listFiles().sortedWith(compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase().orEmpty() }))
+            folderStack = if (root == null) emptyList() else listOf(root)
             storageError = null
         }
     }
@@ -194,256 +258,582 @@ private fun TeleCloudApp() {
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
                 rootUri = uri
-                folderStack = listOf(uri)
                 prefs.edit().putString("tree_uri", uri.toString()).apply()
-                loadFolder(uri)
+                resetFolderStack(uri)
                 selected = Tab.Files
+                libraryPage = null
+                settingsOpen = false
             } catch (e: SecurityException) {
                 storageError = "Folder access was not granted. Please select the folder again."
             }
         }
     }
 
-    LaunchedEffect(rootUri) {
-        folderStack = if (rootUri == null) emptyList() else listOf(rootUri!!)
-        loadFolder(rootUri)
+    LaunchedEffect(rootUri) { resetFolderStack(rootUri) }
+
+    val telegramConnected = telegramAuthState.value.stage == TelegramAuthUiState.Stage.AUTHORIZED
+    var showResponsibility by remember { mutableStateOf(false) }
+    LaunchedEffect(telegramConnected) {
+        if (telegramConnected && !appSettings.responsibilityShown) showResponsibility = true
     }
 
-    MaterialTheme(colorScheme = lightColorScheme(background = Canvas, surface = Color.White, primary = Ink, onBackground = Ink, onSurface = Ink)) {
-        Box(Modifier.fillMaxSize().background(Canvas)) {
-            Column(Modifier.fillMaxSize()) {
-                when (selected) {
-                    Tab.Home -> CloudFoldersScreen(
-                        telegramConnected = telegramAuthState.value.stage == TelegramAuthUiState.Stage.AUTHORIZED,
-                        onConnectTelegram = { selected = Tab.Telegram },
-                        onChooseLocalFolder = { folderPicker.launch(rootUri) }
-                    )
-                    Tab.Files -> LocalFilesScreen(
-                        documents = documents,
-                        hasFolder = rootUri != null,
-                        currentFolderName = folderStack.lastOrNull()?.let { DocumentFile.fromTreeUri(context, it)?.name } ?: "Selected folder",
-                        isAtRoot = folderStack.size <= 1,
-                        onBack = {
-                            if (folderStack.size > 1) {
-                                folderStack = folderStack.dropLast(1)
-                                loadFolder(folderStack.lastOrNull())
-                            }
-                        },
-                        error = storageError,
-                        onChooseFolder = { folderPicker.launch(rootUri) },
-                        onRefresh = { loadFolder(folderStack.lastOrNull()) },
-                        onOpen = { document ->
-                            if (document.isDirectory) {
-                                folderStack = folderStack + document.uri
-                                loadFolder(document.uri)
-                            } else try {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(document.uri, context.contentResolver.getType(document.uri) ?: "*/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun openDocument(document: DocumentFile) {
+        if (document.isDirectory) {
+            folderStack = folderStack + document
+            selected = Tab.Files
+            libraryPage = null
+        } else try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(document.uri, context.contentResolver.getType(document.uri) ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            storageError = "No app found to open this file."
+            Toast.makeText(context, "No app found to open this file.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val colorScheme = if (appSettings.dynamicColours && Build.VERSION.SDK_INT >= 31) {
+        androidx.compose.material3.dynamicLightColorScheme(context)
+    } else {
+        lightColorScheme(
+            background = Color(0xFFF2F5FA), surface = Color.White,
+            primary = Ink, onBackground = Ink, onSurface = Ink
+        )
+    }
+
+    MaterialTheme(colorScheme = colorScheme) {
+        Box(Modifier.fillMaxSize().background(appSettings.backgroundBrush())) {
+            if (showOnboarding) {
+                OnboardingScreen(animationsEnabled = animationsEnabled) { showOnboarding = false }
+            } else if (nowPlayingOpen) {
+                NowPlayingScreen(controller = musicController, onClose = { nowPlayingOpen = false })
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        when {
+                            settingsOpen -> SettingsScreen(
+                                telegramConnected = telegramConnected,
+                                accountName = telegramAuthState.value.displayName,
+                                onBack = { settingsOpen = false },
+                                onConnectTelegram = {
+                                    settingsOpen = false
+                                    selected = Tab.Telegram
+                                },
+                                onSignOut = {
+                                    telegramManager.logout()
+                                    loginCode = ""
+                                    twoStepPassword = ""
+                                    settingsOpen = false
+                                },
+                                onOpenVault = {
+                                    settingsOpen = false
+                                    selected = Tab.Home
+                                    vaultSignal++
+                                },
+                                onChooseSyncFolder = { folderPicker.launch(rootUri) },
+                                onAppearanceChanged = { appearanceVersion++ }
+                            )
+                            overviewOpen -> CloudOverviewScreen(
+                                state = telegramAuthState.value,
+                                folderCount = remember { CloudFolderStore(context).load().size },
+                                onBack = { overviewOpen = false },
+                                onRefresh = { telegramManager.refreshSavedMessages() },
+                                onOpenGallery = { overviewOpen = false; cloudGalleryOpen = true },
+                                onBackUpEntirePhone = {
+                                    val store = AutoSyncStore(context)
+                                    store.enabled = true
+                                    store.paused = false
+                                    store.baselineSec = 0
+                                    AutoSyncScheduler.schedule(context)
+                                    AutoSyncScheduler.syncNow(context, force = false)
+                                    Toast.makeText(
+                                        context,
+                                        "Backing up photos to Telegram in batches. Duplicates are skipped.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {
-                                storageError = "No app found to open this file."
+                            )
+                            cloudGalleryOpen -> CloudGalleryScreen(
+                                state = telegramAuthState.value,
+                                onBack = { cloudGalleryOpen = false },
+                                onRefresh = { telegramManager.refreshSavedMessages() },
+                                onDownload = { telegramManager.downloadCloudFile(it) },
+                                onSaveToDevice = { file ->
+                                    pendingExportPath = file.downloadedPath
+                                    pendingExportSize = file.size
+                                    cloudExportPicker.launch(file.name)
+                                },
+                                onDelete = { telegramManager.deleteCloudFile(it) }
+                            )
+                            cloudSearchOpen -> CloudSearchScreen(
+                                state = telegramAuthState.value,
+                                folderNames = remember {
+                                    CloudFolderStore(context).load().map { it.name }
+                                },
+                                onBack = { cloudSearchOpen = false },
+                                onDownload = { telegramManager.downloadCloudFile(it) }
+                            )
+                            libraryPage == "Photos & videos" -> GalleryScreen(onBack = { libraryPage = null })
+                            libraryPage == "Music" -> MusicScreen(
+                                controller = musicController,
+                                onBack = { libraryPage = null },
+                                onOpenNowPlaying = { nowPlayingOpen = true }
+                            )
+                            libraryPage == "People" -> PeopleScreen(onBack = { libraryPage = null })
+                            libraryPage == "Starred" -> StarredScreen(onBack = { libraryPage = null })
+                            else -> AnimatedContent(
+                                targetState = selected,
+                                transitionSpec = {
+                                    if (animationsEnabled) {
+                                        (fadeIn(tween(260)) + slideInHorizontally(tween(300)) { it / 8 }) togetherWith
+                                            (fadeOut(tween(200)) + slideOutHorizontally(tween(300)) { -it / 8 })
+                                    } else {
+                                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                    }
+                                },
+                                label = "mainTab"
+                            ) { tab ->
+                                when (tab) {
+                                    Tab.Home -> CloudFoldersScreen(
+                                        telegramConnected = telegramConnected,
+                                        accountName = telegramAuthState.value.displayName,
+                                        cloudFileCount = telegramAuthState.value.cloudFiles.size,
+                                        rootUri = rootUri,
+                                        onConnectTelegram = { selected = Tab.Telegram },
+                                        onChooseLocalFolder = { folderPicker.launch(rootUri) },
+                                        onOpenLibrary = { libraryPage = it },
+                                        onOpenSettings = { settingsOpen = true },
+                                        onSearch = { selected = Tab.Search },
+                                        onUpload = {
+                                            if (telegramConnected) cloudUploadPicker.launch(arrayOf("*/*"))
+                                            else selected = Tab.Telegram
+                                        },
+                                        onOpenOverview = { overviewOpen = true },
+                                        vaultOpenSignal = vaultSignal
+                                    )
+                                    Tab.Files -> LocalFilesScreen(
+                                        folderStack = folderStack,
+                                        hasFolder = rootUri != null,
+                                        error = storageError,
+                                        onChooseFolder = { folderPicker.launch(rootUri) },
+                                        onNavigate = { index ->
+                                            folderStack = folderStack.take(index + 1)
+                                        },
+                                        onOpen = { openDocument(it) }
+                                    )
+                                    Tab.Telegram -> if (telegramConnected) {
+                                        SavedMessagesScreen(
+                                            state = telegramAuthState.value,
+                                            onUpload = { cloudUploadPicker.launch(arrayOf("*/*")) },
+                                            onCreateFolder = { telegramManager.createFolder(it) },
+                                            onOpenFolder = { telegramManager.openFolder(it) },
+                                            onBackToSavedMessages = { telegramManager.openSavedMessagesFolder() },
+                                            onRefresh = { telegramManager.refreshSavedMessages() },
+                                            onLoadMore = { telegramManager.loadMoreSavedMessages() },
+                                            onDownload = { telegramManager.downloadCloudFile(it) },
+                                            onSaveToDevice = { file ->
+                                                pendingExportPath = file.downloadedPath
+                                                pendingExportSize = file.size
+                                                cloudExportPicker.launch(file.name)
+                                            },
+                                            onDelete = { telegramManager.deleteCloudFile(it) },
+                                            onDisconnect = {
+                                                telegramManager.logout()
+                                                loginCode = ""
+                                                twoStepPassword = ""
+                                            },
+                                            onOpenCloudSearch = { cloudSearchOpen = true },
+                                            onOpenCloudGallery = { cloudGalleryOpen = true },
+                                            onOpenMusic = { libraryPage = "Music" }
+                                        )
+                                    } else ConnectTelegramScreen(
+                                        apiConfigured = apiConfigured,
+                                        countryCode = countryCode,
+                                        countryFlag = countryFlag,
+                                        onCountrySelected = { flag, code ->
+                                            countryFlag = flag
+                                            countryCode = code
+                                        },
+                                        phone = phone,
+                                        onPhoneChange = { phone = it.filter(Char::isDigit).take(15) },
+                                        authState = telegramAuthState.value,
+                                        loginCode = loginCode,
+                                        onLoginCodeChange = { loginCode = it.filter(Char::isDigit).take(10) },
+                                        twoStepPassword = twoStepPassword,
+                                        onTwoStepPasswordChange = { twoStepPassword = it },
+                                        onStartLogin = {
+                                            val fullPhone = "+" + countryCode.filter(Char::isDigit) + phone.filter(Char::isDigit)
+                                            telegramManager.startLogin(apiId, apiHash, fullPhone)
+                                        },
+                                        onSubmitCode = { telegramManager.submitCode(loginCode) },
+                                        onSubmitPassword = { telegramManager.submitPassword(twoStepPassword) },
+                                        onLogout = {
+                                            telegramManager.logout()
+                                            loginCode = ""
+                                            twoStepPassword = ""
+                                        },
+                                        onBack = { selected = Tab.Home }
+                                    )
+                                    Tab.Search -> SearchFilesScreen(
+                                        rootUri = rootUri,
+                                        cloudState = telegramAuthState.value,
+                                        telegramConnected = telegramConnected,
+                                        onChooseFolder = { folderPicker.launch(rootUri) },
+                                        onOpen = { openDocument(it) },
+                                        onOpenCloudSearch = { cloudSearchOpen = true }
+                                    )
+                                    Tab.Tools -> ToolsScreen(
+                                        rootUri = rootUri,
+                                        onChooseFolder = { folderPicker.launch(rootUri) },
+                                        telegramConnected = telegramConnected,
+                                        onConnectTelegram = { selected = Tab.Telegram }
+                                    )
+                                }
                             }
                         }
-                    )
-                    Tab.Telegram -> if (telegramAuthState.value.stage == TelegramAuthUiState.Stage.AUTHORIZED) {
-                        SavedMessagesScreen(
-                            state = telegramAuthState.value,
-                            onUpload = { cloudUploadPicker.launch(arrayOf("*/*")) },
-                            onCreateFolder = { telegramManager.createFolder(it) },
-                            onOpenFolder = { telegramManager.openFolder(it) },
-                            onBackToSavedMessages = { telegramManager.openSavedMessagesFolder() },
-                            onRefresh = { telegramManager.refreshSavedMessages() },
-                            onLoadMore = { telegramManager.loadMoreSavedMessages() },
-                            onDownload = { telegramManager.downloadCloudFile(it) },
-                            onSaveToDevice = { file ->
-                                pendingExportPath = file.downloadedPath
-                                pendingExportSize = file.size
-                                cloudExportPicker.launch(file.name)
-                            },
-                            onDelete = { telegramManager.deleteCloudFile(it) },
-                            onDisconnect = {
-                                telegramManager.logout()
-                                loginCode = ""
-                                twoStepPassword = ""
-                                telegramAuthState.value = TelegramAuthUiState()
-                            }
+                    }
+                }
+                Column(
+                    Modifier.align(Alignment.BottomCenter)
+                        .padding(start = 18.dp, end = 18.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (musicController.current != null) {
+                        MiniPlayer(
+                            controller = musicController,
+                            onOpen = { nowPlayingOpen = true }
                         )
-                    } else ConnectTelegramScreen(
-                        apiConfigured = apiConfigured,
-                        countryCode = countryCode,
-                        onCountryCodeChange = { countryCode = it.filter { ch -> ch.isDigit() || ch == '+' }.take(5) },
-                        phone = phone,
-                        onPhoneChange = { phone = it.filter(Char::isDigit).take(15) },
-                        authState = telegramAuthState.value,
-                        loginCode = loginCode,
-                        onLoginCodeChange = { loginCode = it.filter(Char::isDigit).take(10) },
-                        twoStepPassword = twoStepPassword,
-                        onTwoStepPasswordChange = { twoStepPassword = it },
-                        onStartLogin = {
-                            val fullPhone = "+" + countryCode.filter(Char::isDigit) + phone.filter(Char::isDigit)
-                            telegramManager.startLogin(apiId, apiHash, fullPhone)
-                        },
-                        onSubmitCode = { telegramManager.submitCode(loginCode) },
-                        onSubmitPassword = { telegramManager.submitPassword(twoStepPassword) },
-                        onLogout = {
-                            telegramManager.logout()
-                            loginCode = ""
-                            twoStepPassword = ""
-                        },
-                        onBack = { selected = Tab.Home }
-                    )
-                    Tab.Search -> SearchFilesScreen(
-                        rootUri = rootUri,
-                        onChooseFolder = { folderPicker.launch(rootUri) },
-                        onOpen = { document ->
-                            if (document.isDirectory) {
-                                folderStack = folderStack + document.uri
-                                loadFolder(document.uri)
-                                selected = Tab.Files
-                            } else try {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(document.uri, context.contentResolver.getType(document.uri) ?: "*/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {
-                                storageError = "No app found to open this file."
-                            }
+                    }
+                    BottomPillBar(
+                        selected = selected,
+                        telegramConnected = telegramConnected,
+                        animationsEnabled = animationsEnabled,
+                        onSelect = {
+                            selected = it
+                            libraryPage = null
+                            settingsOpen = false
+                            overviewOpen = false
+                            cloudGalleryOpen = false
+                            cloudSearchOpen = false
                         }
                     )
-                    Tab.More -> ToolsScreen(rootUri = rootUri, onChooseFolder = { folderPicker.launch(rootUri) })
                 }
             }
-            BottomPillBar(selected, { selected = it }, Modifier.align(Alignment.BottomCenter).padding(start = 26.dp, end = 26.dp, bottom = 24.dp))
+            if (showResponsibility) {
+                ResponsibilityDialog {
+                    appSettings.responsibilityShown = true
+                    showResponsibility = false
+                }
+            }
         }
     }
 }
 
-@Composable
-private fun AccessHomeScreen(
-    hasFolder: Boolean,
-    onChooseFolder: () -> Unit,
-    onConnect: () -> Unit,
-    error: String?
-) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp).padding(bottom = 126.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Spacer(Modifier.height(30.dp))
-        Box(Modifier.size(156.dp).clip(RoundedCornerShape(38.dp)).background(Color(0xFFE2EBFF)), contentAlignment = Alignment.Center) {
-            Icon(Icons.Default.FolderOpen, null, tint = Color(0xFF3478E5), modifier = Modifier.size(68.dp))
-        }
-        Spacer(Modifier.height(34.dp))
-        Text(if (hasFolder) "Your files are ready" else "Access your files", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(16.dp))
-        Text(
-            if (hasFolder) "A folder on this device is connected. Open Files to browse its contents or choose another folder."
-            else "Choose a folder to browse and manage files on this device. Android will ask you to grant access to that folder.",
-            color = Muted, fontSize = 16.sp, lineHeight = 24.sp
-        )
-        if (error != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(error, color = Color(0xFFB3261E), fontSize = 14.sp)
-        }
-        Spacer(Modifier.height(30.dp))
-        Button(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth().height(64.dp), shape = RoundedCornerShape(24.dp), colors = ButtonDefaults.buttonColors(containerColor = Ink)) {
-            Text(if (hasFolder) "Change folder" else "Choose folder", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        }
-        Spacer(Modifier.height(14.dp))
-        OutlinedButton(onClick = onConnect, modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(22.dp)) {
-            Icon(Icons.Default.Send, null, modifier = Modifier.size(19.dp))
-            Spacer(Modifier.width(10.dp))
-            Text("Connect Telegram", fontSize = 17.sp, color = Ink)
-        }
-        Spacer(Modifier.height(18.dp))
-        Text("TeleCloud only accesses the folder you select. You can change or revoke this access in Android settings.", color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
-    }
-}
+// ---------------- Files browser ----------------
 
+private enum class SortMode { Name, Date, Size, Type }
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LocalFilesScreen(
-    documents: List<DocumentFile>,
+    folderStack: List<DocumentFile>,
     hasFolder: Boolean,
-    currentFolderName: String,
-    isAtRoot: Boolean,
-    onBack: () -> Unit,
     error: String?,
     onChooseFolder: () -> Unit,
-    onRefresh: () -> Unit,
+    onNavigate: (Int) -> Unit,
     onOpen: (DocumentFile) -> Unit
 ) {
-    Column(
-        Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)
-    ) {
-        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (hasFolder && !isAtRoot) IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back to parent folder") }
-            Column(Modifier.weight(1f)) {
-                Text("Files", fontSize = 28.sp, fontWeight = FontWeight.Bold)
-                Text(if (hasFolder) "$currentFolderName · ${documents.size} items" else "No folder selected", color = Muted, fontSize = 14.sp, maxLines = 1)
-            }
-            IconButton(onClick = onRefresh, enabled = hasFolder) { Icon(Icons.Default.Refresh, "Refresh") }
-            IconButton(onClick = onChooseFolder) { Icon(Icons.Default.CreateNewFolder, "Choose folder") }
+    val context = LocalContext.current
+    val toolPrefs = remember { context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE) }
+    var gridView by remember { mutableStateOf(false) }
+    var sortMode by remember { mutableStateOf(SortMode.Name) }
+    var sortAscending by remember { mutableStateOf(true) }
+    var foldersFirst by remember { mutableStateOf(true) }
+    var showSortSheet by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var showHidden by remember { mutableStateOf(toolPrefs.getBoolean("show_hidden_browser", false)) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+    val current = folderStack.lastOrNull()
+
+    var documents by remember { mutableStateOf<List<DocumentFile>?>(null) }
+    LaunchedEffect(current?.uri, refreshKey) {
+        documents = if (current == null) emptyList() else withContext(Dispatchers.IO) {
+            try { current.listFiles().toList() } catch (_: Exception) { emptyList() }
         }
-        if (error != null) {
-            Text(error, color = Color(0xFFB3261E), fontSize = 14.sp, modifier = Modifier.padding(bottom = 12.dp))
-        }
-        if (!hasFolder) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.FolderOpen, null, tint = Muted, modifier = Modifier.size(54.dp))
-                    Spacer(Modifier.height(14.dp))
-                    Text("Choose a folder to get started", color = Muted)
-                    Spacer(Modifier.height(16.dp))
-                    Button(onClick = onChooseFolder) { Text("Choose folder") }
+    }
+
+    val showExtensions = remember { toolPrefs.getBoolean("show_extensions", true) }
+    fun displayName(doc: DocumentFile): String {
+        val name = doc.name ?: "Unnamed"
+        return if (showExtensions || doc.isDirectory) name
+        else name.substringBeforeLast('.', name)
+    }
+
+    val visible = documents.orEmpty()
+        .filter { showHidden || !(it.name?.startsWith(".") ?: false) }
+        .filter { query.isBlank() || (it.name?.contains(query, true) ?: false) }
+        .let { list ->
+            val comparator = when (sortMode) {
+                SortMode.Name -> compareBy<DocumentFile> { it.name?.lowercase().orEmpty() }
+                SortMode.Date -> compareBy<DocumentFile> { it.lastModified() }
+                SortMode.Size -> compareBy<DocumentFile> { it.length() }
+                SortMode.Type -> compareBy<DocumentFile> {
+                    it.name?.substringAfterLast('.', "")?.lowercase().orEmpty()
                 }
             }
-        } else if (documents.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("This folder is empty", color = Muted)
+            val sorted = if (sortAscending) list.sortedWith(comparator)
+            else list.sortedWith(comparator.reversed())
+            if (foldersFirst) sorted.sortedByDescending { it.isDirectory } else sorted
+        }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 150.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (folderStack.size > 1) {
+                BlackCircleButton(Icons.Default.ArrowBack, "Back", { onNavigate(folderStack.size - 2) })
+                Spacer(Modifier.width(12.dp))
             }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(documents, key = { it.uri.toString() }) { doc ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color.White)
-                            .clickable { onOpen(doc) }.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            Column(Modifier.weight(1f)) {
+                HandHeading(
+                    when {
+                        !hasFolder -> "Files"
+                        folderStack.size <= 1 -> "Internal Storage"
+                        else -> current?.name ?: "Folder"
+                    },
+                    size = 27
+                )
+                Text(
+                    if (hasFolder) "${visible.size} items" else "No folder selected",
+                    color = TcMuted, fontSize = 13.sp
+                )
+            }
+            BlackCircleButton(Icons.Default.Search, "Search in folder", { searching = !searching })
+            Spacer(Modifier.width(9.dp))
+            BlackCircleButton(Icons.Default.Sort, "Sort", { showSortSheet = true })
+            Spacer(Modifier.width(9.dp))
+            BlackCircleButton(
+                if (gridView) Icons.Default.ViewList else Icons.Default.GridView,
+                if (gridView) "List view" else "Grid view",
+                { gridView = !gridView }
+            )
+        }
+        if (folderStack.size > 1) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                folderStack.forEachIndexed { index, folder ->
+                    if (index > 0) {
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted, modifier = Modifier.size(17.dp))
+                    }
+                    Text(
+                        if (index == 0) "Internal Storage" else folder.name ?: "Folder",
+                        color = if (index == folderStack.lastIndex) TcInk else TcMuted,
+                        fontWeight = if (index == folderStack.lastIndex) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable { onNavigate(index) }
+                    )
+                }
+            }
+        }
+        if (searching) {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                singleLine = true, placeholder = { Text("Search in this folder") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear") }
+                    }
+                },
+                shape = RoundedCornerShape(28.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
+                )
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onChooseFolder) {
+                Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(if (hasFolder) "Change folder" else "Choose folder")
+            }
+            Spacer(Modifier.weight(1f))
+            Text("Hidden", color = TcMuted, fontSize = 13.sp)
+            Switch(checked = showHidden, onCheckedChange = {
+                showHidden = it
+                toolPrefs.edit().putBoolean("show_hidden_browser", it).apply()
+            })
+            IconButton(onClick = { refreshKey++ }) {
+                Icon(Icons.Default.Refresh, "Refresh", tint = TcMuted)
+            }
+        }
+        if (error != null) {
+            Text(error, color = Color(0xFFB3261E), fontSize = 14.sp, modifier = Modifier.padding(bottom = 10.dp))
+        }
+        when {
+            !hasFolder -> {
+                EmptyState(
+                    Icons.Default.FolderOpen, "Choose a folder to get started",
+                    "Pick a folder on this device and TeleCloud will browse it here."
+                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Button(
+                        onClick = onChooseFolder, shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                    ) { Text("Choose folder", color = Color.White) }
+                }
+            }
+            documents == null -> LoadingState("Loading files…")
+            visible.isEmpty() -> EmptyState(
+                Icons.Default.FolderOpen,
+                if (query.isBlank()) "This folder is empty" else "No matches",
+                if (query.isBlank()) "Nothing was found in this folder."
+                else "Nothing in this folder matches \"$query\"."
+            )
+            gridView -> LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(visible, key = { it.uri.toString() }) { doc ->
+                    Column(
+                        Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White.copy(alpha = 0.75f))
+                            .pressScaleClick(onClick = { onOpen(doc) }).padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            if (doc.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                            null, tint = if (doc.isDirectory) Blue else Muted, modifier = Modifier.size(28.dp)
+                            if (doc.isDirectory) Icons.Default.Folder
+                            else fileKindIcon(fileKindOf(doc.name, false), doc.name),
+                            null,
+                            tint = if (doc.isDirectory) TcInk else fileKindColor(fileKindOf(doc.name, false)),
+                            modifier = Modifier.size(40.dp)
                         )
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(doc.name ?: "Unnamed file", fontWeight = FontWeight.Medium, maxLines = 1)
-                            Text(if (doc.isDirectory) "Folder" else formatFileSize(doc.length()), color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(9.dp))
+                        Text(
+                            displayName(doc), maxLines = 2, fontSize = 12.sp,
+                            textAlign = TextAlign.Center, fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+            else -> LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(visible, key = { it.uri.toString() }) { doc ->
+                    val dateFormat = remember {
+                        SimpleDateFormat("d MMM yyyy", Locale.US)
+                    }
+                    WhiteCard(Modifier.fillMaxWidth(), onClick = { onOpen(doc) }) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (doc.isDirectory) {
+                                Box(
+                                    Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0xFFF0F2F6)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.Folder, null, tint = TcInk, modifier = Modifier.size(27.dp))
+                                }
+                            } else {
+                                FileTypeBadge(doc.name, false)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(displayName(doc), fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(
+                                    if (doc.isDirectory) {
+                                        val modified = doc.lastModified()
+                                        if (modified > 0) dateFormat.format(Date(modified)) else "Folder"
+                                    } else {
+                                        "${tcFormatSize(doc.length())} · " +
+                                            dateFormat.format(Date(doc.lastModified()))
+                                    },
+                                    color = TcMuted, fontSize = 12.sp
+                                )
+                            }
+                            Icon(Icons.Default.MoreVert, null, tint = TcMuted)
                         }
-                        if (!doc.isDirectory) Icon(Icons.Default.OpenInNew, null, tint = Muted, modifier = Modifier.size(18.dp))
                     }
                 }
             }
         }
     }
+
+    if (showSortSheet) {
+        ModalBottomSheet(onDismissRequest = { showSortSheet = false }) {
+            Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 34.dp)) {
+                Text("Sort by", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Spacer(Modifier.height(10.dp))
+                listOf(
+                    SortMode.Name to "Name",
+                    SortMode.Date to "Date modified",
+                    SortMode.Size to "Size",
+                    SortMode.Type to "Type"
+                ).forEach { (mode, label) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable {
+                            if (sortMode == mode) sortAscending = !sortAscending
+                            else { sortMode = mode; sortAscending = true }
+                        }.padding(vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, modifier = Modifier.weight(1f), fontSize = 16.sp)
+                        if (sortMode == mode) {
+                            Icon(
+                                if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                                null, tint = TcInk
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = Color(0xFFF0F2F6))
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Show folders first", modifier = Modifier.weight(1f), fontSize = 16.sp)
+                    Switch(checked = foldersFirst, onCheckedChange = { foldersFirst = it })
+                }
+            }
+        }
+    }
 }
+
+// ---------------- Search (local + cloud scopes) ----------------
 
 @Composable
 private fun SearchFilesScreen(
     rootUri: Uri?,
+    cloudState: TelegramAuthUiState,
+    telegramConnected: Boolean,
     onChooseFolder: () -> Unit,
-    onOpen: (DocumentFile) -> Unit
+    onOpen: (DocumentFile) -> Unit,
+    onOpenCloudSearch: () -> Unit
 ) {
     val context = LocalContext.current
     var query by remember { mutableStateOf("") }
+    var chip by remember { mutableStateOf("All") }
+    var scopeCloud by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
+    val chips = listOf("All", "Images", "Videos", "Audio", "Docs", "Apps", "Archives", "Folders")
 
-    LaunchedEffect(rootUri, query) {
+    LaunchedEffect(rootUri, query, chip, scopeCloud) {
         val term = query.trim()
-        if (rootUri == null || term.isBlank()) {
+        if (scopeCloud || rootUri == null || (term.isBlank() && chip == "All")) {
             results = emptyList()
             scanning = false
         } else {
@@ -455,7 +845,10 @@ private fun SearchFilesScreen(
                     if (depth > 12 || found.size >= 300) return
                     folder.listFiles().forEach { item ->
                         val name = item.name.orEmpty()
-                        if (name.contains(term, ignoreCase = true)) found.add(item)
+                        val kindMatches = chip == "All" ||
+                            fileKindOf(name, item.isDirectory).label == chip
+                        val nameMatches = term.isBlank() || name.contains(term, ignoreCase = true)
+                        if (kindMatches && nameMatches) found.add(item)
                         if (item.isDirectory && found.size < 300) walk(item, depth + 1)
                     }
                 }
@@ -466,54 +859,125 @@ private fun SearchFilesScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
-        Text("Search", fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 22.dp, bottom = 16.dp))
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            placeholder = { Text("Search files and folders") },
-            leadingIcon = { Icon(Icons.Default.Search, null) },
-            trailingIcon = {
-                if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
-            },
-            shape = RoundedCornerShape(20.dp)
-        )
-        Spacer(Modifier.height(12.dp))
-        if (rootUri == null) {
-            Text("Choose a folder before searching your files.", color = Muted)
-            Spacer(Modifier.height(12.dp))
-            Button(onClick = onChooseFolder) { Text("Choose folder") }
-        } else if (query.isBlank()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.Search, null, tint = Muted, modifier = Modifier.size(54.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Text("Search your files", fontWeight = FontWeight.SemiBold)
-                    Text("Find files and folders by name.", color = Muted, fontSize = 13.sp)
+    val cloudResults = cloudState.cloudFiles.filter {
+        query.isBlank() || it.name.contains(query, true)
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 150.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                modifier = Modifier.weight(1f), singleLine = true,
+                placeholder = { Text(if (scopeCloud) "Search your cloud" else "Search files and folders") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
+                    }
+                },
+                shape = RoundedCornerShape(28.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
+                )
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PillChip("This device", !scopeCloud) { scopeCloud = false }
+            PillChip("Telegram cloud", scopeCloud) { scopeCloud = true }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (!scopeCloud) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                chips.forEach { label -> PillChip(label, chip == label) { chip = label } }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+        when {
+            scopeCloud && !telegramConnected -> EmptyState(
+                Icons.Default.Cloud, "Telegram is not connected",
+                "Connect Telegram to search your cloud files."
+            )
+            scopeCloud -> {
+                if (query.isBlank()) {
+                    EmptyState(
+                        Icons.Default.Search, "Search all your cloud files",
+                        "Saved Messages, folders and linked conversations"
+                    )
+                } else if (cloudResults.isEmpty()) {
+                    EmptyState(
+                        Icons.Default.Search, "No cloud matches",
+                        "No loaded cloud files match \"$query\"."
+                    )
+                } else {
+                    Text("${cloudResults.size} cloud results", color = TcMuted, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                        items(cloudResults, key = { it.messageId }) { file ->
+                            WhiteCard(Modifier.fillMaxWidth(), onClick = onOpenCloudSearch) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FileTypeBadge(file.name, false)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(file.name, fontWeight = FontWeight.Medium, maxLines = 1)
+                                        Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                                    }
+                                    Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        } else if (scanning) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        } else if (results.isEmpty()) {
-            Text("No files or folders match “$query”.", color = Muted)
-        } else {
-            Text("${results.size} results", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(results, key = { it.uri.toString() }) { item ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White)
-                            .clickable { onOpen(item) }.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile, null, tint = Blue)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(item.name ?: "Unnamed", fontWeight = FontWeight.Medium, maxLines = 1)
-                            Text(if (item.isDirectory) "Folder" else formatFileSize(item.length()), color = Muted, fontSize = 12.sp)
+            rootUri == null -> {
+                EmptyState(
+                    Icons.Default.FolderOpen, "Choose a folder first",
+                    "Pick a device folder so TeleCloud can search inside it."
+                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Button(
+                        onClick = onChooseFolder, shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                    ) { Text("Choose folder", color = Color.White) }
+                }
+            }
+            query.isBlank() && chip == "All" -> EmptyState(
+                Icons.Default.Search, "Search your files",
+                "Find anything by name, type or folder."
+            )
+            scanning -> LoadingState("Searching your files…")
+            results.isEmpty() -> EmptyState(
+                Icons.Default.Search, "No matches",
+                "Nothing matches \"$query\" in the selected folder."
+            )
+            else -> {
+                Text("${results.size} results", color = TcMuted, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                    items(results, key = { it.uri.toString() }) { item ->
+                        WhiteCard(Modifier.fillMaxWidth(), onClick = { onOpen(item) }) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FileTypeBadge(item.name, item.isDirectory)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.name ?: "Unnamed", fontWeight = FontWeight.Medium, maxLines = 1)
+                                    Text(
+                                        if (item.isDirectory) "Folder" else tcFormatSize(item.length()),
+                                        color = TcMuted, fontSize = 12.sp
+                                    )
+                                }
+                                Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                            }
                         }
-                        Icon(Icons.Default.ChevronRight, null, tint = Muted)
                     }
                 }
             }
@@ -521,19 +985,44 @@ private fun SearchFilesScreen(
     }
 }
 
-private fun formatFileSize(bytes: Long): String {
-    if (bytes < 0) return "Unknown size"
-    if (bytes < 1024) return "$bytes B"
-    if (bytes < 1024 * 1024) return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
-    if (bytes < 1024L * 1024L * 1024L) return String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-    return String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
-}
+// ---------------- Telegram connect flow ----------------
+
+private data class Country(val flag: String, val name: String, val dialCode: String)
+
+private val Countries = listOf(
+    Country("🇧🇩", "Bangladesh", "+880"), Country("🇮🇳", "India", "+91"),
+    Country("🇵🇰", "Pakistan", "+92"), Country("🇳🇵", "Nepal", "+977"),
+    Country("🇱🇰", "Sri Lanka", "+94"), Country("🇲🇾", "Malaysia", "+60"),
+    Country("🇸🇬", "Singapore", "+65"), Country("🇮🇩", "Indonesia", "+62"),
+    Country("🇵🇭", "Philippines", "+63"), Country("🇹🇭", "Thailand", "+66"),
+    Country("🇻🇳", "Vietnam", "+84"), Country("🇨🇳", "China", "+86"),
+    Country("🇯🇵", "Japan", "+81"), Country("🇰🇷", "South Korea", "+82"),
+    Country("🇦🇪", "United Arab Emirates", "+971"), Country("🇸🇦", "Saudi Arabia", "+966"),
+    Country("🇶🇦", "Qatar", "+974"), Country("🇰🇼", "Kuwait", "+965"),
+    Country("🇴🇲", "Oman", "+968"), Country("🇧🇭", "Bahrain", "+973"),
+    Country("🇹🇷", "Türkiye", "+90"), Country("🇬🇧", "United Kingdom", "+44"),
+    Country("🇺🇸", "United States", "+1"), Country("🇨🇦", "Canada", "+1"),
+    Country("🇦🇺", "Australia", "+61"), Country("🇳🇿", "New Zealand", "+64"),
+    Country("🇩🇪", "Germany", "+49"), Country("🇫🇷", "France", "+33"),
+    Country("🇮🇹", "Italy", "+39"), Country("🇪🇸", "Spain", "+34"),
+    Country("🇳🇱", "Netherlands", "+31"), Country("🇸🇪", "Sweden", "+46"),
+    Country("🇳🇴", "Norway", "+47"), Country("🇩🇰", "Denmark", "+45"),
+    Country("🇫🇮", "Finland", "+358"), Country("🇵🇱", "Poland", "+48"),
+    Country("🇺🇦", "Ukraine", "+380"), Country("🇷🇺", "Russia", "+7"),
+    Country("🇧🇷", "Brazil", "+55"), Country("🇲🇽", "Mexico", "+52"),
+    Country("🇦🇷", "Argentina", "+54"), Country("🇿🇦", "South Africa", "+27"),
+    Country("🇳🇬", "Nigeria", "+234"), Country("🇰🇪", "Kenya", "+254"),
+    Country("🇪🇬", "Egypt", "+20"), Country("🇲🇦", "Morocco", "+212"),
+    Country("🇮🇷", "Iran", "+98"), Country("🇮🇶", "Iraq", "+964"),
+    Country("🇦🇫", "Afghanistan", "+93"), Country("🇲🇲", "Myanmar", "+95")
+)
 
 @Composable
 private fun ConnectTelegramScreen(
     apiConfigured: Boolean,
     countryCode: String,
-    onCountryCodeChange: (String) -> Unit,
+    countryFlag: String,
+    onCountrySelected: (String, String) -> Unit,
     phone: String,
     onPhoneChange: (String) -> Unit,
     authState: TelegramAuthUiState,
@@ -547,152 +1036,357 @@ private fun ConnectTelegramScreen(
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
-    Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .imePadding()
-            .padding(horizontal = 28.dp)
-            .padding(bottom = 116.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back", modifier = Modifier.size(28.dp)) }
-        }
-        Spacer(Modifier.height(12.dp))
-        Box(Modifier.size(112.dp).clip(RoundedCornerShape(30.dp)).background(Blue), contentAlignment = Alignment.Center) {
-            Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(54.dp))
-        }
-        Spacer(Modifier.height(18.dp))
-        Text("Connect Telegram", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "Connect your own Telegram account. Your files stay in your Telegram Saved Messages.",
-            color = Muted, fontSize = 15.sp, lineHeight = 22.sp
-        )
-        Spacer(Modifier.height(22.dp))
-        if (!apiConfigured) {
+    var showPhoneEntry by remember { mutableStateOf(false) }
+    var showCountryPicker by remember { mutableStateOf(false) }
+    val stage = authState.stage
+    val inLoginFlow = stage == TelegramAuthUiState.Stage.WAITING_FOR_CODE ||
+        stage == TelegramAuthUiState.Stage.CHECKING_CODE ||
+        stage == TelegramAuthUiState.Stage.WAITING_FOR_PASSWORD ||
+        stage == TelegramAuthUiState.Stage.CHECKING_PASSWORD ||
+        stage == TelegramAuthUiState.Stage.CONNECTING ||
+        stage == TelegramAuthUiState.Stage.SENDING_CODE
+
+    if (!showPhoneEntry && !inLoginFlow && stage != TelegramAuthUiState.Stage.AUTHORIZED) {
+        // Landing
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp).padding(bottom = 150.dp)
+        ) {
+            Spacer(Modifier.height(30.dp))
+            Box(
+                Modifier.size(76.dp).clip(CircleShape).background(TcInk),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.Send, null, tint = Color.White, modifier = Modifier.size(36.dp)) }
+            Spacer(Modifier.height(24.dp))
+            HandHeading("Your Telegram,\nas a cloud drive.", size = 34)
+            Spacer(Modifier.height(12.dp))
             Text(
-                "Telegram login is unavailable because this app build has no API configuration. Please contact the app developer.",
-                color = Color(0xFFB3261E), fontSize = 13.sp, lineHeight = 19.sp
+                "Sign in once. Your files live in your own Telegram account — TeleCloud keeps the folders.",
+                color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp
             )
+            Spacer(Modifier.height(30.dp))
+            val benefits = listOf(
+                Triple(Icons.Default.Lock, "Private", "Only you can see your files"),
+                Triple(Icons.Default.Devices, "Everywhere", "Phone, web, Mac and iPhone"),
+                Triple(Icons.Default.Cloud, "Free", "Uses the storage Telegram gives you")
+            )
+            benefits.forEach { (icon, title, subtitle) ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(56.dp).clip(CircleShape).background(Color.White),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(icon, null, tint = TcInk, modifier = Modifier.size(26.dp)) }
+                    Spacer(Modifier.width(16.dp))
+                    Column {
+                        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                        Text(subtitle, color = TcMuted, fontSize = 13.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(36.dp))
+            Box(
+                Modifier.fillMaxWidth().height(64.dp).clip(CircleShape).background(TcInk)
+                    .pressScaleClick(onClick = { showPhoneEntry = true })
+                    .padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Connect Telegram", color = Color.White,
+                        fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
+                        modifier = Modifier.weight(1f), textAlign = TextAlign.Center
+                    )
+                    Box(
+                        Modifier.size(42.dp).clip(CircleShape).background(Color.White),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Default.Send, null, tint = TcInk, modifier = Modifier.size(20.dp)) }
+                }
+            }
+            if (!apiConfigured) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Telegram login is unavailable because this app build has no API configuration. Please contact the app developer.",
+                    color = Color(0xFFB3261E), fontSize = 13.sp, lineHeight = 19.sp
+                )
+            }
         }
-        Spacer(Modifier.height(24.dp))
-        Divider(color = Color(0xFFDDDCDA))
-        Spacer(Modifier.height(18.dp))
-        Text("Your Telegram account", modifier = Modifier.fillMaxWidth(), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = countryCode,
-                onValueChange = onCountryCodeChange,
-                modifier = Modifier.width(112.dp),
-                singleLine = true,
-                label = { Text("Code") },
-                placeholder = { Text("+880") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                shape = RoundedCornerShape(18.dp)
-            )
-            Spacer(Modifier.width(10.dp))
-            OutlinedTextField(
-                value = phone,
-                onValueChange = onPhoneChange,
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                label = { Text("Phone number") },
-                placeholder = { Text("1712 345678") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                shape = RoundedCornerShape(18.dp)
-            )
+        return
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding()
+            .padding(horizontal = 28.dp).padding(bottom = 150.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", {
+                if (inLoginFlow) onBack() else showPhoneEntry = false
+            })
         }
-        Spacer(Modifier.height(10.dp))
-        Text("Enter your Telegram phone number. Telegram will send a login code to your signed-in devices.", color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
-        Spacer(Modifier.height(16.dp))
-        when (authState.stage) {
+        Spacer(Modifier.height(20.dp))
+
+        when (stage) {
             TelegramAuthUiState.Stage.WAITING_FOR_CODE,
             TelegramAuthUiState.Stage.CHECKING_CODE -> {
-                OutlinedTextField(
-                    value = loginCode,
-                    onValueChange = onLoginCodeChange,
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Telegram login code") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(18.dp)
-                )
+                Box(
+                    Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(Color(0xFFE2EBFF)),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.ChatBubble, null, tint = Blue, modifier = Modifier.size(40.dp)) }
+                Spacer(Modifier.height(20.dp))
+                HandHeading("Enter the code", size = 30)
                 Spacer(Modifier.height(10.dp))
+                Text(
+                    "Telegram sent a login code to your signed-in Telegram app (not by SMS). Enter it here.",
+                    color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp
+                )
+                Spacer(Modifier.height(26.dp))
+                CodeEntryBoxes(code = loginCode, onCodeChange = onLoginCodeChange)
+                Spacer(Modifier.height(22.dp))
+                val verifying = stage == TelegramAuthUiState.Stage.CHECKING_CODE
                 Button(
                     onClick = onSubmitCode,
-                    enabled = loginCode.isNotBlank() && authState.stage == TelegramAuthUiState.Stage.WAITING_FOR_CODE,
-                    modifier = Modifier.fillMaxWidth().height(58.dp),
-                    shape = RoundedCornerShape(20.dp),
+                    enabled = loginCode.length >= 4 && !verifying,
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = Ink)
                 ) {
-                    Text(if (authState.stage == TelegramAuthUiState.Stage.CHECKING_CODE) "Verifying…" else "Verify code", color = Color.White, fontSize = 16.sp)
+                    if (verifying) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    } else {
+                        Text("Verify", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
+                Spacer(Modifier.height(10.dp))
+                TextButton(
+                    onClick = onStartLogin,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) { Text("Resend code") }
             }
             TelegramAuthUiState.Stage.WAITING_FOR_PASSWORD,
             TelegramAuthUiState.Stage.CHECKING_PASSWORD -> {
+                Box(
+                    Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(Color(0xFFE2EBFF)),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.Lock, null, tint = Blue, modifier = Modifier.size(40.dp)) }
+                Spacer(Modifier.height(20.dp))
+                HandHeading("Two-Step Verification", size = 29)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Your Telegram account is protected with a password. Enter it to finish signing in.",
+                    color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp
+                )
+                Spacer(Modifier.height(24.dp))
                 OutlinedTextField(
                     value = twoStepPassword,
                     onValueChange = onTwoStepPasswordChange,
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text("Two-Step Verification password") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(20.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.White, unfocusedContainerColor = Color.White
+                    )
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(18.dp))
+                val verifying = stage == TelegramAuthUiState.Stage.CHECKING_PASSWORD
                 Button(
                     onClick = onSubmitPassword,
-                    enabled = twoStepPassword.isNotBlank() && authState.stage == TelegramAuthUiState.Stage.WAITING_FOR_PASSWORD,
-                    modifier = Modifier.fillMaxWidth().height(58.dp),
-                    shape = RoundedCornerShape(20.dp),
+                    enabled = twoStepPassword.isNotBlank() && !verifying,
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = Ink)
                 ) {
-                    Text(if (authState.stage == TelegramAuthUiState.Stage.CHECKING_PASSWORD) "Verifying…" else "Verify password", color = Color.White, fontSize = 16.sp)
+                    if (verifying) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    } else {
+                        Text("Verify password", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
             TelegramAuthUiState.Stage.AUTHORIZED -> {
-                Text("Connected: " + authState.displayName.ifBlank { "Telegram account" }, color = Color(0xFF267A45), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(18.dp)) {
-                    Text("Disconnect Telegram", color = Ink)
-                }
+                Text(
+                    "Connected: " + authState.displayName.ifBlank { "Telegram account" },
+                    color = Color(0xFF267A45), fontSize = 16.sp, fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(14.dp))
+                OutlinedButton(
+                    onClick = onLogout,
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = CircleShape
+                ) { Text("Disconnect Telegram", color = Ink) }
             }
             else -> {
+                Box(
+                    Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(Blue),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(42.dp)) }
+                Spacer(Modifier.height(20.dp))
+                HandHeading("Connect Telegram", size = 30)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Connect your own Telegram account. Your files stay in your Telegram Saved Messages.",
+                    color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp
+                )
+                Spacer(Modifier.height(26.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White)
+                            .border(1.dp, Color(0xFFD5DBE6), RoundedCornerShape(20.dp))
+                            .pressScaleClick(onClick = { showCountryPicker = true })
+                            .padding(horizontal = 14.dp, vertical = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(countryFlag, fontSize = 18.sp)
+                        Spacer(Modifier.width(7.dp))
+                        Text(countryCode, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Icon(Icons.Default.ArrowDropDown, null, tint = TcMuted)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    OutlinedTextField(
+                        value = phone,
+                        onValueChange = onPhoneChange,
+                        modifier = Modifier.weight(1f), singleLine = true,
+                        label = { Text("Phone number") },
+                        placeholder = { Text("1712 345678") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color.White, unfocusedContainerColor = Color.White
+                        )
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Enter your Telegram phone number. Telegram will send a login code to your signed-in devices.",
+                    color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                )
+                if (!apiConfigured) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Telegram login is unavailable because this app build has no API configuration.",
+                        color = Color(0xFFB3261E), fontSize = 13.sp
+                    )
+                }
+                Spacer(Modifier.height(22.dp))
+                val sending = stage == TelegramAuthUiState.Stage.CONNECTING ||
+                    stage == TelegramAuthUiState.Stage.SENDING_CODE
                 Button(
                     onClick = onStartLogin,
-                    enabled = authState.stage != TelegramAuthUiState.Stage.CONNECTING &&
-                        authState.stage != TelegramAuthUiState.Stage.SENDING_CODE &&
-                        apiConfigured &&
+                    enabled = !sending && apiConfigured &&
                         phone.filter(Char::isDigit).length >= 7 &&
                         countryCode.filter(Char::isDigit).isNotBlank(),
-                    modifier = Modifier.fillMaxWidth().height(58.dp),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Ink)
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Ink, disabledContainerColor = Color(0xFFC9CFDA)
+                    )
                 ) {
-                    val buttonText = when (authState.stage) {
-                        TelegramAuthUiState.Stage.CONNECTING -> "Connecting…"
-                        TelegramAuthUiState.Stage.SENDING_CODE -> "Sending code…"
-                        else -> "Send Telegram login code"
+                    if (sending) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    } else {
+                        Text("Send code", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Text(buttonText, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
-        if (authState.message.isNotBlank()) {
-            Spacer(Modifier.height(12.dp))
+        if (authState.message.isNotBlank() &&
+            stage != TelegramAuthUiState.Stage.WAITING_FOR_CODE
+        ) {
+            Spacer(Modifier.height(14.dp))
             Text(
                 authState.message,
-                color = if (authState.stage == TelegramAuthUiState.Stage.ERROR) Color(0xFFB3261E)
-                    else if (authState.stage == TelegramAuthUiState.Stage.AUTHORIZED) Color(0xFF267A45) else Muted,
-                fontSize = 13.sp,
-                lineHeight = 19.sp
+                color = if (stage == TelegramAuthUiState.Stage.ERROR) Color(0xFFB3261E) else TcMuted,
+                fontSize = 13.sp, lineHeight = 19.sp
             )
         }
     }
+
+    if (showCountryPicker) {
+        var search by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showCountryPicker = false },
+            title = { Text("Choose your country") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = search, onValueChange = { search = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        placeholder = { Text("Search country or code") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        shape = RoundedCornerShape(18.dp)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val filtered = Countries.filter {
+                        search.isBlank() || it.name.contains(search, true) ||
+                            it.dialCode.contains(search)
+                    }
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        items(filtered, key = { it.name }) { country ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    onCountrySelected(country.flag, country.dialCode)
+                                    showCountryPicker = false
+                                }.padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(country.flag, fontSize = 20.sp)
+                                Spacer(Modifier.width(12.dp))
+                                Text(country.name, modifier = Modifier.weight(1f))
+                                Text(country.dialCode, color = TcMuted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showCountryPicker = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
+
+@Composable
+private fun CodeEntryBoxes(code: String, onCodeChange: (String) -> Unit) {
+    Box(Modifier.fillMaxWidth()) {
+        BasicTextField(
+            value = code,
+            onValueChange = { onCodeChange(it.filter(Char::isDigit).take(6)) },
+            modifier = Modifier.fillMaxWidth().height(68.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            cursorBrush = SolidColor(Color.Transparent),
+            textStyle = androidx.compose.ui.text.TextStyle(color = Color.Transparent, fontSize = 1.sp),
+            decorationBox = {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    repeat(6) { index ->
+                        val digit = code.getOrNull(index)?.toString() ?: ""
+                        val focused = index == code.length.coerceAtMost(5)
+                        Box(
+                            Modifier.weight(1f).height(68.dp)
+                                .clip(RoundedCornerShape(18.dp)).background(Color.White)
+                                .border(
+                                    if (focused) 2.dp else 1.dp,
+                                    if (focused) TcInk else Color(0xFFD5DBE6),
+                                    RoundedCornerShape(18.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(digit, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        )
+    }
+}
+
+// ---------------- Cloud (Saved Messages + folders) ----------------
 
 @Composable
 private fun SavedMessagesScreen(
@@ -706,140 +1400,257 @@ private fun SavedMessagesScreen(
     onDownload: (Int) -> Unit,
     onSaveToDevice: (TelegramCloudFile) -> Unit,
     onDelete: (Long) -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onOpenCloudSearch: () -> Unit,
+    onOpenCloudGallery: () -> Unit,
+    onOpenMusic: () -> Unit
 ) {
     var showCreateFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var gridView by remember { mutableStateOf(false) }
+    var sortBySize by remember { mutableStateOf(false) }
     val activeFolder = state.folders.firstOrNull { it.chatId == state.activeFolderId }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (activeFolder != null) {
-                IconButton(onClick = onBackToSavedMessages) { Icon(Icons.Default.ArrowBack, "Back to Saved Messages") }
-            }
-            Column(Modifier.weight(1f)) {
-                Text("Telegram Cloud", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-                Text(if (activeFolder != null) activeFolder.title else state.displayName.ifBlank { "Saved Messages" }, color = Muted, fontSize = 14.sp, maxLines = 1)
-            }
-            IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "Refresh cloud files") }
-            IconButton(onClick = onDisconnect) { Icon(Icons.Default.Logout, "Disconnect Telegram") }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onUpload, modifier = Modifier.weight(1f).height(54.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(containerColor = Ink)) {
-                Icon(Icons.Default.CloudUpload, null)
-                Spacer(Modifier.width(8.dp))
-                Text("Upload files")
-            }
-            OutlinedButton(onClick = onRefresh, modifier = Modifier.weight(1f).height(54.dp), shape = RoundedCornerShape(18.dp)) {
-                Icon(Icons.Default.Sync, null)
-                Spacer(Modifier.width(8.dp))
-                Text("Sync")
-            }
-        }
-        OutlinedButton(
-            onClick = { newFolderName = ""; showCreateFolder = true },
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(18.dp)
+    val files = if (sortBySize) state.cloudFiles.sortedByDescending { it.size } else state.cloudFiles
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp).padding(bottom = 150.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Default.CreateNewFolder, null)
-            Spacer(Modifier.width(8.dp))
-            Text("Create Folder")
+            if (activeFolder != null) {
+                BlackCircleButton(Icons.Default.ArrowBack, "Back to Saved Messages", onBackToSavedMessages, size = 42)
+            }
+            Spacer(Modifier.weight(1f))
+            BlackCircleButton(Icons.Default.Search, "Search cloud", onOpenCloudSearch, size = 42)
+            BlackCircleButton(Icons.Default.PhotoLibrary, "Cloud gallery", onOpenCloudGallery, size = 42)
+            BlackCircleButton(Icons.Default.MusicNote, "Music", onOpenMusic, size = 42)
+            BlackCircleButton(Icons.Default.Sort, "Sort by size", { sortBySize = !sortBySize }, size = 42)
+            BlackCircleButton(
+                if (gridView) Icons.Default.ViewList else Icons.Default.GridView,
+                "Toggle view", { gridView = !gridView }, size = 42
+            )
+            var overflow by remember { mutableStateOf(false) }
+            Box {
+                BlackCircleButton(Icons.Default.MoreVert, "More", { overflow = true }, size = 42)
+                DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                    DropdownMenuItem(text = { Text("Refresh") }, onClick = { overflow = false; onRefresh() })
+                    DropdownMenuItem(text = { Text("Disconnect Telegram") }, onClick = { overflow = false; onDisconnect() })
+                }
+            }
+        }
+        HandHeading(activeFolder?.title ?: "Cloud", size = 30)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(9.dp).clip(CircleShape).background(TcGreen))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                state.displayName.ifBlank { "Telegram connected" } +
+                    if (activeFolder != null) " · ${activeFolder.kind}" else " · Saved Messages",
+                color = TcMuted, fontSize = 13.sp, maxLines = 1
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                Modifier.weight(1f).height(56.dp).clip(CircleShape).background(TcInk)
+                    .pressScaleClick(onClick = onUpload).padding(horizontal = 16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Upload", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Box(
+                        Modifier.size(36.dp).clip(CircleShape).background(Color.White),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Default.CloudUpload, null, tint = TcInk, modifier = Modifier.size(19.dp)) }
+                }
+            }
+            Box(
+                Modifier.weight(1f).height(56.dp).clip(CircleShape).background(Color.White)
+                    .pressScaleClick(onClick = { newFolderName = ""; showCreateFolder = true }),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInk, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("New folder", color = TcInk, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        if (activeFolder != null) {
+            Spacer(Modifier.height(14.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PillChip("Cloud", false) { onBackToSavedMessages() }
+                Icon(Icons.Default.ChevronRight, null, tint = TcMuted, modifier = Modifier.size(18.dp))
+                PillChip(activeFolder.title, true) {}
+            }
         }
         if (state.message.isNotBlank()) {
-            Spacer(Modifier.height(10.dp))
-            Text(state.message, color = if (state.message.contains("failed", true) || state.message.contains("could not", true)) Color(0xFFB3261E) else Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(12.dp))
+            Text(
+                state.message,
+                color = if (state.message.contains("failed", true) ||
+                    state.message.contains("could not", true)
+                ) Color(0xFFB3261E) else TcMuted,
+                fontSize = 13.sp
+            )
         }
+
         if (activeFolder == null) {
-            Spacer(Modifier.height(14.dp))
-            Text("Your Telegram groups & channels", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-            Text("Groups and channels created by your Telegram account", color = Muted, fontSize = 13.sp)
-            if (state.folders.isEmpty()) {
-                Text("No created groups or channels found yet. Tap Sync to check again, or create a private folder.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
+            SectionLabel("Folders · ${state.folders.size}")
+            if (state.cloudLoading && state.folders.isEmpty() && files.isEmpty()) {
+                CloudSkeletonRows()
+            } else if (state.folders.isEmpty()) {
+                WhiteCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(18.dp)) {
+                        Text("No linked folders yet", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Groups and channels created by your Telegram account appear here. " +
+                                "Tap New folder to create a private one.",
+                            color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                        )
+                    }
+                }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
-                    state.folders.forEach { folder ->
-                        Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White)
-                                .clickable { onOpenFolder(folder.chatId) }.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                val rows = (state.folders.size + 1) / 2
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    modifier = Modifier.fillMaxWidth().height((rows * 132).dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    userScrollEnabled = false
+                ) {
+                    items(state.folders, key = { it.chatId }) { folder ->
+                        Column(
+                            Modifier.height(122.dp).clip(RoundedCornerShape(24.dp))
+                                .background(Color.White)
+                                .pressScaleClick(onClick = { onOpenFolder(folder.chatId) })
+                                .padding(14.dp)
                         ) {
-                            Icon(Icons.Default.Folder, null, tint = Blue, modifier = Modifier.size(28.dp))
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(folder.title, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text(folder.kind, color = Muted, fontSize = 12.sp)
-                            }
-                            Icon(Icons.Default.ChevronRight, null, tint = Muted)
+                            Icon(Icons.Default.Folder, null, tint = TcInk, modifier = Modifier.size(38.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text(folder.title, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(folder.kind, color = TcMuted, fontSize = 12.sp)
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(14.dp))
-            Text("Saved Messages", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-            Text("Files stored in your own Telegram account", color = Muted, fontSize = 13.sp)
+            SectionLabel("Saved Messages")
         } else {
-            Spacer(Modifier.height(14.dp))
-            Text(activeFolder.title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-            Text("Files and media stored in this Telegram ${activeFolder.kind.lowercase()}", color = Muted, fontSize = 13.sp)
+            SectionLabel("Files in ${activeFolder.title}")
         }
-        Spacer(Modifier.height(10.dp))
+
         if (state.cloudLoading) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+            LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInk)
             Spacer(Modifier.height(12.dp))
         }
-        if (state.cloudFiles.isEmpty()) {
-            Box(Modifier.fillMaxWidth().height(190.dp), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.Cloud, null, tint = Muted, modifier = Modifier.size(58.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Text(if (state.cloudLoading) "Loading your cloud files…" else if (activeFolder != null) "No media or documents in ${activeFolder.title}" else "No files found in Saved Messages", color = Muted)
-                    Spacer(Modifier.height(6.dp))
-                    Text(if (activeFolder != null) "Upload files here to store them in this ${activeFolder.kind.lowercase()}." else "Upload a file to store it in your Telegram account.", color = Muted, fontSize = 12.sp)
-                    if (state.canLoadMore) {
-                        Spacer(Modifier.height(12.dp))
-                        OutlinedButton(onClick = onLoadMore, enabled = !state.cloudLoading) { Text("Load older messages") }
+        if (files.isEmpty()) {
+            if (state.cloudLoading) {
+                CloudSkeletonRows()
+            } else {
+                EmptyState(
+                    Icons.Default.Cloud,
+                    if (activeFolder != null) "No files here yet" else "No files in Saved Messages",
+                    "Upload a file to store it in your Telegram account."
+                )
+                if (state.canLoadMore) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        OutlinedButton(onClick = onLoadMore, shape = CircleShape) {
+                            Text("Load older messages", color = TcInk)
+                        }
                     }
                 }
+            }
+        } else if (gridView) {
+            val rows = (files.size + 2) / 3
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxWidth().height((rows * 132).dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                userScrollEnabled = false
+            ) {
+                items(files, key = { it.messageId }) { file ->
+                    Column(
+                        Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White)
+                            .padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        FileTypeBadge(file.name, false, size = 48)
+                        Spacer(Modifier.height(8.dp))
+                        Text(file.name, maxLines = 2, fontSize = 11.sp, textAlign = TextAlign.Center)
+                        Text(tcFormatSize(file.size), color = TcMuted, fontSize = 11.sp)
+                    }
+                }
+            }
+            if (state.canLoadMore) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onLoadMore, enabled = !state.cloudLoading,
+                    modifier = Modifier.fillMaxWidth(), shape = CircleShape
+                ) { Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInk) }
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                state.cloudFiles.forEach { file ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(17.dp)).background(Color.White).padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.InsertDriveFile, null, tint = Blue, modifier = Modifier.size(30.dp))
-                        Spacer(Modifier.width(11.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(file.name, fontWeight = FontWeight.Medium, maxLines = 1)
-                            Text(formatFileSize(file.size), color = Muted, fontSize = 12.sp)
-                            if (file.progress in 1..99) {
-                                Spacer(Modifier.height(5.dp))
-                                LinearProgressIndicator(progress = { file.progress / 100f }, modifier = Modifier.fillMaxWidth())
-                            } else if (file.progress == 100) {
-                                Text("Downloaded", color = Color(0xFF267A45), fontSize = 11.sp)
+                files.forEach { file ->
+                    WhiteCard(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FileTypeBadge(file.name, false)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(file.name, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                                if (file.progress in 1..99) {
+                                    Spacer(Modifier.height(5.dp))
+                                    LinearProgressIndicator(
+                                        progress = { file.progress / 100f },
+                                        modifier = Modifier.fillMaxWidth(), color = TcInk
+                                    )
+                                } else if (file.progress == 100) {
+                                    Text("Downloaded", color = Color(0xFF267A45), fontSize = 11.sp)
+                                }
                             }
-                        }
-                        if (file.progress == 100 && file.downloadedPath.isNotBlank()) {
-                            IconButton(onClick = { onSaveToDevice(file) }) {
-                                Icon(Icons.Default.SaveAlt, "Save to device")
+                            if (file.progress == 100 && file.downloadedPath.isNotBlank()) {
+                                IconButton(onClick = { onSaveToDevice(file) }) {
+                                    Icon(Icons.Default.SaveAlt, "Save to device")
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { onDownload(file.fileId) },
+                                    enabled = file.progress !in 1..99
+                                ) {
+                                    Icon(
+                                        if (file.progress in 1..99) Icons.Default.Downloading
+                                        else Icons.Default.Download,
+                                        "Download"
+                                    )
+                                }
                             }
-                        } else {
-                            IconButton(onClick = { onDownload(file.fileId) }, enabled = file.progress !in 1..99) {
-                                Icon(if (file.progress in 1..99) Icons.Default.Downloading else Icons.Default.Download, "Download")
+                            IconButton(onClick = { onDelete(file.messageId) }) {
+                                Icon(
+                                    Icons.Default.DeleteOutline,
+                                    "Delete from Telegram",
+                                    tint = Color(0xFFB3261E)
+                                )
                             }
-                        }
-                        IconButton(onClick = { onDelete(file.messageId) }) {
-                            Icon(Icons.Default.DeleteOutline, "Delete from Saved Messages", tint = Color(0xFFB3261E))
                         }
                     }
                 }
                 if (state.canLoadMore) {
                     OutlinedButton(
-                        onClick = onLoadMore,
-                        enabled = !state.cloudLoading,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                        onClick = onLoadMore, enabled = !state.cloudLoading,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        shape = CircleShape
                     ) {
-                        Text(if (state.cloudLoading) "Loading…" else "Load older messages")
+                        Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInk)
                     }
                 }
             }
@@ -851,13 +1662,12 @@ private fun SavedMessagesScreen(
             title = { Text("Create private folder") },
             text = {
                 Column {
-                    Text("A new private Telegram group will be created for this folder.", color = Muted, fontSize = 13.sp)
+                    Text("A new private Telegram group will be created for this folder.", color = TcMuted, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = newFolderName,
                         onValueChange = { newFolderName = it.take(80) },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
                         label = { Text("Folder name") },
                         placeholder = { Text("e.g. Photos, Documents") }
                     )
@@ -875,41 +1685,72 @@ private fun SavedMessagesScreen(
     }
 }
 
+// ---------------- Bottom pill navigation ----------------
+
 @Composable
-private fun PlaceholderScreen(title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Icon(icon, null, tint = Blue, modifier = Modifier.size(76.dp))
-        Spacer(Modifier.height(24.dp))
-        Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(10.dp))
-        Text(subtitle, color = Muted, fontSize = 17.sp)
+private fun BottomPillBar(
+    selected: Tab,
+    telegramConnected: Boolean,
+    animationsEnabled: Boolean,
+    onSelect: (Tab) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().clip(CircleShape).background(Color.White)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        NavItem(Tab.Home, selected, Icons.Default.Home, "Home", animationsEnabled, onSelect)
+        NavItem(Tab.Files, selected, Icons.Default.Folder, "Files", animationsEnabled, onSelect)
+        NavItem(
+            Tab.Telegram, selected, Icons.Default.Send, "Telegram",
+            animationsEnabled, onSelect, showDot = telegramConnected
+        )
+        NavItem(Tab.Search, selected, Icons.Default.Search, "Search", animationsEnabled, onSelect)
+        NavItem(Tab.Tools, selected, Icons.Default.GridView, "Tools", animationsEnabled, onSelect)
     }
 }
 
 @Composable
-private fun BottomPillBar(selected: Tab, onSelect: (Tab) -> Unit, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth().height(94.dp).clip(CircleShape).background(Color.White).padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        NavItem(Tab.Home, selected, Icons.Default.Home, onSelect, showLabel = selected == Tab.Home)
-        NavItem(Tab.Files, selected, Icons.Default.Folder, onSelect)
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            IconButton(onClick = { onSelect(Tab.Telegram) }, modifier = Modifier.size(74.dp).clip(CircleShape).background(if (selected == Tab.Telegram) Ink else Color.Transparent)) {
-                Icon(Icons.Default.Send, "Telegram", tint = if (selected == Tab.Telegram) Color.White else Color(0xFF2456A5), modifier = Modifier.size(30.dp))
-            }
-        }
-        NavItem(Tab.Search, selected, Icons.Default.Search, onSelect)
-        NavItem(Tab.More, selected, Icons.Default.GridView, onSelect)
-    }
-}
-
-@Composable
-private fun NavItem(tab: Tab, selected: Tab, icon: androidx.compose.ui.graphics.vector.ImageVector, onSelect: (Tab) -> Unit, showLabel: Boolean = false) {
+private fun NavItem(
+    tab: Tab,
+    selected: Tab,
+    icon: ImageVector,
+    label: String,
+    animationsEnabled: Boolean,
+    onSelect: (Tab) -> Unit,
+    showDot: Boolean = false
+) {
     val active = tab == selected
-    Surface(onClick = { onSelect(tab) }, shape = CircleShape, color = if (active) Ink else Color.Transparent) {
-        Row(Modifier.padding(horizontal = if (active) 18.dp else 12.dp, vertical = 15.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, tab.name, tint = if (active) Color.White else Muted, modifier = Modifier.size(25.dp))
-            if (active && showLabel) {
-                Spacer(Modifier.width(9.dp))
-                Text(if (tab == Tab.More) "Tools" else tab.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+    Box(
+        Modifier.clip(CircleShape)
+            .background(if (active) TcInk else Color.Transparent)
+            .pressScaleClick(onClick = { onSelect(tab) })
+            .padding(horizontal = if (active) 17.dp else 13.dp, vertical = 13.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(contentAlignment = Alignment.TopEnd) {
+                Icon(
+                    icon, label,
+                    tint = if (active) Color.White else Color(0xFF5B6270),
+                    modifier = Modifier.size(25.dp)
+                )
+                if (showDot) {
+                    Box(
+                        Modifier.size(10.dp).clip(CircleShape).background(TcGreen)
+                            .border(1.5.dp, if (active) TcInk else Color.White, CircleShape)
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = active,
+                enter = if (animationsEnabled) fadeIn(tween(220)) else fadeIn(tween(0)),
+                exit = if (animationsEnabled) fadeOut(tween(160)) else fadeOut(tween(0))
+            ) {
+                Row {
+                    Spacer(Modifier.width(8.dp))
+                    Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
             }
         }
     }
