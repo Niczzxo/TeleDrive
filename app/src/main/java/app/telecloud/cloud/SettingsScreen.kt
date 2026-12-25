@@ -411,6 +411,26 @@ fun SettingsScreen(
                 }
             }
         }
+        Spacer(Modifier.height(12.dp))
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Box(Modifier.pressScaleClick(onClick = { UpdateUiState.manualCheckRequest++ })) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(TcDarkCard),
+                        contentAlignment = Alignment.Center
+                    ) { Icon(Icons.Default.SystemUpdate, null, tint = Color.White, modifier = Modifier.size(26.dp)) }
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Check for updates", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInkNow)
+                        Text("A popup will show when a new version is available", color = TcMutedNow, fontSize = 13.sp)
+                    }
+                    Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow.copy(alpha = 0.55f))
+                }
+            }
+        }
         SectionLabel("Account")
         WhiteCard(Modifier.fillMaxWidth()) {
             Column {

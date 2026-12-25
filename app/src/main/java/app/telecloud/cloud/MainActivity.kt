@@ -697,6 +697,7 @@ private fun TeleCloudApp() {
         ) {
         TeleCloudBackground {
         Box(Modifier.fillMaxSize()) {
+            TeleCloudUpdateHost()
             if (showOnboarding) {
                 OnboardingScreen(animationsEnabled = animationsEnabled) { showOnboarding = false }
             } else if (nowPlayingOpen) {
