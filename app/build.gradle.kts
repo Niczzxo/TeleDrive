@@ -6,14 +6,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 android {
-    namespace = "app.teledrive.cloud"
+    namespace = "app.telecloud.cloud"
     compileSdk = 36
     defaultConfig {
-        applicationId = "app.teledrive.cloud"
+        applicationId = "app.telecloud.cloud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TELEGRAM_API_ID", "\"${providers.environmentVariable("TELEGRAM_API_ID").orElse("0").get()}\"")
@@ -42,7 +42,7 @@ dependencies {
 }
 
 
-// Decode the supplied TeleDrive artwork into Android launcher resources before resource processing.
+// Decode the supplied TeleCloud artwork into Android launcher resources before resource processing.
 val decodeLauncherIcon by tasks.registering {
     doLast {
         val encoded = file("src/main/launcher/teledrive_logo.webp.b64")
