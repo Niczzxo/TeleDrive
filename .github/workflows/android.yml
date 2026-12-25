@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-ci-${{ github.ref }}
@@ -106,3 +106,18 @@ jobs:
           name: teledrive-debug-apk
           path: app/build/outputs/apk/debug/TeleDrive.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: TeleDrive v0.1.0
+          body: |
+            TeleDrive for Android - Telegram cloud file manager built with Kotlin and Jetpack Compose.
+
+            - Package: app.teledrive.cloud
+            - Version: 0.1.0 (debug build, arm64-v8a)
+            - Download TeleDrive.apk below and install it on your Android phone.
+            - Telegram login and Saved Messages upload/download/delete still need real-device testing; please report any issue.
+          files: app/build/outputs/apk/debug/TeleDrive.apk
