@@ -92,8 +92,11 @@ jobs:
 
       - name: Verify APK package and TDLib native ABIs
         run: |
-          cp "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/debug/TeleDrive.apk"
-          APK="app/build/outputs/apk/debug/TeleDrive.apk"
+          BT="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          "$BT/zipalign" -p -f 4 "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/debug/TeleDrive-aligned.apk"
+          "$BT/apksigner" sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "app/build/outputs/apk/debug/TeleDrive.apk" "app/build/outputs/apk/debug/TeleDrive-aligned.apk"
+          APK="app/build/outputs/apk/debug/TeleDrive.apk"           
+          "$BT/apksigner" verify --verbose "$APK"
           test -s "$APK"
           unzip -t "$APK" >/dev/null
           "$ANDROID_SDK_ROOT/build-tools/36.0.0/aapt" dump badging "$APK" | grep -q "package: name='app.teledrive.cloud'"
@@ -111,13 +114,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: TeleDrive v0.1.0
+          tag_name: v0.1.1
+          name: TeleDrive v0.1.1
           body: |
             TeleDrive for Android - Telegram cloud file manager built with Kotlin and Jetpack Compose.
 
             - Package: app.teledrive.cloud
-            - Version: 0.1.0 (debug build, arm64-v8a)
+            - Version: 0.1.1 (debug build, arm64-v8a, MIUI install compatibility fix)
             - Download TeleDrive.apk below and install it on your Android phone.
             - Telegram login and Saved Messages upload/download/delete still need real-device testing; please report any issue.
           files: app/build/outputs/apk/debug/TeleDrive.apk
