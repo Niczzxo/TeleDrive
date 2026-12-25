@@ -55,7 +55,7 @@ class AppSettings(context: Context) {
 
     fun backgroundBrush(): Brush = if (themeName == "Silver Glass") {
         Brush.verticalGradient(
-            listOf(Color(0xFFF7F9FC), Color(0xFFDCE4EF), Color(0xFFAFC0D6))
+            listOf(Color(0xFFF7F9FC), Color(0xFFE1E6EA), Color(0xFFA9B5C1))
         )
     } else {
         TcGradient
@@ -97,7 +97,7 @@ fun SettingsScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp).padding(bottom = 140.dp)
+            .padding(horizontal = 20.dp).padding(bottom = 184.dp)
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
@@ -130,6 +130,57 @@ fun SettingsScreen(
             }
         }
 
+        SectionLabel("Appearance")
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.DarkMode, null, tint = TcInk)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Theme", fontWeight = FontWeight.Medium)
+                        Text("Light", color = TcMuted, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ThemePreviewCard(
+                        name = "Paper", subtitle = "TeleCloud default",
+                        selected = themeName == "Paper",
+                        topBar = TcInk, cardA = TcCard, cardB = Color(0xFFC2CBD4),
+                        background = Color(0xFFECF0F3),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        themeName = "Paper"; settings.themeName = "Paper"; onAppearanceChanged()
+                    }
+                    ThemePreviewCard(
+                        name = "Silver Glass", subtitle = "Light glass look",
+                        selected = themeName == "Silver Glass",
+                        topBar = TcInk, cardA = TcCard, cardB = Color(0xFFA9B5C1),
+                        background = Color(0xFFF7F9FC),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        themeName = "Silver Glass"; settings.themeName = "Silver Glass"; onAppearanceChanged()
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                SettingsToggleRow(
+                    Icons.Default.Palette, "Dynamic colours",
+                    "Use colours from your wallpaper (Android 12+)",
+                    dynamicColours
+                ) {
+                    dynamicColours = it; settings.dynamicColours = it; onAppearanceChanged()
+                }
+                HorizontalDivider(color = TcDivider)
+                SettingsToggleRow(
+                    Icons.Default.AutoAwesome, "Animations",
+                    "Motion and transitions",
+                    animations
+                ) {
+                    animations = it; settings.animations = it; onAppearanceChanged()
+                }
+            }
+        }
+
         SectionLabel("Account")
         WhiteCard(Modifier.fillMaxWidth()) {
             Column {
@@ -141,7 +192,7 @@ fun SettingsScreen(
                     ) {
                         Box(Modifier.size(10.dp).clip(CircleShape).background(TcGreen))
                     }
-                    HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                    HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                     Box(Modifier.pressScaleClick(onClick = onSignOut)) {
                         ToolRowContent(Icons.Default.Logout, "Sign out", "Disconnect Telegram from TeleCloud") {
                             Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
@@ -160,57 +211,6 @@ fun SettingsScreen(
         SectionLabel("Auto-sync")
         AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
 
-        SectionLabel("Appearance")
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.DarkMode, null, tint = TcInk)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Theme", fontWeight = FontWeight.Medium)
-                        Text("Light", color = TcMuted, fontSize = 13.sp)
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ThemePreviewCard(
-                        name = "Paper", subtitle = "TeleCloud default",
-                        selected = themeName == "Paper",
-                        topBar = Color(0xFF111318), cardA = Color(0xFFF1EFE9), cardB = Color(0xFFF1EFE9),
-                        background = Color(0xFFFAF8F3),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        themeName = "Paper"; settings.themeName = "Paper"; onAppearanceChanged()
-                    }
-                    ThemePreviewCard(
-                        name = "Silver Glass", subtitle = "Free for everyone",
-                        selected = themeName == "Silver Glass",
-                        topBar = Color(0xFF111318), cardA = Color(0xFFDCE4EF), cardB = Color(0xFFC7D3E4),
-                        background = Color(0xFFEDF1F7),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        themeName = "Silver Glass"; settings.themeName = "Silver Glass"; onAppearanceChanged()
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                SettingsToggleRow(
-                    Icons.Default.Palette, "Dynamic colours",
-                    "Use colours from your wallpaper (Android 12+)",
-                    dynamicColours
-                ) {
-                    dynamicColours = it; settings.dynamicColours = it; onAppearanceChanged()
-                }
-                HorizontalDivider(color = Color(0xFFF0F2F6))
-                SettingsToggleRow(
-                    Icons.Default.AutoAwesome, "Animations",
-                    "Motion and transitions",
-                    animations
-                ) {
-                    animations = it; settings.animations = it; onAppearanceChanged()
-                }
-            }
-        }
-
         SectionLabel("File management")
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -221,7 +221,7 @@ fun SettingsScreen(
                     showHidden = it
                     toolPrefs.edit().putBoolean("show_hidden_browser", it).apply()
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 SettingsToggleRow(
                     Icons.Default.SortByAlpha, "Show file extensions",
                     "Display .pdf, .jpg and so on", showExtensions
@@ -229,7 +229,7 @@ fun SettingsScreen(
                     showExtensions = it
                     toolPrefs.edit().putBoolean("show_extensions", it).apply()
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Delete, null, tint = TcInk)
                     Spacer(Modifier.width(12.dp))
@@ -239,7 +239,7 @@ fun SettingsScreen(
                     }
                     Switch(checked = true, onCheckedChange = null, enabled = false)
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 SettingsToggleRow(
                     Icons.Default.Warning, "Confirm before deleting",
                     "Ask before moving files to the Recycle bin", confirmDeleting
@@ -266,7 +266,7 @@ fun SettingsScreen(
                         Toast.LENGTH_SHORT
                     ).show()
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 Box(Modifier.pressScaleClick(onClick = onOpenVault)) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Lock, null, tint = TcInk)
@@ -359,7 +359,7 @@ fun SettingsScreen(
                         Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
                     }
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                 Box(Modifier.pressScaleClick(onClick = {
                     infoDialog = "Privacy" to
                         "Your files live in your own Telegram account and on this device. " +
@@ -371,7 +371,7 @@ fun SettingsScreen(
                         Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
                     }
                 }
-                HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                 Box(Modifier.pressScaleClick(onClick = {
                     try {
                         context.startActivity(
@@ -391,7 +391,7 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(18.dp))
         Text(
-            "TeleCloud 0.3.0 · Everything is free — no paid plan, no ads.",
+            "TeleCloud 0.4.0",
             color = TcMuted, fontSize = 13.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
@@ -399,6 +399,7 @@ fun SettingsScreen(
 
     infoDialog?.let { (title, body) ->
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { infoDialog = null },
             title = { Text(title) },
             text = { Text(body) },
@@ -435,7 +436,7 @@ private fun ThemePreviewCard(
     modifier: Modifier = Modifier, onClick: () -> Unit
 ) {
     Column(
-        modifier.clip(RoundedCornerShape(20.dp)).background(Color.White)
+        modifier.clip(RoundedCornerShape(20.dp)).background(TcCard)
             .then(
                 if (selected) Modifier.border(2.5.dp, TcInk, RoundedCornerShape(20.dp))
                 else Modifier.border(1.dp, Color(0xFFE2E7F0), RoundedCornerShape(20.dp))

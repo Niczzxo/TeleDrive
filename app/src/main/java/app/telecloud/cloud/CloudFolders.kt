@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -62,7 +63,7 @@ data class TeleCloudFolder(
 )
 
 private val FolderPalette = listOf(
-    0xFF111318L, 0xFF4385F5L, 0xFF34A853L, 0xFFFBBC04L,
+    0xFF12171BL, 0xFF5A8DFFL, 0xFF34A853L, 0xFFF3B539L,
     0xFFEA4335L, 0xFF9C27B0L, 0xFF00ACC1L, 0xFFFF7043L
 )
 
@@ -125,6 +126,7 @@ fun CloudFoldersScreen(
     onSearch: () -> Unit,
     onUpload: () -> Unit,
     onOpenOverview: () -> Unit,
+    onRefresh: () -> Unit = {},
     vaultOpenSignal: Int = 0
 ) {
     val context = LocalContext.current
@@ -176,7 +178,7 @@ fun CloudFoldersScreen(
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 20.dp),
-        contentPadding = PaddingValues(bottom = 150.dp)
+        contentPadding = PaddingValues(bottom = 184.dp)
     ) {
         if (currentFolder == null) {
             item {
@@ -220,7 +222,7 @@ fun CloudFoldersScreen(
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(
-                    Modifier.fillMaxWidth().clip(CircleShape).background(Color.White)
+                    Modifier.fillMaxWidth().clip(CircleShape).background(TcCard)
                         .pressScaleClick(onClick = onSearch).padding(horizontal = 18.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -231,7 +233,7 @@ fun CloudFoldersScreen(
                 Spacer(Modifier.height(16.dp))
                 // Dark connected / not-connected card
                 Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk)
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(TcDarkCard)
                         .then(
                             if (telegramConnected) Modifier.pressScaleClick(onClick = onOpenOverview)
                             else Modifier
@@ -239,20 +241,26 @@ fun CloudFoldersScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
-                            Modifier.size(46.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.14f)),
+                            Modifier.size(46.dp).clip(RoundedCornerShape(14.dp)).background(TcCard),
                             contentAlignment = Alignment.Center
-                        ) { Icon(Icons.Default.Cloud, null, tint = Color.White) }
+                        ) { Icon(Icons.Default.Cloud, null, tint = TcBlue) }
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    if (telegramConnected) "Connected to Telegram" else "Not connected",
+                                    "TeleCloud",
                                     color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp
                                 )
-                                if (telegramConnected) {
-                                    Spacer(Modifier.width(8.dp))
-                                    Box(Modifier.size(9.dp).clip(CircleShape).background(TcGreen))
-                                }
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    Modifier.size(9.dp).clip(CircleShape)
+                                        .background(if (telegramConnected) TcGreen else TcMuted)
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    if (telegramConnected) "Connected to Telegram" else "Not connected",
+                                    color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp, maxLines = 1
+                                )
                             }
                             Text(
                                 if (telegramConnected)
@@ -267,7 +275,7 @@ fun CloudFoldersScreen(
                     if (telegramConnected) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(
-                                Modifier.weight(1f).height(50.dp).clip(CircleShape).background(Color.White)
+                                Modifier.weight(1f).height(50.dp).clip(CircleShape).background(TcCard)
                                     .pressScaleClick(onClick = onUpload),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -278,8 +286,8 @@ fun CloudFoldersScreen(
                                 }
                             }
                             Box(
-                                Modifier.weight(1f).height(50.dp).clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.16f))
+                                Modifier.weight(0.85f).height(50.dp).clip(CircleShape)
+                                    .background(TcDarkPill)
                                     .pressScaleClick(onClick = { showCreate = true }),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -289,10 +297,21 @@ fun CloudFoldersScreen(
                                     Text("Folder", color = Color.White, fontWeight = FontWeight.SemiBold)
                                 }
                             }
+                            Box(
+                                Modifier.size(50.dp).clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .pressScaleClick(onClick = onRefresh),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Refresh, "Refresh cloud",
+                                    tint = Color.White, modifier = Modifier.size(21.dp)
+                                )
+                            }
                         }
                     } else {
                         Box(
-                            Modifier.fillMaxWidth().height(52.dp).clip(CircleShape).background(Color.White)
+                            Modifier.fillMaxWidth().height(52.dp).clip(CircleShape).background(TcCard)
                                 .pressScaleClick(onClick = onConnectTelegram),
                             contentAlignment = Alignment.Center
                         ) {
@@ -367,14 +386,15 @@ fun CloudFoldersScreen(
                     fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { showCreate = true }) {
-                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New folder")
-                }
             }
         }
-        if (visible.isEmpty()) {
+        if (visible.isEmpty() && currentFolder == null) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    NewFolderTile { showCreate = true }
+                }
+            }
+        } else if (visible.isEmpty()) {
             item {
                 WhiteCard(Modifier.fillMaxWidth()) {
                     Column(
@@ -388,7 +408,7 @@ fun CloudFoldersScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "Create a folder to organise your files. Unlimited folders, every colour, free.",
+                            "Create a folder to organise your files. Unlimited folders in every colour.",
                             color = TcMuted, fontSize = 13.sp
                         )
                         Spacer(Modifier.height(14.dp))
@@ -413,7 +433,7 @@ fun CloudFoldersScreen(
                         FolderCard(
                             folder = folder,
                             childCount = folders.count { it.parentId == folder.id },
-                            modifier = Modifier.width(168.dp),
+                            modifier = Modifier.width(150.dp),
                             onOpen = { openFolder(folder) },
                             onToggleStar = {
                                 update(folders.map { f -> if (f.id == folder.id) f.copy(starred = !f.starred) else f })
@@ -423,6 +443,7 @@ fun CloudFoldersScreen(
                             onDelete = { deleting = folder }
                         )
                     }
+                    NewFolderTile { showCreate = true }
                 }
             }
         } else {
@@ -462,7 +483,7 @@ fun CloudFoldersScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
-                            Modifier.size(54.dp).clip(RoundedCornerShape(16.dp)).background(TcInk),
+                            Modifier.size(54.dp).clip(RoundedCornerShape(16.dp)).background(TcDarkCard),
                             contentAlignment = Alignment.Center
                         ) { Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(27.dp)) }
                         Spacer(Modifier.width(14.dp))
@@ -478,7 +499,7 @@ fun CloudFoldersScreen(
                             }
                         }
                         Box(
-                            Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFF0F2F6)),
+                            Modifier.size(40.dp).clip(CircleShape).background(TcSegmentTrack),
                             contentAlignment = Alignment.Center
                         ) { Icon(Icons.Default.ArrowForward, null, tint = TcInk, modifier = Modifier.size(19.dp)) }
                     }
@@ -495,11 +516,11 @@ fun CloudFoldersScreen(
                         libraryRows.forEachIndexed { index, (icon, title, subtitle) ->
                             Box(Modifier.pressScaleClick(onClick = { onOpenLibrary(title) })) {
                                 ToolRowContent(icon, title, subtitle) {
-                                    Icon(Icons.Default.ChevronRight, null, tint = Color(0xFFC4C9D4))
+                                    Icon(Icons.Default.ChevronRight, null, tint = TcMuted.copy(alpha = 0.55f))
                                 }
                             }
                             if (index != libraryRows.lastIndex) {
-                                HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                                HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                             }
                         }
                     }
@@ -575,6 +596,7 @@ fun CloudFoldersScreen(
     deleting?.let { folder ->
         val childCount = descendantsOf(folder.id).size
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { deleting = null },
             title = { Text("Delete folder?") },
             text = {
@@ -602,6 +624,7 @@ fun CloudFoldersScreen(
         val blocked = descendantsOf(folder.id) + folder.id
         val destinations = folders.filter { it.id !in blocked }
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { moving = null },
             title = { Text("Move \"${folder.name}\"") },
             text = {
@@ -661,7 +684,7 @@ private fun DeviceCountChips(rootUri: Uri?, onChooseFolder: () -> Unit) {
         ) {
             kinds.forEach { kind ->
                 Row(
-                    Modifier.clip(CircleShape).background(Color.White)
+                    Modifier.clip(CircleShape).background(TcCard)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -670,7 +693,7 @@ private fun DeviceCountChips(rootUri: Uri?, onChooseFolder: () -> Unit) {
                     Text(kind.label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        counts?.get(kind)?.toString() ?: "—",
+                        counts?.get(kind)?.toString() ?: "-",
                         fontSize = 13.sp, color = TcMuted, fontWeight = FontWeight.SemiBold
                     )
                 }
@@ -699,7 +722,7 @@ private fun PhoneStorageCard() {
             LinearProgressIndicator(
                 progress = { storage.percent / 100f },
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                color = TcInk, trackColor = Color(0xFFF0F2F6)
+                color = TcInk, trackColor = TcSegmentTrack
             )
             Spacer(Modifier.height(8.dp))
             Text(
@@ -707,6 +730,23 @@ private fun PhoneStorageCard() {
                 color = TcMuted, fontSize = 13.sp
             )
         }
+    }
+}
+
+@Composable
+private fun NewFolderTile(onClick: () -> Unit) {
+    Column(
+        Modifier.width(150.dp).height(122.dp)
+            .clip(RoundedCornerShape(24.dp)).background(TcPale)
+            .pressScaleClick(onClick = onClick).padding(14.dp)
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(CircleShape).background(TcCard),
+            contentAlignment = Alignment.Center
+        ) { Icon(Icons.Default.Add, null, tint = TcInk, modifier = Modifier.size(22.dp)) }
+        Spacer(Modifier.height(12.dp))
+        Text("New folder", fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text("Pick any colour", color = TcMuted, fontSize = 12.sp)
     }
 }
 
@@ -723,7 +763,8 @@ private fun FolderCard(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Column(
-        modifier.height(140.dp).clip(RoundedCornerShape(24.dp)).background(Color.White)
+        modifier.height(122.dp).shadow(5.dp, RoundedCornerShape(24.dp), clip = false)
+            .clip(RoundedCornerShape(24.dp)).background(TcCard)
             .pressScaleClick(onClick = onOpen).padding(14.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -733,7 +774,7 @@ private fun FolderCard(
             )
             Spacer(Modifier.weight(1f))
             if (folder.starred) {
-                Icon(Icons.Default.Star, "Starred", tint = Color(0xFFFBBC04), modifier = Modifier.size(19.dp))
+                Icon(Icons.Default.Star, "Starred", tint = TcFolderYellow, modifier = Modifier.size(19.dp))
             }
             Box {
                 IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
@@ -771,6 +812,7 @@ private fun FolderEditDialog(
     var name by remember { mutableStateOf(initialName) }
     var color by remember { mutableStateOf(initialColor) }
     AlertDialog(
+        shape = RoundedCornerShape(28.dp), containerColor = TcCard,
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
@@ -784,14 +826,14 @@ private fun FolderEditDialog(
                     placeholder = { Text("e.g. Photos, Documents") }
                 )
                 Spacer(Modifier.height(16.dp))
-                Text("Colour — every colour is free", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("Colour", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     FolderPalette.forEach { option ->
                         Box(
                             Modifier.size(34.dp).clip(CircleShape).background(Color(option))
                                 .then(
-                                    if (option == color) Modifier.border(3.dp, Color(0xFF080808), CircleShape)
+                                    if (option == color) Modifier.border(3.dp, TcInk, CircleShape)
                                     else Modifier
                                 )
                                 .clickable { color = option },
@@ -833,6 +875,7 @@ private fun VaultPinDialog(onDismiss: () -> Unit, onUnlocked: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
+        shape = RoundedCornerShape(28.dp), containerColor = TcCard,
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Default.Lock, null, tint = TcInk, modifier = Modifier.size(36.dp)) },
         title = { Text(if (hasPin) "Unlock Private Vault" else "Set a Vault PIN") },
@@ -946,7 +989,7 @@ private fun VaultScreen(onClose: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Close vault", onClose)
             Spacer(Modifier.width(14.dp))
@@ -1009,6 +1052,7 @@ private fun VaultScreen(onClose: () -> Unit) {
     }
     pendingDelete?.let { file ->
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { pendingDelete = null },
             title = { Text("Remove from vault?") },
             text = { Text("\"${file.name}\" will be deleted from the vault on this device.") },

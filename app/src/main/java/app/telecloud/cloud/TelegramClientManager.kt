@@ -87,6 +87,37 @@ class TelegramClientManager(
         private set
     /** True once the Saved Messages chat id is known. */
     val isSavedMessagesReady: Boolean get() = savedMessagesChatId != 0L
+    /** Saved Messages chat id, or 0 while unknown. For TelegramStorage. */
+    val savedMessagesChatIdOrZero: Long get() = savedMessagesChatId
+    /** Signed-in user id, or 0 while unknown. For TelegramStorage. */
+    val currentUserIdOrZero: Long get() = currentUserId
+
+    // Extra update listeners (e.g. TelegramStorage watching UpdateFile /
+    // UpdateChatFolders). Auth handling above stays the single owner of
+    // authorization state; listeners only observe.
+    private val externalUpdateListeners =
+        java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<(TdApi.Object) -> Unit, Boolean>()
+        )
+
+    fun addUpdateListener(listener: (TdApi.Object) -> Unit) {
+        externalUpdateListeners.add(listener)
+    }
+
+    fun removeUpdateListener(listener: (TdApi.Object) -> Unit) {
+        externalUpdateListeners.remove(listener)
+    }
+
+    /**
+     * Sends a raw TDLib function on the shared client. Returns false when
+     * the client does not exist yet, so callers can surface that honestly
+     * instead of assuming the request went out.
+     */
+    fun sendRaw(function: TdApi.Function<*>, handler: (TdApi.Object) -> Unit): Boolean {
+        val activeClient = client ?: return false
+        activeClient.send(function) { result -> handler(result) }
+        return true
+    }
     // Source files must remain intact until TDLib reports that the remote upload is complete.
     private val pendingUploadSources = ConcurrentHashMap.newKeySet<String>()
 
@@ -170,6 +201,9 @@ class TelegramClientManager(
                 is TdApi.UpdateAuthorizationState -> handleAuthorizationState(update.authorizationState, apiId, apiHash)
                 is TdApi.UpdateFile -> updateCloudFile(update.file)
             }
+            externalUpdateListeners.forEach { listener ->
+                try { listener(update) } catch (_: Throwable) { }
+            }
         }, null, null)
     }
 
@@ -195,7 +229,7 @@ class TelegramClientManager(
                 parameters.systemLanguageCode = appContext.resources.configuration.locales[0].toLanguageTag().ifBlank { "en" }
                 parameters.deviceModel = Build.MODEL ?: "Android"
                 parameters.systemVersion = Build.VERSION.RELEASE ?: "Android"
-                parameters.applicationVersion = "0.3.0"
+                parameters.applicationVersion = "0.4.0"
                 client?.send(parameters) { result ->
                     if (result is TdApi.Error) {
                         publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "Telegram setup failed: ${result.message}"))
@@ -233,7 +267,7 @@ class TelegramClientManager(
             is TdApi.AuthorizationStateWaitRegistration ->
                 publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "This phone number is not registered. Account registration is not available in this app version yet."))
             is TdApi.AuthorizationStateWaitPremiumPurchase ->
-                publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "Telegram requires Premium for this login method."))
+                publish(TelegramAuthUiState(TelegramAuthUiState.Stage.ERROR, "This login method is not available for this account."))
             is TdApi.AuthorizationStateClosed -> {
                 isAuthorized = false
                 client = null
@@ -418,7 +452,8 @@ class TelegramClientManager(
         }
     }
 
-    private fun toCloudFile(message: TdApi.Message): TelegramCloudFile? {
+    /** Shared with TelegramStorage so both list files identically. */
+    internal fun toCloudFile(message: TdApi.Message): TelegramCloudFile? {
         val content = message.content
         val file: TdApi.File
         val name: String

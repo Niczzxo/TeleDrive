@@ -1,7 +1,12 @@
 package app.telecloud.cloud
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -32,40 +37,91 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** TeleCloud shared look: light blue-grey gradient, white 24dp cards,
- *  black circular actions, handwritten-style (cursive fallback) headings. */
-val TcInk = Color(0xFF111318)
-val TcMuted = Color(0xFF7A7F8A)
-val TcBlue = Color(0xFF2F6FED)
-val TcGreen = Color(0xFF22B45E)
-val TcCard = Color.White
+/** TeleCloud shared look, sampled from the reference videos (clean-room):
+ *  blue-grey gradient with a soft top glow, near-white 24-28dp cards,
+ *  black pills/circles, normal sans headings. */
+val TcInk = Color(0xFF12171B)          // black pill / selected chip / icon circle
+val TcMuted = Color(0xFF656C72)        // secondary text
+val TcBlue = Color(0xFF5A8DFF)         // single accent blue everywhere
+val TcGreen = Color(0xFF1F9D55)        // checks / connected dot
+val TcCard = Color(0xFFFCFEFB)         // card / pill white
+val TcDarkCard = Color(0xFF20252B)     // dark connect / summary cards
+val TcDarkPill = Color(0xFF3D4248)     // secondary pill on a dark card
+val TcSkeleton = Color(0xFFE7ECF0)     // skeleton bars / placeholder tiles
+val TcPale = Color(0xFFF3F7FA)         // pale inset tiles
+val TcSegmentTrack = Color(0xFFECF0F3) // segmented-control track
+val TcFolderYellow = Color(0xFFF3B539) // permission-primer folder
+val TcNowPlaying = Color(0xFF090F1B)   // now-playing background
+val TcMiniPlayer = Color(0xFF00124D)   // mini-player navy
+val TcPauseBlue = TcBlue               // now-playing pause circle
+val TcDivider = Color(0xFFE9EEF2)
 val TcGradient = Brush.verticalGradient(
-    listOf(Color(0xFFF2F5FA), Color(0xFFE3E9F2), Color(0xFFCBD6E6))
+    0f to Color(0xFFECF0F3),
+    0.45f to Color(0xFFE1E6EA),
+    0.78f to Color(0xFFC2CBD4),
+    1f to Color(0xFF9BA7B3)
 )
+
+/** Animations setting, provided at the app root so press scale, shimmer and
+ *  chip colour changes honour the Tools/Settings toggle everywhere. */
+val LocalTcAnimationsEnabled = compositionLocalOf { true }
 
 @Composable
 fun TeleCloudBackground(content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize().background(TcGradient)) { content() }
+    Box(Modifier.fillMaxSize().background(TcGradient)) {
+        TcTopGlow()
+        content()
+    }
+}
+
+/** Soft bright glow in the upper centre of the background gradient. */
+@Composable
+fun TcTopGlow() {
+    Box(
+        Modifier.fillMaxWidth().height(440.dp).background(
+            Brush.radialGradient(
+                listOf(Color.White.copy(alpha = 0.55f), Color.Transparent)
+            )
+        )
+    )
+}
+
+/** Skeleton shimmer: gentle pulse between the sampled skeleton grey and a
+ *  paler tint; static when animations are off. */
+@Composable
+fun Modifier.tcShimmer(): Modifier {
+    if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeleton)
+    val transition = rememberInfiniteTransition(label = "tcShimmer")
+    val color by transition.animateColor(
+        initialValue = TcSkeleton,
+        targetValue = Color(0xFFF3F7FA),
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "tcShimmerColor"
+    )
+    return this.background(color)
 }
 
 @Composable
 fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
     Text(
-        text, modifier = modifier, fontFamily = FontFamily.Cursive,
+        text, modifier = modifier, fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold, fontSize = size.sp, color = TcInk, lineHeight = (size + 6).sp
     )
 }
@@ -73,7 +129,7 @@ fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
 @Composable
 fun BlackCircleButton(
     icon: ImageVector, description: String, onClick: () -> Unit,
-    modifier: Modifier = Modifier, size: Int = 46, enabled: Boolean = true
+    modifier: Modifier = Modifier, size: Int = 42, enabled: Boolean = true
 ) {
     Box(
         modifier.size(size.dp).clip(CircleShape)
@@ -90,14 +146,19 @@ fun BlackCircleButton(
 fun Modifier.pressScaleClick(enabled: Boolean = true, onClick: () -> Unit): Modifier {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, tween(120), label = "pressScale")
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val scale by animateFloatAsState(
+        if (pressed && animationsEnabled) 0.96f else 1f,
+        tween(if (animationsEnabled) 120 else 0), label = "pressScale"
+    )
     return this.graphicsLayer { scaleX = scale; scaleY = scale }
         .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onClick() }
 }
 
 @Composable
 fun WhiteCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    var m = modifier.clip(RoundedCornerShape(24.dp)).background(TcCard)
+    var m = modifier.shadow(5.dp, RoundedCornerShape(24.dp), clip = false)
+        .clip(RoundedCornerShape(24.dp)).background(TcCard)
     if (onClick != null) m = m.pressScaleClick(onClick = onClick)
     Box(m) { content() }
 }
@@ -121,13 +182,13 @@ fun EmptyState(icon: ImageVector, title: String, subtitle: String) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(92.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.75f)),
+            Modifier.size(84.dp).clip(CircleShape).background(Color(0xFFDEE4EA)),
             contentAlignment = Alignment.Center
         ) { Icon(icon, null, tint = TcMuted, modifier = Modifier.size(42.dp)) }
         Spacer(Modifier.height(18.dp))
         HandHeading(title, size = 24)
         Spacer(Modifier.height(6.dp))
-        Text(subtitle, color = TcMuted, fontSize = 14.sp)
+        Text(subtitle, color = TcMuted, fontSize = 14.sp, textAlign = TextAlign.Center)
     }
 }
 
@@ -164,11 +225,11 @@ fun fileKindColor(kind: FileKind): Color = when (kind) {
     FileKind.Images -> Color(0xFF2FA36B)
     FileKind.Videos -> Color(0xFFE4572E)
     FileKind.Audio -> Color(0xFF8E44AD)
-    FileKind.Docs -> Color(0xFF2F6FED)
+    FileKind.Docs -> TcBlue
     FileKind.Apps -> Color(0xFF3FA34D)
     FileKind.Archives -> Color(0xFFB7791F)
-    FileKind.Folders -> Color(0xFF2F6FED)
-    FileKind.Other -> Color(0xFF7A7F8A)
+    FileKind.Folders -> TcBlue
+    FileKind.Other -> TcMuted
 }
 
 @Composable
@@ -201,23 +262,45 @@ fun SectionLabel(text: String) {
 
 @Composable
 fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val bg by animateColorAsState(
+        if (selected) TcInk else TcCard,
+        tween(if (animationsEnabled) 200 else 0), label = "chipBg"
+    )
+    val fg by animateColorAsState(
+        if (selected) Color.White else TcInk,
+        tween(if (animationsEnabled) 200 else 0), label = "chipFg"
+    )
     Box(
         Modifier.clip(CircleShape)
-            .background(if (selected) TcInk else Color.White)
+            .background(bg)
             .pressScaleClick(onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp)
     ) {
-        Text(label, color = if (selected) Color.White else TcInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
+/** Pastel icon-tile pairs (background, glyph) for tool/library rows. */
+private val TcPastelTiles = listOf(
+    Color(0xFFE3ECFF) to TcBlue,
+    Color(0xFFE2F4E9) to TcGreen,
+    Color(0xFFFFF1D6) to Color(0xFFB7791F),
+    Color(0xFFFBE7E2) to Color(0xFFD95436),
+    Color(0xFFECE7FB) to Color(0xFF7A5FD0),
+    Color(0xFFDFF3F5) to Color(0xFF1E8A99),
+    Color(0xFFFBEAF2) to Color(0xFFC24E7E),
+    Color(0xFFEAF3E2) to Color(0xFF5B8C3E)
+)
+
 @Composable
 fun ToolRowContent(icon: ImageVector, title: String, subtitle: String, trailing: @Composable () -> Unit = {}) {
+    val (tileBg, tileFg) = TcPastelTiles[(title.hashCode() and Int.MAX_VALUE) % TcPastelTiles.size]
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
-            Modifier.size(54.dp).clip(CircleShape).background(Color(0xFFF0F2F6)),
+            Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(tileBg),
             contentAlignment = Alignment.Center
-        ) { Icon(icon, null, tint = TcInk, modifier = Modifier.size(26.dp)) }
+        ) { Icon(icon, null, tint = tileFg, modifier = Modifier.size(24.dp)) }
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInk)

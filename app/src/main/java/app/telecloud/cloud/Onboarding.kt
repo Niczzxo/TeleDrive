@@ -6,11 +6,11 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -66,7 +66,7 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
             Text("TeleCloud", fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Spacer(Modifier.weight(1f))
             Box(
-                Modifier.clip(CircleShape).background(Color.White)
+                Modifier.clip(CircleShape).background(TcCard)
                     .pressScaleClick(onClick = { if (page < 4) page = 4 else finish() })
                     .padding(horizontal = 18.dp, vertical = 9.dp)
             ) {
@@ -78,10 +78,9 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
             targetState = page,
             transitionSpec = {
                 if (animationsEnabled) {
-                    (fadeIn() + slideInHorizontally { it / 4 }) togetherWith
-                        (fadeOut() + slideOutHorizontally { -it / 4 })
+                    fadeIn(tween(250)) togetherWith fadeOut(tween(200))
                 } else {
-                    fadeIn() togetherWith fadeOut()
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                 }
             },
             label = "onboardingPage",
@@ -100,9 +99,13 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     repeat(4) { i ->
+                        val dotWidth by animateDpAsState(
+                            if (i == page) 30.dp else 9.dp,
+                            tween(if (animationsEnabled) 200 else 0), label = "pageDot"
+                        )
                         Box(
                             Modifier.height(9.dp)
-                                .width(if (i == page) 30.dp else 9.dp)
+                                .width(dotWidth)
                                 .clip(CircleShape)
                                 .background(if (i == page) TcInk else Color(0xFFB9C2D0))
                         )
@@ -137,7 +140,7 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                         modifier = Modifier.weight(1f)
                     )
                     Box(
-                        Modifier.size(42.dp).clip(CircleShape).background(Color.White),
+                        Modifier.size(42.dp).clip(CircleShape).background(TcCard),
                         contentAlignment = Alignment.Center
                     ) { Icon(Icons.Default.ArrowForward, null, tint = TcInk) }
                 }
@@ -192,9 +195,9 @@ private fun OnboardingBackupPage(animationsEnabled: Boolean) {
                 }
                 Spacer(Modifier.height(12.dp))
                 val samples = listOf(
-                    Triple("Sample photo.jpg", "2.4 MB", FileKind.Images),
-                    Triple("Sample notes.pdf", "310 KB", FileKind.Docs),
-                    Triple("Sample clip.mp4", "48 MB", FileKind.Videos)
+                    Triple("Photo.jpg", "2.4 MB", FileKind.Images),
+                    Triple("Notes.pdf", "310 KB", FileKind.Docs),
+                    Triple("Clip.mp4", "48 MB", FileKind.Videos)
                 )
                 samples.forEachIndexed { index, (name, size, kind) ->
                     Row(
@@ -217,7 +220,7 @@ private fun OnboardingBackupPage(animationsEnabled: Boolean) {
                                 LinearProgressIndicator(
                                     progress = { 0.93f },
                                     modifier = Modifier.fillMaxWidth(0.85f).height(5.dp).clip(CircleShape),
-                                    color = TcInk, trackColor = Color(0xFFE6EAF1)
+                                    color = TcInk, trackColor = TcSkeleton
                                 )
                             }
                         }
@@ -255,7 +258,7 @@ private fun OnboardingSearchPage(animationsEnabled: Boolean) {
     Column(Modifier.fillMaxSize()) {
         Spacer(Modifier.height(34.dp))
         Row(
-            Modifier.fillMaxWidth().clip(CircleShape).background(Color.White).padding(16.dp),
+            Modifier.fillMaxWidth().clip(CircleShape).background(TcCard).padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(Icons.Default.Search, null, tint = TcMuted)
@@ -281,21 +284,21 @@ private fun OnboardingSearchPage(animationsEnabled: Boolean) {
                             Modifier.fillMaxWidth().padding(vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).background(Color(0xFFE6EAF1)))
+                            Box(Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).tcShimmer())
                             Spacer(Modifier.width(12.dp))
                             Column {
-                                Box(Modifier.width(150.dp).height(13.dp).clip(CircleShape).background(Color(0xFFE6EAF1)))
+                                Box(Modifier.width(150.dp).height(13.dp).clip(CircleShape).tcShimmer())
                                 Spacer(Modifier.height(7.dp))
-                                Box(Modifier.width(90.dp).height(10.dp).clip(CircleShape).background(Color(0xFFEEF1F6)))
+                                Box(Modifier.width(90.dp).height(10.dp).clip(CircleShape).tcShimmer())
                             }
                         }
                     }
                 } else {
                     val samples = listOf(
-                        Triple("Sample folder", "Folder", FileKind.Folders),
-                        Triple("Sample photo.jpg", "2.4 MB", FileKind.Images),
-                        Triple("Sample notes.pdf", "310 KB", FileKind.Docs),
-                        Triple("Sample clip.mp4", "48 MB", FileKind.Videos)
+                        Triple("Folder", "Folder", FileKind.Folders),
+                        Triple("Photo.jpg", "2.4 MB", FileKind.Images),
+                        Triple("Notes.pdf", "310 KB", FileKind.Docs),
+                        Triple("Clip.mp4", "48 MB", FileKind.Videos)
                     )
                     samples.forEach { (name, size, kind) ->
                         Row(
@@ -334,9 +337,9 @@ private fun OnboardingDevicesPage() {
         Box(Modifier.fillMaxWidth().height(300.dp), contentAlignment = Alignment.Center) {
             val platforms = listOf(
                 Triple(Icons.Default.PhoneAndroid, "Android", Alignment.TopStart),
-                Triple(Icons.Default.PhoneIphone, "iPhone", Alignment.TopEnd),
+                Triple(Icons.Default.PhoneIphone, "iOS", Alignment.TopEnd),
                 Triple(Icons.Default.LaptopWindows, "Windows", Alignment.BottomStart),
-                Triple(Icons.Default.LaptopMac, "Mac", Alignment.BottomEnd)
+                Triple(Icons.Default.LaptopMac, "macOS", Alignment.BottomEnd)
             )
             platforms.forEach { (icon, label, alignment) ->
                 Column(
@@ -345,11 +348,11 @@ private fun OnboardingDevicesPage() {
                 ) {
                     Box(contentAlignment = Alignment.TopEnd) {
                         Box(
-                            Modifier.size(78.dp).clip(RoundedCornerShape(22.dp)).background(Color.White),
+                            Modifier.size(78.dp).clip(RoundedCornerShape(22.dp)).background(TcCard),
                             contentAlignment = Alignment.Center
                         ) { Icon(icon, null, tint = TcInk, modifier = Modifier.size(38.dp)) }
                         Box(
-                            Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFFBBC04)),
+                            Modifier.size(26.dp).clip(CircleShape).background(TcFolderYellow),
                             contentAlignment = Alignment.Center
                         ) { Icon(Icons.Default.Star, null, tint = Color.White, modifier = Modifier.size(15.dp)) }
                     }
@@ -398,7 +401,7 @@ private fun OnboardingPrivatePage(animationsEnabled: Boolean) {
         benefits.forEachIndexed { index, text ->
             AnimatedVisibility(visible = shown > index, enter = fadeIn()) {
                 Row(
-                    Modifier.clip(CircleShape).background(Color.White)
+                    Modifier.clip(CircleShape).background(TcCard)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -416,11 +419,17 @@ private fun OnboardingPrivatePage(animationsEnabled: Boolean) {
             Column {
                 OnboardingText(
                     "Private\nby design.",
-                    "Files stay in your own Telegram account — never on our servers. Only you hold the keys."
+                    "Files stay in your own Telegram account, never on our servers. Only you hold the keys."
                 )
             }
         }
     }
+}
+
+/** AnimatedVisibility without a ColumnScope receiver (for use inside Box). */
+@Composable
+private fun FadeInVisibility(visible: Boolean, content: @Composable () -> Unit) {
+    AnimatedVisibility(visible = visible, enter = fadeIn()) { content() }
 }
 
 @Composable
@@ -434,17 +443,17 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    Icons.Default.Folder, null, tint = Color(0xFFF5B921),
+                    Icons.Default.Folder, null, tint = TcFolderYellow,
                     modifier = Modifier.size(210.dp)
                 )
-                AnimatedVisibility(visible = unlocked, enter = fadeIn()) {
+                FadeInVisibility(visible = unlocked) {
                     Row(
                         Modifier.offset(y = (-58).dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         listOf(FileKind.Images, FileKind.Videos, FileKind.Docs).forEach { kind ->
                             Box(
-                                Modifier.size(46.dp).clip(RoundedCornerShape(13.dp)).background(Color.White),
+                                Modifier.size(46.dp).clip(RoundedCornerShape(13.dp)).background(TcCard),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(fileKindIcon(kind, null), null, tint = fileKindColor(kind), modifier = Modifier.size(23.dp))

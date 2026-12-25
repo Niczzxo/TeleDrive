@@ -11,10 +11,9 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -56,7 +55,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-private data class ToolEntry(val file: DocumentFile, val relativePath: String) {
+data class ToolEntry(val file: DocumentFile, val relativePath: String) {
     val size: Long get() = file.length().coerceAtLeast(0L)
     val name: String get() = file.name ?: relativePath.substringAfterLast('/')
 }
@@ -197,6 +196,7 @@ class RecycleBinStore(context: Context) {
 
 @Composable
 fun ToolsScreen(
+    animationsEnabled: Boolean = true,
     rootUri: Uri?,
     onChooseFolder: () -> Unit,
     telegramConnected: Boolean = false,
@@ -380,7 +380,8 @@ fun ToolsScreen(
         ToolRow("Hidden files", "Dot-files and hidden folders", Icons.Default.VisibilityOff, "Hidden files"),
         ToolRow("Compress", "Create ZIP archives from selected files", Icons.Default.Archive, "Compress"),
         ToolRow("Extract", "Unpack ZIP archives into a folder", Icons.Default.Unarchive, "Extract"),
-        ToolRow("Apps", "Installed apps, app info and APK sharing", Icons.Default.Android, "Apps")
+        ToolRow("Apps", "Installed apps, app info and APK sharing", Icons.Default.Android, "Apps"),
+        ToolRow("Settings", "File visibility and deletion preferences", Icons.Default.Settings, "Settings")
     )
 
     fun openTool(action: String) {
@@ -435,22 +436,25 @@ fun ToolsScreen(
     AnimatedContent(
         targetState = page,
         transitionSpec = {
-            (fadeIn() + slideInHorizontally { it / 6 }) togetherWith
-                (fadeOut() + slideOutHorizontally { -it / 6 })
+            if (animationsEnabled) {
+                fadeIn(tween(250)) togetherWith fadeOut(tween(200))
+            } else {
+                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+            }
         },
         label = "toolsPage"
     ) { currentPage ->
         if (currentPage == null) {
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp).padding(bottom = 140.dp)
+                    .padding(horizontal = 20.dp).padding(bottom = 184.dp)
             ) {
                 HandHeading("Tools", Modifier.padding(top = 20.dp), size = 32)
-                Text("Clean up and manage your files", color = TcMuted, fontSize = 14.sp)
+                Text("Free up space and manage your files", color = TcMuted, fontSize = 14.sp)
                 Spacer(Modifier.height(16.dp))
                 // Dark storage analyzer card
                 Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk)
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(TcDarkCard)
                         .pressScaleClick(onClick = { openTool("Storage analyzer") }).padding(20.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -461,7 +465,7 @@ fun ToolsScreen(
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Storage analyzer", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                            Text("See what's taking up space", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+                            Text("See what's using space", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
                         }
                         Box(
                             Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.14f)),
@@ -506,18 +510,12 @@ fun ToolsScreen(
                 ToolCard(cleanUpRows, ::openTool)
                 SectionLabel("Files")
                 ToolCard(fileRows, ::openTool)
-                SectionLabel("Preferences")
-                ToolCard(
-                    listOf(
-                        ToolRow("Settings", "File visibility and deletion preferences", Icons.Default.Settings, "Settings")
-                    ), ::openTool
-                )
                 if (status != null) {
-                    Text(status!!, color = Color(0xFF267A45), fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                    Text(status!!, color = TcGreen, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
                 }
             }
         } else {
-            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
                 Row(
                     Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -692,7 +690,7 @@ fun ToolsScreen(
                     "Apps" -> InstalledAppsPage()
                 }
                 if (status != null && !busy) {
-                    Text(status!!, color = Color(0xFF267A45), fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
+                    Text(status!!, color = TcGreen, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                 }
             }
         }
@@ -706,11 +704,11 @@ private fun ToolCard(rows: List<ToolRow>, onClick: (String) -> Unit) {
             rows.forEachIndexed { index, item ->
                 Box(Modifier.pressScaleClick(onClick = { onClick(item.action) })) {
                     ToolRowContent(item.icon, item.title, item.subtitle) {
-                        Icon(Icons.Default.ChevronRight, null, tint = Color(0xFFC4C9D4))
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted.copy(alpha = 0.55f))
                     }
                 }
                 if (index != rows.lastIndex) {
-                    HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                    HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                 }
             }
         }
@@ -769,6 +767,7 @@ private fun EntryList(
     }
     pendingDelete?.let { entry ->
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { pendingDelete = null },
             title = { Text("Move to Recycle bin?") },
             text = { Text("\"${entry.name}\" (${tcFormatSize(entry.size)}) will be kept in the Recycle bin for 30 days.") },
@@ -825,7 +824,7 @@ private fun DuplicatesPage(
                     )
                     Spacer(Modifier.width(10.dp))
                     Box(
-                        Modifier.size(30.dp).clip(CircleShape).background(Color.White),
+                        Modifier.size(30.dp).clip(CircleShape).background(TcCard),
                         contentAlignment = Alignment.Center
                     ) { Icon(Icons.Default.Delete, null, tint = TcInk, modifier = Modifier.size(17.dp)) }
                 }
@@ -877,6 +876,7 @@ private fun DuplicatesPage(
     }
     if (confirmAll) {
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { confirmAll = false },
             title = { Text("Remove extra copies?") },
             text = {
@@ -892,6 +892,7 @@ private fun DuplicatesPage(
     }
     confirmGroup?.let { group ->
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { confirmGroup = null },
             title = { Text("Keep one copy?") },
             text = { Text("${group.size - 1} extra copies will move to the Recycle bin. The first copy is kept.") },
@@ -913,25 +914,25 @@ private fun StorageAnalyzerPage(
     onChooseFolder: () -> Unit
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk).padding(20.dp)
-        ) {
-            Text("Phone storage", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
+        WhiteCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+            Text("Phone storage", color = TcMuted, fontSize = 13.sp)
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
                     "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used",
-                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp,
+                    color = TcInk, fontWeight = FontWeight.Bold, fontSize = 19.sp,
                     modifier = Modifier.weight(1f)
                 )
-                Text("${storage.percent}%", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                Text("${storage.percent}%", color = TcInk, fontWeight = FontWeight.Bold, fontSize = 19.sp)
             }
             Spacer(Modifier.height(10.dp))
             LinearProgressIndicator(
                 progress = { storage.percent / 100f },
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                color = Color.White, trackColor = Color.White.copy(alpha = 0.25f)
+                color = TcInk, trackColor = TcSegmentTrack
             )
+        }
         }
         if (rootUri == null) {
             EmptyState(
@@ -957,6 +958,44 @@ private fun StorageAnalyzerPage(
                 val byKind = entries.groupBy { fileKindOf(it.name, false) }
                     .mapValues { group -> group.value.sumOf { it.size } }
                     .toList().sortedByDescending { it.second }
+                if (folderBytes > 0 && byKind.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        Modifier.fillMaxWidth().height(14.dp).clip(CircleShape)
+                            .background(TcSegmentTrack)
+                    ) {
+                        byKind.forEach { (kind, bytes) ->
+                            if (bytes > 0) {
+                                Box(
+                                    Modifier.fillMaxHeight()
+                                        .weight(bytes.toFloat() / folderBytes.toFloat())
+                                        .background(fileKindColor(kind))
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    byKind.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                            pair.forEach { (kind, bytes) ->
+                                Row(
+                                    Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        Modifier.size(9.dp).clip(CircleShape)
+                                            .background(fileKindColor(kind))
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                    Text(kind.label, fontSize = 12.sp, maxLines = 1)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(tcFormatSize(bytes), color = TcMuted, fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
                 byKind.forEach { (kind, bytes) ->
                     Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -968,7 +1007,7 @@ private fun StorageAnalyzerPage(
                         LinearProgressIndicator(
                             progress = { if (folderBytes > 0) bytes.toFloat() / folderBytes.toFloat() else 0f },
                             modifier = Modifier.fillMaxWidth().padding(top = 5.dp).height(6.dp).clip(CircleShape),
-                            color = fileKindColor(kind), trackColor = Color(0xFFF0F2F6)
+                            color = fileKindColor(kind), trackColor = TcSegmentTrack
                         )
                     }
                 }
@@ -1004,7 +1043,7 @@ private fun StorageAnalyzerPage(
                                 if (max > 0) bytes.toFloat() / max.toFloat() else 0f
                             },
                             modifier = Modifier.fillMaxWidth().padding(top = 5.dp).height(6.dp).clip(CircleShape),
-                            color = TcBlue, trackColor = Color(0xFFF0F2F6)
+                            color = TcBlue, trackColor = TcSegmentTrack
                         )
                     }
                 }
@@ -1049,23 +1088,23 @@ private fun SettingsPage(
                     "Show hidden files in browser", "Files and folders starting with a dot",
                     showHiddenInBrowser, onShowHiddenInBrowser
                 )
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 SettingToggle(
                     "Include hidden files in storage analysis",
                     "Include dot-files when calculating folder usage",
                     includeHiddenStorage, onIncludeHiddenStorage
                 )
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 SettingToggle(
                     "Show full file paths", "Display the folder path under scan results",
                     showFullPaths, onShowFullPaths
                 )
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 SettingToggle(
                     "Confirm before deleting", "Ask before moving files to the Recycle bin",
                     confirmBeforeDeleting, onConfirmBeforeDeleting
                 )
-                HorizontalDivider(color = Color(0xFFF0F2F6))
+                HorizontalDivider(color = TcDivider)
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1240,10 +1279,11 @@ private fun RecycleBinPage(
         }
     }
     if (message != null) {
-        Text(message!!, color = Color(0xFF267A45), fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+        Text(message!!, color = TcGreen, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
     }
     pendingDelete?.let { item ->
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { pendingDelete = null },
             title = { Text("Delete permanently?") },
             text = { Text("\"${item.originalName}\" will be removed forever. This cannot be undone.") },
@@ -1278,8 +1318,8 @@ private fun InstalledAppsPage() {
                 .map { info ->
                     val pkg = info.activityInfo.packageName
                     val version = try {
-                        context.packageManager.getPackageInfo(pkg, 0).versionName ?: "—"
-                    } catch (_: Exception) { "—" }
+                        context.packageManager.getPackageInfo(pkg, 0).versionName ?: "-"
+                    } catch (_: Exception) { "-" }
                     val sourceDir = info.activityInfo.applicationInfo.sourceDir.orEmpty()
                     InstalledApp(
                         name = info.loadLabel(context.packageManager).toString(),
@@ -1373,7 +1413,7 @@ private fun AppIcon(packageName: String) {
         Image(bmp, null, modifier = Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)))
     } else {
         Box(
-            Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFFF0F2F6)),
+            Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(TcSegmentTrack),
             contentAlignment = Alignment.Center
         ) { Icon(Icons.Default.Android, null, tint = TcBlue) }
     }

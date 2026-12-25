@@ -3,6 +3,8 @@ package app.telecloud.cloud
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -23,6 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -52,12 +55,12 @@ fun CloudSkeletonRows() {
         repeat(5) {
             WhiteCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xFFE6EAF1)))
+                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).tcShimmer())
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Box(Modifier.width(170.dp).height(14.dp).clip(CircleShape).background(Color(0xFFE6EAF1)))
+                        Box(Modifier.width(170.dp).height(14.dp).clip(CircleShape).tcShimmer())
                         Spacer(Modifier.height(8.dp))
-                        Box(Modifier.width(100.dp).height(11.dp).clip(CircleShape).background(Color(0xFFEEF1F6)))
+                        Box(Modifier.width(100.dp).height(11.dp).clip(CircleShape).tcShimmer())
                     }
                 }
             }
@@ -68,6 +71,7 @@ fun CloudSkeletonRows() {
 @Composable
 fun ResponsibilityDialog(onDismiss: () -> Unit) {
     AlertDialog(
+        shape = RoundedCornerShape(28.dp), containerColor = TcCard,
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Default.Shield, null, tint = TcInk, modifier = Modifier.size(40.dp)) },
         title = { Text("Your Telegram account, your responsibility") },
@@ -108,7 +112,7 @@ fun CloudOverviewScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp).padding(bottom = 140.dp)
+            .padding(horizontal = 20.dp).padding(bottom = 184.dp)
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
@@ -121,7 +125,7 @@ fun CloudOverviewScreen(
         }
         Spacer(Modifier.height(10.dp))
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(TcInk).padding(20.dp)
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(TcDarkCard).padding(20.dp)
         ) {
             Text("In your Telegram cloud", color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
             Spacer(Modifier.height(4.dp))
@@ -159,7 +163,7 @@ fun CloudOverviewScreen(
                 if (knownBytes > 0) {
                     Row(
                         Modifier.fillMaxWidth().height(14.dp).clip(CircleShape)
-                            .background(Color(0xFFF0F2F6))
+                            .background(TcSegmentTrack)
                     ) {
                         kindOrder.forEach { kind ->
                             val bytes = byKind[kind]?.second ?: 0L
@@ -265,8 +269,8 @@ fun CloudOverviewScreen(
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    StructureTile("Uploaded this week", "—", Modifier.weight(1f))
-                    StructureTile("Uploaded this month", "—", Modifier.weight(1f))
+                    StructureTile("Uploaded this week", "-", Modifier.weight(1f))
+                    StructureTile("Uploaded this month", "-", Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
@@ -287,7 +291,7 @@ fun CloudOverviewScreen(
                 LinearProgressIndicator(
                     progress = { storage.percent / 100f },
                     modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                    color = TcInk, trackColor = Color(0xFFF0F2F6)
+                    color = TcInk, trackColor = TcSegmentTrack
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -373,7 +377,7 @@ fun CloudGalleryScreen(
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -405,7 +409,7 @@ fun CloudGalleryScreen(
                     val position = media.indexOf(file)
                     Box(
                         Modifier.aspectRatio(1f).clip(RoundedCornerShape(20.dp))
-                            .background(Color(0xFFD8DEE9))
+                            .background(TcSkeleton)
                             .pressScaleClick(onClick = { viewerIndex = position }),
                         contentAlignment = Alignment.Center
                     ) {
@@ -438,8 +442,14 @@ private fun CloudThumb(file: TelegramCloudFile) {
         }
     }
     val bmp = bitmap
+    val thumbAlpha by animateFloatAsState(
+        if (bmp != null) 1f else 0f, tween(250), label = "cloudThumbFade"
+    )
     if (bmp != null) {
-        Image(bmp, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        Image(
+            bmp, null, contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = thumbAlpha }
+        )
     } else {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(12.dp)) {
             Icon(
@@ -542,6 +552,7 @@ private fun CloudPhotoViewer(
 
     if (shareLinkDialog) {
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { shareLinkDialog = false },
             title = { Text("Share links are not available yet") },
             text = {
@@ -555,6 +566,7 @@ private fun CloudPhotoViewer(
     }
     if (confirmDelete) {
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { confirmDelete = false },
             title = { Text("Delete from Telegram?") },
             text = { Text("\"${file.name}\" will be deleted from your Telegram cloud.") },
@@ -606,7 +618,7 @@ fun CloudSearchScreen(
     }
     val folderResults = folderNames.filter { query.isNotBlank() && it.contains(query, true) }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(12.dp))
@@ -622,7 +634,7 @@ fun CloudSearchScreen(
                 },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
                     focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
                 )
             )

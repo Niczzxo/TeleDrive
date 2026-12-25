@@ -60,9 +60,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 /**
- * Google Photos-style image auto-sync to the user's own Telegram
- * Saved Messages. New images are uploaded as original documents via the
- * existing TDLib path; nothing is uploaded twice thanks to a stored set of
+ * Google Photos-style image auto-sync to the user's own Telegram account.
+ * Target is the TeleCloud All Backup room once TelegramStorage setup has
+ * run; before that it honestly falls back to Saved Messages (status text
+ * says so). Setup is never triggered from the background worker, so no
+ * groups appear without the user asking. New images are uploaded as
+ * original documents; nothing is uploaded twice thanks to a stored set of
  * MediaStore ids plus SHA-256 content hashes.
  */
 class AutoSyncStore(context: Context) {
@@ -256,6 +259,10 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         var uploaded = 0
         var failed = 0
         var skippedDuplicates = 0
+        // All Backup when storage setup has run, Saved Messages otherwise.
+        val storage = TelegramStorage.get(applicationContext)
+        val useAllBackup = storage.isSetUp()
+        val targetLabel = if (useAllBackup) "All Backup" else "Saved Messages"
 
         pending.forEachIndexed { index, image ->
             if (store.paused || !store.enabled) return@forEachIndexed
@@ -273,12 +280,28 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         skippedDuplicates++
                     } else {
                         val ok = suspendCancellableCoroutine<Boolean> { continuation ->
-                            manager.uploadFiles(
-                                listOf(file.absolutePath to image.name),
-                                toSavedMessages = true
-                            ) { uploadedNames, _ ->
-                                if (continuation.isActive) {
-                                    continuation.resume(uploadedNames.isNotEmpty())
+                            if (useAllBackup) {
+                                // Same contract as the Saved Messages path:
+                                // success once Telegram accepts the message,
+                                // TDLib finishes the upload in background,
+                                // temp copy deleted on upload completion.
+                                storage.uploadToAllBackup(
+                                    listOf(UploadItem(file.absolutePath, image.name)),
+                                    deleteSourcesAfterUpload = true,
+                                    waitForUploadComplete = false
+                                ) { uploadedFiles, _ ->
+                                    if (continuation.isActive) {
+                                        continuation.resume(uploadedFiles.isNotEmpty())
+                                    }
+                                }
+                            } else {
+                                manager.uploadFiles(
+                                    listOf(file.absolutePath to image.name),
+                                    toSavedMessages = true
+                                ) { uploadedNames, _ ->
+                                    if (continuation.isActive) {
+                                        continuation.resume(uploadedNames.isNotEmpty())
+                                    }
                                 }
                             }
                         }
@@ -300,11 +323,13 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         store.lastSyncMs = System.currentTimeMillis()
         store.failedCount = failed
         store.lastStatus = when {
-            failed > 0 -> "Synced $uploaded, $failed failed — will retry"
-            skippedDuplicates > 0 -> "Synced $uploaded photos ($skippedDuplicates duplicates skipped)"
-            else -> "Synced $uploaded photos"
+            failed > 0 -> "Synced $uploaded to $targetLabel, $failed failed, will retry"
+            skippedDuplicates > 0 ->
+                "Synced $uploaded photos to $targetLabel ($skippedDuplicates duplicates skipped)"
+            useAllBackup -> "Synced $uploaded photos to All Backup"
+            else -> "Synced $uploaded photos to Saved Messages (All Backup not set up yet)"
         }
-        notifyFinished(uploaded, failed)
+        notifyFinished(uploaded, failed, targetLabel)
         // More may be waiting beyond this batch.
         if (pending.size >= 50 && failed == 0) AutoSyncScheduler.syncNow(applicationContext, force = false)
         return if (failed > 0 && runAttemptCount < 3) Result.retry() else Result.success()
@@ -384,11 +409,11 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         } catch (_: SecurityException) { }
     }
 
-    private fun notifyFinished(uploaded: Int, failed: Int) {
+    private fun notifyFinished(uploaded: Int, failed: Int, targetLabel: String) {
         if (!notificationsAllowed()) return
         ensureChannel()
         val text = if (failed > 0) "Synced $uploaded photos, $failed failed"
-        else "Synced $uploaded photos to Saved Messages"
+        else "Synced $uploaded photos to $targetLabel"
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle("Photo auto-sync")
@@ -461,7 +486,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
         Column(Modifier.padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(54.dp).clip(CircleShape).background(Color(0xFFF0F2F6)),
+                    Modifier.size(54.dp).clip(CircleShape).background(TcSegmentTrack),
                     contentAlignment = Alignment.Center
                 ) { Icon(Icons.Default.CloudUpload, null, tint = TcInk, modifier = Modifier.size(27.dp)) }
                 Spacer(Modifier.width(14.dp))
@@ -498,7 +523,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 if (!telegramConnected) {
                     Row(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFFE2EBFF))
+                            .background(TcBlue.copy(alpha = 0.16f))
                             .pressScaleClick(onClick = onConnectTelegram).padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {

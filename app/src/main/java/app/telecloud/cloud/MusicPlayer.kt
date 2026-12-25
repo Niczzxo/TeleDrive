@@ -17,6 +17,8 @@ import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -96,13 +100,13 @@ class MusicController(private val appContext: Context) {
                 setOnPreparedListener {
                     durationMs = it.duration.toLong().coerceAtLeast(song.durationMs)
                     if (speed != 1f) runCatching { it.playbackParams = it.playbackParams.setSpeed(speed) }
-                    it.start(); isPlaying = true
+                    it.start(); this@MusicController.isPlaying = true
                 }
                 setOnCompletionListener {
                     if (repeat) { it.seekTo(0); it.start() } else next()
                 }
                 setOnErrorListener { _, _, _ ->
-                    error = "Could not play this track."; isPlaying = false; true
+                    error = "Could not play this track."; this@MusicController.isPlaying = false; true
                 }
                 prepareAsync()
             }
@@ -142,7 +146,7 @@ class MusicController(private val appContext: Context) {
 
     fun seekBy(deltaMs: Long) = seekTo(positionMs + deltaMs)
 
-    fun setSpeed(value: Float) {
+    fun applySpeed(value: Float) {
         speed = value
         player?.let { p -> runCatching { p.playbackParams = p.playbackParams.setSpeed(value) } }
     }
@@ -243,14 +247,19 @@ fun AlbumArt(albumId: Long, size: Int, corner: Int = 12) {
         }
     }
     val bmp = bitmap
+    val artAlpha by animateFloatAsState(
+        if (bmp != null) 1f else 0f, tween(250), label = "artFade"
+    )
     if (bmp != null) {
         Image(
             bmp, null, contentScale = ContentScale.Crop,
             modifier = Modifier.size(size.dp).clip(RoundedCornerShape(corner.dp))
+                .graphicsLayer { alpha = artAlpha }
         )
     } else {
         Box(
-            Modifier.size(size.dp).clip(RoundedCornerShape(corner.dp)).background(Color(0xFF1B2A6B)),
+            Modifier.size(size.dp).clip(RoundedCornerShape(corner.dp))
+                .background(Brush.verticalGradient(listOf(TcBlue, TcMiniPlayer))),
             contentAlignment = Alignment.Center
         ) {
             Icon(Icons.Default.MusicNote, null, tint = Color.White, modifier = Modifier.size((size / 2).dp))
@@ -283,6 +292,41 @@ private class MusicPrefs(context: Context) {
         val obj = JSONObject()
         map.forEach { (name, ids) -> obj.put(name, JSONArray(ids)) }
         prefs.edit().putString("playlists", obj.toString()).apply()
+    }
+}
+
+/** Reference music tabs: active "Songs" is plain bold underlined text,
+ *  other active tabs are grey-filled pills; inactive are white pills. */
+@Composable
+private fun MusicChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    if (label == "Songs" && selected) {
+        Column(
+            Modifier.pressScaleClick(onClick = onClick)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(label, color = TcInk, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Box(
+                Modifier.width(34.dp).height(3.dp).clip(CircleShape).background(TcInk)
+            )
+        }
+    } else {
+        Box(
+            Modifier.clip(CircleShape)
+                .background(if (selected) Color(0xFFE1E6EA) else TcCard)
+                .then(
+                    if (selected) Modifier
+                    else Modifier.border(1.dp, TcDivider, CircleShape)
+                )
+                .pressScaleClick(onClick = onClick)
+                .padding(horizontal = 18.dp, vertical = 10.dp)
+        ) {
+            Text(
+                label, color = TcInk, fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold
+            )
+        }
     }
 }
 
@@ -368,7 +412,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
                     focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
                 )
             )
@@ -378,7 +422,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             listOf("Songs", "Albums", "Artists", "Folders", "Playlists").forEach { label ->
-                PillChip(label, chip == label) { chip = label; groupKey = null }
+                MusicChip(label, chip == label) { chip = label; groupKey = null }
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -540,6 +584,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     playlistTarget?.let { song ->
         var newName by remember { mutableStateOf("") }
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { playlistTarget = null },
             title = { Text("Add to playlist") },
             text = {
@@ -583,11 +628,11 @@ fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifi
         while (true) { controller.refreshPosition(); delay(500) }
     }
     Row(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color(0xFF141B3D))
-            .pressScaleClick(onClick = onOpen).padding(12.dp),
+        modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(TcMiniPlayer)
+            .pressScaleClick(onClick = onOpen).padding(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        AlbumArt(song.albumId, 52)
+        AlbumArt(song.albumId, 44, corner = 10)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(song.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -615,14 +660,28 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     var showSpeed by remember { mutableStateOf(false) }
     var showSleep by remember { mutableStateOf(false) }
     var showAddPlaylist by remember { mutableStateOf(false) }
+    var showEqualizer by remember { mutableStateOf(false) }
+    var showAudioMore by remember { mutableStateOf(false) }
+    var playerSettings by remember { mutableStateOf(PlayerSettingsState()) }
+    var equalizerState by remember { mutableStateOf(EqualizerState()) }
+    val equalizerController = remember { EqualizerController() }
+    fun applyPlayerSettings(next: PlayerSettingsState) {
+        playerSettings = next
+        controller.applySpeed(next.speed)
+        controller.setSleepTimer(sleepTimerMinutes(next.sleepTimerLabel))
+    }
     val song = controller.current
+    LaunchedEffect(controller.index, controller.isPlaying) {
+        val session = controller.audioSessionId()
+        if (session != 0) equalizerController.bind(session, equalizerState)
+    }
 
     LaunchedEffect(controller.isPlaying, controller.index) {
         while (true) { controller.refreshPosition(); delay(400) }
     }
 
     Column(
-        Modifier.fillMaxSize().background(Color(0xFF0B1026))
+        Modifier.fillMaxSize().background(TcNowPlaying)
             .padding(horizontal = 24.dp).padding(top = 18.dp, bottom = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -632,27 +691,29 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             }
             Text("Now playing", color = Color.White, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.weight(1f))
-            if (controller.queue.isNotEmpty()) {
-                Text(
-                    "${controller.index + 1} of ${controller.queue.size}",
-                    color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp
-                )
-            }
         }
         if (song == null) {
             Spacer(Modifier.height(80.dp))
             Text("Nothing is playing yet.", color = Color.White.copy(alpha = 0.7f))
             return@Column
         }
-        Spacer(Modifier.height(28.dp))
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AlbumArt(song.albumId, 300, corner = 28)
+        Spacer(Modifier.height(24.dp))
+        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val artSize = minOf(maxWidth.value.toInt(), 340)
+            AlbumArt(song.albumId, artSize, corner = 24)
         }
-        Spacer(Modifier.height(30.dp))
+        Spacer(Modifier.height(26.dp))
         Text(song.title, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 2)
         Spacer(Modifier.height(6.dp))
         Text(song.artist, color = Color.White.copy(alpha = 0.65f), fontSize = 15.sp, maxLines = 1)
-        Spacer(Modifier.height(14.dp))
+        if (controller.queue.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "${controller.index + 1} of ${controller.queue.size}",
+                color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp
+            )
+        }
+        Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
                 favourites = if (song.id in favourites) favourites - song.id else favourites + song.id
@@ -704,14 +765,14 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 Icon(Icons.Default.Replay10, "Back 10 seconds", tint = Color.White, modifier = Modifier.size(30.dp))
             }
             Box(
-                Modifier.size(72.dp).clip(CircleShape).background(TcBlue)
+                Modifier.size(64.dp).clip(CircleShape).background(TcPauseBlue)
                     .pressScaleClick(onClick = { controller.toggle() }),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     if (controller.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                     if (controller.isPlaying) "Pause" else "Play",
-                    tint = Color.White, modifier = Modifier.size(36.dp)
+                    tint = Color.White, modifier = Modifier.size(32.dp)
                 )
             }
             IconButton(onClick = { controller.seekBy(10_000) }) {
@@ -732,18 +793,9 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             TextButton(onClick = { showSpeed = true }) {
                 Text("${controller.speed}×", color = Color.White, fontWeight = FontWeight.Bold)
             }
-            IconButton(onClick = {
-                try {
-                    val intent = Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
-                        putExtra(AudioEffect.EXTRA_AUDIO_SESSION, controller.audioSessionId())
-                        putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-                        putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
-                    }
-                    context.startActivity(intent)
-                } catch (_: Exception) {
-                    Toast.makeText(context, "No system equalizer is available on this device.", Toast.LENGTH_SHORT).show()
-                }
-            }) { Icon(Icons.Default.GraphicEq, "Equalizer", tint = Color.White) }
+            IconButton(onClick = { showEqualizer = true }) {
+                Icon(Icons.Default.GraphicEq, "Equalizer", tint = Color.White)
+            }
             IconButton(onClick = { showSleep = true }) {
                 Icon(
                     Icons.Default.Bedtime, "Sleep timer",
@@ -762,6 +814,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                     DropdownMenuItem(text = { Text("Add to playlist") }, onClick = { menu = false; showAddPlaylist = true })
                     DropdownMenuItem(text = { Text("Sleep timer") }, onClick = { menu = false; showSleep = true })
                     DropdownMenuItem(text = { Text("Playback speed") }, onClick = { menu = false; showSpeed = true })
+                    DropdownMenuItem(text = { Text("More options") }, onClick = { menu = false; showAudioMore = true })
                 }
             }
         }
@@ -769,6 +822,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
 
     if (showQueue) {
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { showQueue = false },
             title = { Text("Queue (${controller.queue.size})") },
             text = {
@@ -796,50 +850,55 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         )
     }
     if (showSpeed) {
-        AlertDialog(
-            onDismissRequest = { showSpeed = false },
-            title = { Text("Playback speed") },
-            text = {
-                Column {
-                    listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { value ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { controller.setSpeed(value); showSpeed = false }
-                                .padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("${value}×", modifier = Modifier.weight(1f))
-                            if (controller.speed == value) Icon(Icons.Default.Check, null, tint = TcBlue)
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showSpeed = false }) { Text("Close") } }
+        PlaybackSpeedSheet(
+            state = playerSettings,
+            onStateChange = { applyPlayerSettings(it) },
+            onDismiss = { showSpeed = false },
+            darkTheme = true
         )
     }
     if (showSleep) {
-        AlertDialog(
-            onDismissRequest = { showSleep = false },
-            title = { Text("Sleep timer") },
-            text = {
-                Column {
-                    listOf(0, 5, 10, 15, 30, 45, 60).forEach { minutes ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { controller.setSleepTimer(minutes); showSleep = false }
-                                .padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(if (minutes == 0) "Off" else "$minutes minutes", modifier = Modifier.weight(1f))
-                            if (controller.sleepMinutes == minutes) Icon(Icons.Default.Check, null, tint = TcBlue)
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showSleep = false }) { Text("Close") } }
+        SleepTimerSheet(
+            state = playerSettings,
+            onStateChange = { applyPlayerSettings(it) },
+            onDismiss = { showSleep = false },
+            isVideo = false,
+            darkTheme = true
+        )
+    }
+    if (showEqualizer) {
+        EqualizerSheet(
+            state = equalizerState,
+            onStateChange = { equalizerState = it },
+            onDismiss = { showEqualizer = false },
+            audioSessionId = controller.audioSessionId(),
+            effectController = equalizerController,
+            darkTheme = true
+        )
+    }
+    if (showAudioMore) {
+        AudioPlayerMoreSheet(
+            state = playerSettings,
+            onStateChange = { applyPlayerSettings(it) },
+            onDismiss = { showAudioMore = false },
+            currentPositionMs = controller.positionMs,
+            fileInfo = PlayerFileInfo(
+                name = song?.title.orEmpty(),
+                durationText = song?.let { formatDuration(it.durationMs) }.orEmpty(),
+                location = song?.folder.orEmpty(),
+                audioText = song?.artist.orEmpty()
+            ),
+            equalizerState = equalizerState,
+            onEqualizerStateChange = { equalizerState = it },
+            audioSessionId = controller.audioSessionId(),
+            equalizerController = equalizerController,
+            darkTheme = true
         )
     }
     if (showAddPlaylist && song != null) {
         var newName by remember { mutableStateOf("") }
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { showAddPlaylist = false },
             title = { Text("Add to playlist") },
             text = {

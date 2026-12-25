@@ -10,12 +10,16 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -30,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -50,7 +55,17 @@ import org.json.JSONArray
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-data class MediaItem(val id: Long, val uri: Uri, val isVideo: Boolean, val bucket: String, val dateAdded: Long)
+data class MediaItem(val id: Long, val uri: Uri, val isVideo: Boolean, val bucket: String, val dateAdded: Long, val name: String = "", val sizeBytes: Long = -1L)
+
+
+internal fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var value = bytes / 1024.0
+    var unit = units[0]
+    for (u in units) { unit = u; if (value < 1024) break; value /= 1024 }
+    return String.format(java.util.Locale.US, "%.1f %s", value, unit)
+}
 
 private fun imagesPermission(): String =
     if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
@@ -69,14 +84,18 @@ private fun queryMedia(context: Context, images: Boolean, limit: Int): List<Medi
     val idCol = if (images) MediaStore.Images.Media._ID else MediaStore.Video.Media._ID
     val bucketCol = if (images) MediaStore.Images.Media.BUCKET_DISPLAY_NAME else MediaStore.Video.Media.BUCKET_DISPLAY_NAME
     val dateCol = if (images) MediaStore.Images.Media.DATE_ADDED else MediaStore.Video.Media.DATE_ADDED
+    val nameCol = if (images) MediaStore.Images.Media.DISPLAY_NAME else MediaStore.Video.Media.DISPLAY_NAME
+    val sizeCol = if (images) MediaStore.Images.Media.SIZE else MediaStore.Video.Media.SIZE
     val result = mutableListOf<MediaItem>()
     try {
         context.contentResolver.query(
-            collection, arrayOf(idCol, bucketCol, dateCol), null, null, "$dateCol DESC"
+            collection, arrayOf(idCol, bucketCol, dateCol, nameCol, sizeCol), null, null, "$dateCol DESC"
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(idCol)
             val bucketIdx = cursor.getColumnIndex(bucketCol)
             val dateIdx = cursor.getColumnIndex(dateCol)
+            val nameIdx = cursor.getColumnIndex(nameCol)
+            val sizeIdx = cursor.getColumnIndex(sizeCol)
             while (cursor.moveToNext() && result.size < limit) {
                 val id = cursor.getLong(idIdx)
                 result.add(
@@ -85,7 +104,9 @@ private fun queryMedia(context: Context, images: Boolean, limit: Int): List<Medi
                         uri = ContentUris.withAppendedId(collection, id),
                         isVideo = !images,
                         bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx).orEmpty() else "",
-                        dateAdded = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                        dateAdded = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L,
+                        name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else "",
+                        sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
                     )
                 )
             }
@@ -121,12 +142,18 @@ fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14)
         value = withContext(Dispatchers.IO) { loadThumbnailBitmap(context, item.uri, 320) }
     }
     Box(
-        modifier.clip(RoundedCornerShape(corner.dp)).background(Color(0xFFD8DEE9)),
+        modifier.clip(RoundedCornerShape(corner.dp)).background(TcSkeleton),
         contentAlignment = Alignment.Center
     ) {
         val bmp = bitmap
+        val thumbAlpha by animateFloatAsState(
+            if (bmp != null) 1f else 0f, tween(250), label = "thumbFade"
+        )
         if (bmp != null) {
-            Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            Image(
+                bmp.asImageBitmap(), null, contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = thumbAlpha }
+            )
         } else {
             Icon(
                 if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image,
@@ -177,14 +204,88 @@ fun GalleryScreen(onBack: () -> Unit) {
         }
     }
 
+    var playerSettings by remember { mutableStateOf(PlayerSettingsState()) }
+    var equalizerState by remember { mutableStateOf(EqualizerState()) }
+    val uploadScope = rememberCoroutineScope()
+    fun uploadMedia(item: MediaItem) {
+        val manager = TelegramClientHub.get(context)
+        if (!manager.isAuthorized) {
+            Toast.makeText(context, "Connect Telegram first, then upload.", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(context, "Uploading to TeleCloud...", Toast.LENGTH_SHORT).show()
+        uploadScope.launch {
+            val localPath = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = java.io.File(context.cacheDir, "uploads").apply { mkdirs() }
+                    val safeName = item.name.ifBlank { "file-${item.id}" }
+                    val out = java.io.File(dir, safeName)
+                    context.contentResolver.openInputStream(item.uri)?.use { input ->
+                        out.outputStream().use { input.copyTo(it) }
+                    } ?: error("Could not read file")
+                    out.absolutePath
+                }.getOrNull()
+            }
+            if (localPath == null) {
+                Toast.makeText(context, "Could not read this file for upload.", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val storage = TelegramStorage.get(context)
+            storage.ensureStorage { ensured ->
+                if (ensured is StorageResult.Failure) {
+                    Toast.makeText(context, ensured.message, Toast.LENGTH_LONG).show()
+                    return@ensureStorage
+                }
+                storage.uploadAutoSorted(
+                    items = listOf(UploadItem(localPath, item.name.ifBlank { "file-${item.id}" },
+                        context.contentResolver.getType(item.uri).orEmpty())),
+                    deleteSourcesAfterUpload = true,
+                    onComplete = { uploaded, failed ->
+                        val msg = when {
+                            uploaded.isNotEmpty() -> "Uploaded to TeleCloud (original quality)."
+                            failed.isNotEmpty() -> "Upload failed: ${failed.first().second}"
+                            else -> "Upload did not finish."
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                )
+            }
+        }
+    }
     val playing = playingVideo
     if (playing != null) {
-        VideoPlayerScreen(item = playing, onClose = { playingVideo = null })
+        val videos = items.orEmpty().filter { it.isVideo }
+        val videoIndex = videos.indexOfFirst { it.id == playing.id }.coerceAtLeast(0)
+        VideoViewerScreen(
+            item = ViewerMediaItem(playing.uri, playing.name.ifBlank { playing.bucket }, playing.sizeBytes),
+            index = videoIndex,
+            total = videos.size.coerceAtLeast(1),
+            settings = playerSettings,
+            onSettingsChange = { playerSettings = it },
+            equalizerState = equalizerState,
+            onEqualizerStateChange = { equalizerState = it },
+            fileInfo = PlayerFileInfo(
+                name = playing.name.ifBlank { playing.bucket },
+                sizeText = if (playing.sizeBytes > 0) formatBytes(playing.sizeBytes) else "",
+                location = playing.bucket
+            ),
+            onClose = { playingVideo = null },
+            onUpload = { uploadMedia(playing) },
+            onPrevious = if (videoIndex > 0) ({ playingVideo = videos[videoIndex - 1] }) else null,
+            onNext = if (videoIndex < videos.lastIndex) ({ playingVideo = videos[videoIndex + 1] }) else null
+        )
         return
     }
     val viewing = viewingPhoto
     if (viewing != null) {
-        LocalPhotoViewer(item = viewing, onClose = { viewingPhoto = null })
+        val photos = items.orEmpty().filter { !it.isVideo }
+        val photoIndex = photos.indexOfFirst { it.id == viewing.id }.coerceAtLeast(0)
+        PhotoViewerScreen(
+            items = photos.map { ViewerMediaItem(it.uri, it.name.ifBlank { it.bucket }, it.sizeBytes) },
+            initialIndex = photoIndex,
+            onClose = { viewingPhoto = null },
+            onUpload = { viewerItem -> photos.firstOrNull { it.uri == viewerItem.uri }?.let { uploadMedia(it) } }
+        )
         return
     }
 
@@ -207,7 +308,7 @@ fun GalleryScreen(onBack: () -> Unit) {
         .filter { source == "All" || sourceOf(it) == source }
         .let { list -> if (sortNewest) list else list.sortedBy { it.dateAdded } }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(
                 if (selectMode) Icons.Default.Close else Icons.Default.ArrowBack,
@@ -311,7 +412,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                     items(12) {
                         Box(
                             Modifier.aspectRatio(1f).clip(RoundedCornerShape(14.dp))
-                                .background(Color(0xFFD8DEE9))
+                                .background(TcSkeleton)
                         )
                     }
                 }
@@ -708,7 +809,7 @@ fun PeopleScreen(onBack: () -> Unit) {
 
     val current = selected
     if (current != null) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
             Row(Modifier.fillMaxWidth().padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
                 BlackCircleButton(Icons.Default.ArrowBack, "Back to People", { selected = null })
             }
@@ -759,7 +860,7 @@ fun PeopleScreen(onBack: () -> Unit) {
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
@@ -813,7 +914,7 @@ fun PeopleScreen(onBack: () -> Unit) {
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color.White, unfocusedContainerColor = Color.White,
+                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
                     focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
                 )
             )
@@ -930,7 +1031,7 @@ private fun FaceGroupingSettingsScreen(
     var withFaces by remember { mutableIntStateOf(prefs.getInt("last_with_faces", 0)) }
     var confirmClear by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 140.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.size(46.dp).clip(CircleShape).background(TcBlue)
@@ -1001,6 +1102,7 @@ private fun FaceGroupingSettingsScreen(
     }
     if (confirmClear) {
         AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
             onDismissRequest = { confirmClear = false },
             title = { Text("Clear face scan results?") },
             text = { Text("Stored scan counts will be removed. Your photos are not touched.") },
@@ -1031,7 +1133,7 @@ fun StarredScreen(onBack: () -> Unit) {
             }.filter { it.isNotBlank() }
         } catch (_: Exception) { emptyList() }
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 124.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -1050,10 +1152,10 @@ fun StarredScreen(onBack: () -> Unit) {
                 Column {
                     starredFolders.forEachIndexed { index, name ->
                         ToolRowContent(Icons.Default.Folder, name, "Starred cloud folder") {
-                            Icon(Icons.Default.Star, null, tint = Color(0xFFFBBC04))
+                            Icon(Icons.Default.Star, null, tint = TcFolderYellow)
                         }
                         if (index != starredFolders.lastIndex) {
-                            HorizontalDivider(color = Color(0xFFF0F2F6), modifier = Modifier.padding(start = 88.dp))
+                            HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
                         }
                     }
                 }
