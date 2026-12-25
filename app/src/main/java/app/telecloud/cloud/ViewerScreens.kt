@@ -313,9 +313,10 @@ fun PhotoViewerScreen(
                 if (showMore) {
                     ModalBottomSheet(
                         onDismissRequest = { showMore = false },
-                        containerColor = TcCardNow,
+                        containerColor = TcSheetNow,
                         shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
                     ) {
+                        TcWindowBackdropBlur()
                         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                             Text(
                                 currentItem.name, fontSize = 20.sp,
@@ -357,9 +358,10 @@ fun PhotoViewerScreen(
                 }
                 if (showInfo) {
                     AlertDialog(
-                        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+                        shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
                         onDismissRequest = { showInfo = false },
                         title = {
+                            TcWindowBackdropBlur()
                             Text(currentItem.name, fontWeight = FontWeight.Bold, color = TcInkNow)
                         },
                         text = {

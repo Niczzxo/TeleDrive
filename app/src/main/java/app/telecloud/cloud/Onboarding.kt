@@ -384,7 +384,7 @@ private fun MockRow(
                 .tcGlassSurface(
                     RoundedCornerShape(12.dp), small = true,
                     fillColors = if (skeleton) {
-                        listOf(Color(0xFFE3EAF1), Color(0xFFE3EAF1))
+                        listOf(TcSkeletonNow, TcSkeletonNow)
                     } else listOf(tileBg, tileBg),
                     borderColor = Color.White.copy(alpha = 0.42f),
                     shadowScale = if (skeleton) 0f else 1f
@@ -400,12 +400,12 @@ private fun MockRow(
             if (skeleton) {
                 Box(
                     Modifier.width(118.dp).height(13.dp).clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFFE3EAF1))
+                        .background(TcSkeletonNow)
                 )
                 Spacer(Modifier.height(5.dp))
                 Box(
                     Modifier.width(74.dp).height(11.dp).clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFFE3EAF1))
+                        .background(TcSkeletonNow)
                 )
             } else {
                 Text(
@@ -607,7 +607,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
                             Box(
                                 Modifier.padding(start = 47.dp, bottom = 4.dp)
                                     .fillMaxWidth(0.8f).height(4.dp)
-                                    .clip(CircleShape).background(Color(0xFFE0E7EF))
+                                    .clip(CircleShape).background(TcSegmentTrackNow)
                             ) {
                                 Box(
                                     Modifier.fillMaxWidth(activeProgress)
@@ -807,7 +807,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
                             } else 1f
                             if (drawProgress > 0f) {
                                 drawLine(
-                                    color = Color(0xFF93A2B1).copy(alpha = fade),
+                                    color = palette.faint.copy(alpha = fade),
                                     start = centre,
                                     end = Offset(
                                         centre.x + (end.x - centre.x) * drawProgress,
@@ -888,7 +888,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
                                         scaleX = s; scaleY = s
                                         rotationZ = (1f - s) * -30f
                                     }
-                                    .clip(CircleShape).background(TcInk),
+                                    .clip(CircleShape).background(TcSelectedNow),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -939,7 +939,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     .tcGlassSurface(
                         CircleShape,
                         fillColors = listOf(palette.glassSoft, palette.glassSoft),
-                        borderColor = Color(0xFF5A697A).copy(alpha = 0.30f)
+                        borderColor = palette.glassLine
                     )
             )
             Box(
@@ -947,7 +947,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     alpha = pulseAlpha
                     scaleX = pulseScale; scaleY = pulseScale
                 }.border(
-                    2.dp, Color(0xFF12171B).copy(alpha = 0.16f), CircleShape
+                    2.dp, palette.ink.copy(alpha = 0.16f), CircleShape
                 )
             )
             Canvas(Modifier.size(98.dp)) {
@@ -970,7 +970,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     close()
                 }
                 if (fillProgress > 0f) {
-                    drawPath(shield, color = TcInk.copy(alpha = fillProgress))
+                    drawPath(shield, color = palette.ink.copy(alpha = fillProgress))
                 }
                 val measure = PathMeasure().apply { setPath(shield, false) }
                 val segment = Path()
@@ -978,7 +978,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     0f, measure.length * shieldProgress, segment, true
                 )
                 drawPath(
-                    segment, color = TcInk,
+                    segment, color = palette.ink,
                     style = Stroke(
                         width = 2f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round
                     )
@@ -995,7 +995,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                         0f, tickMeasure.length * tickProgress, tickSegment, true
                     )
                     drawPath(
-                        tickSegment, color = Color.White,
+                        tickSegment, color = palette.onInk,
                         style = Stroke(
                             width = 4f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round
                         )

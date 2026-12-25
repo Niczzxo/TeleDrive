@@ -190,7 +190,7 @@ fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14,
     }
     val thumbShape = if (oval) TcOvalShape else RoundedCornerShape(corner.dp)
     Box(
-        modifier.clip(thumbShape).background(TcSkeleton)
+        modifier.clip(thumbShape).background(TcSkeletonNow)
             .border(1.dp, Color.White.copy(alpha = 0.42f), thumbShape),
         contentAlignment = Alignment.Center
     ) {
@@ -561,7 +561,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                     items(12) {
                         Box(
                             Modifier.aspectRatio(1f).clip(RoundedCornerShape(14.dp))
-                                .background(TcSkeleton)
+                                .background(TcSkeletonNow)
                         )
                     }
                 }
@@ -1169,7 +1169,7 @@ private fun WhiteCircleButton(
             .border(1.dp, Color.White.copy(alpha = 0.85f), CircleShape)
             .pressScaleClick(onClick = onClick),
         contentAlignment = Alignment.Center
-    ) { Icon(icon, description, tint = TcInk, modifier = Modifier.size(22.dp)) }
+    ) { Icon(icon, description, tint = TcInkNow, modifier = Modifier.size(22.dp)) }
 }
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -1267,9 +1267,9 @@ private fun PersonDetail(
 
     longPressed?.let { photo ->
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { longPressed = null },
-            title = { Text("This photo", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            title = { TcWindowBackdropBlur(); Text("This photo", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
                 Column {
                     MediaThumb(photo.item, Modifier.fillMaxWidth().height(170.dp), corner = 20)
@@ -1296,8 +1296,9 @@ private fun PersonDetail(
     when (sheet) {
         "more" -> ModalBottomSheet(
             onDismissRequest = { sheet = null },
-            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
         ) {
+            TcWindowBackdropBlur()
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                 Text(name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
                 Text("${photos.size} photos", color = TcMutedNow, fontSize = 14.sp)
@@ -1336,8 +1337,9 @@ private fun PersonDetail(
         }
         "merge" -> ModalBottomSheet(
             onDismissRequest = { sheet = null },
-            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
         ) {
+            TcWindowBackdropBlur()
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                 Text("Merge people", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
                 Text("Select people to merge into $name", color = TcMutedNow, fontSize = 14.sp)
@@ -1404,7 +1406,7 @@ private fun PersonDetail(
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = TcSelectedNow, disabledContainerColor = Color(0xFFCCD4DE)
+                        containerColor = TcSelectedNow, disabledContainerColor = TcSegmentTrackNow
                     )
                 ) {
                     Text(
@@ -1416,8 +1418,9 @@ private fun PersonDetail(
         }
         "cover", "not" -> ModalBottomSheet(
             onDismissRequest = { sheet = null },
-            containerColor = TcCardNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
         ) {
+            TcWindowBackdropBlur()
             val choosingCover = sheet == "cover"
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                 Text(
@@ -1449,9 +1452,9 @@ private fun PersonDetail(
             }
         }
         "rename" -> AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { sheet = null },
-            title = { Text("Rename person", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            title = { TcWindowBackdropBlur(); Text("Rename person", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
                 Column {
                     Text("Give this face group a name.", color = TcMutedNow, fontSize = 14.sp)
@@ -1475,9 +1478,9 @@ private fun PersonDetail(
             }
         )
         "hide" -> AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { sheet = null },
-            title = { Text("Hide this person?", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            title = { TcWindowBackdropBlur(); Text("Hide this person?", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = { Text("They disappear from People. Photos are not deleted.", color = TcMutedNow) },
             confirmButton = {
                 TextButton(onClick = { sheet = null; onHide() }) {
@@ -1544,19 +1547,19 @@ private fun FaceGroupingSettingsScreen(
         }
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(23.dp))
-                .background(Color(0xFFE3EEFB))
+                .background(TcPaleNow)
                 .border(1.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(23.dp))
                 .padding(horizontal = 18.dp, vertical = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Face detection", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = TcInk)
+                    Text("Face detection", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = TcInkNow)
                     Text(
                         "Faces are detected and grouped on this device only. Face data " +
                             "never leaves your phone and is not uploaded to Telegram. " +
                             "Same-person grouping is not ready yet, so entries are " +
                             "organised by you.",
-                        color = Color(0xFF47617E), fontSize = 14.5.sp, lineHeight = 20.sp
+                        color = TcMutedNow, fontSize = 14.5.sp, lineHeight = 20.sp
                     )
                 }
                 Spacer(Modifier.width(12.dp))
@@ -1572,9 +1575,9 @@ private fun FaceGroupingSettingsScreen(
         Column(Modifier.fillMaxWidth().tcGlass(22).padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(48.dp).clip(CircleShape).background(Color(0xFFEEF2F6)),
+                    Modifier.size(48.dp).clip(CircleShape).background(TcSegmentTrackNow),
                     contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.Face, null, tint = TcInk, modifier = Modifier.size(24.dp)) }
+                ) { Icon(Icons.Default.Face, null, tint = TcInkNow, modifier = Modifier.size(24.dp)) }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1619,9 +1622,9 @@ private fun FaceGroupingSettingsScreen(
     }
     if (confirmClear) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { confirmClear = false },
-            title = { Text("Clear face scan results?") },
+            title = { TcWindowBackdropBlur(); Text("Clear face scan results?") },
             text = { Text("People groups are removed. Photos stay untouched.") },
             confirmButton = {
                 TextButton(onClick = {
@@ -1672,7 +1675,7 @@ fun StarredScreen(onBack: () -> Unit) {
                             Icon(Icons.Default.Star, null, tint = TcFolderYellow)
                         }
                         if (index != starredFolders.lastIndex) {
-                            HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
+                            HorizontalDivider(color = TcDividerNow, modifier = Modifier.padding(start = 82.dp))
                         }
                     }
                 }

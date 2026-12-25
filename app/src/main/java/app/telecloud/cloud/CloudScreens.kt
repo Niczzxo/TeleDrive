@@ -71,17 +71,17 @@ fun CloudSkeletonRows() {
 @Composable
 fun ResponsibilityDialog(onDismiss: () -> Unit) {
     AlertDialog(
-        shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Default.Shield, null, tint = TcInk, modifier = Modifier.size(40.dp)) },
+        icon = { Icon(Icons.Default.Shield, null, tint = TcInkNow, modifier = Modifier.size(40.dp)) },
         title = { Text("Your Telegram account, your responsibility") },
         text = { ResponsibilityBullets() },
         confirmButton = {
             Button(
                 onClick = onDismiss, shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = TcInk),
+                colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow),
                 modifier = Modifier.fillMaxWidth().height(52.dp)
-            ) { Text("I understand", color = Color.White, fontWeight = FontWeight.SemiBold) }
+            ) { Text("I understand", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
         }
     )
 }
@@ -119,7 +119,7 @@ fun CloudOverviewScreen(
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 HandHeading("Cloud overview", size = 28)
-                Text("Your TeleCloud groups and topics in Telegram", color = TcMuted, fontSize = 13.sp)
+                Text("Your TeleCloud groups and topics in Telegram", color = TcMutedNow, fontSize = 13.sp)
             }
             BlackCircleButton(Icons.Default.Refresh, "Refresh", onRefresh)
         }
@@ -129,7 +129,7 @@ fun CloudOverviewScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).background(TcCard),
+                    Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).background(TcCardNow),
                     contentAlignment = Alignment.Center
                 ) { Icon(Icons.Default.Cloud, null, tint = TcBlue, modifier = Modifier.size(26.dp)) }
                 Spacer(Modifier.width(12.dp))
@@ -219,18 +219,18 @@ fun CloudOverviewScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(kindLabels[kind] ?: kind.label, fontWeight = FontWeight.Medium)
-                            Text("$count files · $percent%", color = TcMuted, fontSize = 12.sp)
+                            Text("$count files · $percent%", color = TcMutedNow, fontSize = 12.sp)
                         }
-                        Text(tcFormatSize(bytes), color = TcMuted, fontSize = 13.sp)
+                        Text(tcFormatSize(bytes), color = TcMutedNow, fontSize = 13.sp)
                         if (clickable) {
                             Spacer(Modifier.width(6.dp))
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                         }
                     }
                 }
                 Text(
                     "Counts cover files loaded so far. Load older messages in the Cloud tab for a fuller picture.",
-                    color = TcMuted, fontSize = 12.sp
+                    color = TcMutedNow, fontSize = 12.sp
                 )
             }
         }
@@ -239,7 +239,7 @@ fun CloudOverviewScreen(
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 if (state.folders.isEmpty()) {
-                    Text("No linked groups or channels found yet.", color = TcMuted, fontSize = 13.sp)
+                    Text("No linked groups or channels found yet.", color = TcMutedNow, fontSize = 13.sp)
                 } else {
                     state.folders.take(6).forEach { folder ->
                         Row(
@@ -250,13 +250,13 @@ fun CloudOverviewScreen(
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(folder.title, fontWeight = FontWeight.Medium, maxLines = 1)
-                                Text(folder.kind, color = TcMuted, fontSize = 12.sp)
+                                Text(folder.kind, color = TcMutedNow, fontSize = 12.sp)
                             }
                         }
                     }
                     Text(
                         "Folder sizes are counted when a folder is opened in the Cloud tab.",
-                        color = TcMuted, fontSize = 12.sp
+                        color = TcMutedNow, fontSize = 12.sp
                     )
                 }
             }
@@ -267,7 +267,7 @@ fun CloudOverviewScreen(
             Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
                 val largest = files.sortedByDescending { it.size }.take(8)
                 if (largest.isEmpty()) {
-                    Text("No cloud files loaded yet.", color = TcMuted, modifier = Modifier.padding(8.dp))
+                    Text("No cloud files loaded yet.", color = TcMutedNow, modifier = Modifier.padding(8.dp))
                 }
                 largest.forEach { file ->
                     Row(
@@ -278,9 +278,9 @@ fun CloudOverviewScreen(
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(file.name, maxLines = 1, fontWeight = FontWeight.Medium)
-                            Text("Saved Messages", color = TcMuted, fontSize = 12.sp)
+                            Text("Saved Messages", color = TcMutedNow, fontSize = 12.sp)
                         }
-                        Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                        Text(tcFormatSize(file.size), color = TcMutedNow, fontSize = 12.sp)
                     }
                 }
             }
@@ -291,7 +291,7 @@ fun CloudOverviewScreen(
             Column(Modifier.padding(16.dp)) {
                 Text(
                     "Upload activity is not tracked yet, so TeleCloud shows no invented numbers here.",
-                    color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                    color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
                 )
             }
         }
@@ -307,30 +307,30 @@ fun CloudOverviewScreen(
                 LinearProgressIndicator(
                     progress = { storage.percent / 100f },
                     modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                    color = TcInk, trackColor = TcSegmentTrack
+                    color = TcInkNow, trackColor = TcSegmentTrack
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
                     "${tcFormatSize(storage.used)} of ${tcFormatSize(storage.total)} used · " +
                         "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free",
-                    color = TcMuted, fontSize = 13.sp
+                    color = TcMutedNow, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "${files.size} files (${tcFormatSize(knownBytes)}) are loaded from your Telegram cloud.",
-                    color = TcMuted, fontSize = 13.sp
+                    color = TcMutedNow, fontSize = 13.sp
                 )
                 Spacer(Modifier.height(16.dp))
                 Box(
-                    Modifier.fillMaxWidth().height(56.dp).clip(CircleShape).background(TcInk)
+                    Modifier.fillMaxWidth().height(56.dp).clip(CircleShape).background(TcSelectedNow)
                         .pressScaleClick(onClick = onBackUpEntirePhone),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.CloudUpload, null, tint = Color.White)
+                        Icon(Icons.Default.CloudUpload, null, tint = TcSelectedFgNow)
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            "Back up entire phone", color = Color.White,
+                            "Back up entire phone", color = TcSelectedFgNow,
                             fontWeight = FontWeight.SemiBold, fontSize = 16.sp
                         )
                     }
@@ -339,7 +339,7 @@ fun CloudOverviewScreen(
                 Text(
                     "Starts photo auto-sync for existing photos too, in batches. " +
                         "Duplicates are skipped by content hash.",
-                    color = TcMuted, fontSize = 12.sp
+                    color = TcMutedNow, fontSize = 12.sp
                 )
             }
         }
@@ -349,11 +349,13 @@ fun CloudOverviewScreen(
 
 /**
  * Visible TeleCloud storage setup: lists each separate category group
- * (Photos, Videos, Audio, Documents, Others, All Backup), the sector
- * topics inside it, folder topics, and the TeleCloud tab status, with a
- * manual setup / retry button and live progress. Nothing here fakes
- * success: status comes from the persisted layout, failures show
- * Telegram's real reason, and retry reuses groups/topics already made.
+ * (Photos, Videos, Audio, Documents, Others, All Backup) with its one
+ * default topic, folder topics, the legacy extra-topic cleanup result,
+ * and the TeleCloud tab status, with a manual setup / retry button and
+ * live progress. Nothing here fakes success: status comes from the
+ * persisted layout, failures show Telegram's real reason, the tab is
+ * only claimed when setup confirmed all 6 groups inside it, and retry
+ * reuses groups/topics already made.
  */
 @Composable
 fun TeleCloudStorageSetupCard(
@@ -404,13 +406,16 @@ fun TeleCloudStorageSetupCard(
             when (result) {
                 is StorageResult.Success -> {
                     progressFraction = 1f
-                    resultMessage = if (result.value.hasChatFolderTab) {
-                        "Done. Open Telegram: the TeleCloud tab holds your 6 " +
-                            "groups, each with its topics."
-                    } else {
-                        "Groups and topics are ready in Telegram. " +
-                            result.value.chatFolderWarning
-                    }
+                    resultMessage =
+                        if (result.value.hasChatFolderTab &&
+                            result.value.chatFolderWarning.isBlank()
+                        ) {
+                            "Done. Open Telegram: the TeleCloud tab holds your 6 " +
+                                "groups, each with its default topic."
+                        } else {
+                            "Groups and default topics are ready in Telegram. " +
+                                result.value.chatFolderWarning
+                        }
                 }
                 is StorageResult.Failure -> {
                     failureMessage = result.message +
@@ -440,23 +445,24 @@ fun TeleCloudStorageSetupCard(
                     Text(
                         when {
                             !telegramConnected -> "Connect Telegram, then set up your storage groups."
-                            layout.isSetUp && layout.hasSectorTopics ->
-                                "All 6 groups are created in your Telegram, each with its own topics."
+                            layout.isSetUp && layout.hasDefaultTopics ->
+                                "All 6 groups are created in your Telegram, each with " +
+                                    "its one default topic."
                             readyGroups > 0 ->
                                 "$readyGroups of 6 groups created. Setup is not finished yet."
                             else ->
                                 "Not set up yet. One tap creates a separate Photos, Videos, " +
                                     "Audio, Documents, Others and All Backup group in your Telegram, " +
-                                    "with topics inside each group."
+                                    "each with one default topic named for its category."
                         },
-                        color = TcMuted, fontSize = 13.sp, lineHeight = 18.sp
+                        color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp
                     )
                 }
             }
             Spacer(Modifier.height(12.dp))
             groupRows.forEach { (roomKey, title, chatId) ->
-                val sectors = StorageRouting.DEFAULT_SECTORS[roomKey].orEmpty()
-                val readySectors = sectors.filter { layout.sectorTopicId(roomKey, it) != null }
+                val defaultTopic = StorageRouting.defaultSectorFor(roomKey)
+                val defaultReady = layout.defaultTopicId(roomKey) != null
                 Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.Top) {
                     Icon(
                         when (roomKey) {
@@ -474,18 +480,18 @@ fun TeleCloudStorageSetupCard(
                         Text(title, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                         Text(
                             when {
-                                chatId == 0L -> "Group not created yet. Topics: " +
-                                    sectors.joinToString(", ")
-                                readySectors.size == sectors.size ->
-                                    "Group created. Topics: " + sectors.joinToString(", ")
-                                else -> "Group created. Topics ready: " +
-                                    (readySectors.joinToString(", ").ifBlank { "none yet" }) +
-                                    " of " + sectors.joinToString(", ")
+                                chatId == 0L ->
+                                    "Group not created yet. Default topic: $defaultTopic"
+                                defaultReady ->
+                                    "Group created. Default topic: $defaultTopic"
+                                else ->
+                                    "Group created. Default topic not created yet: " +
+                                        defaultTopic
                             },
-                            color = TcMuted, fontSize = 12.sp, lineHeight = 16.sp
+                            color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
                         )
                     }
-                    if (chatId != 0L && readySectors.size == sectors.size) {
+                    if (chatId != 0L && defaultReady) {
                         Icon(Icons.Default.CheckCircle, null, tint = TcGreen, modifier = Modifier.size(20.dp))
                     }
                 }
@@ -493,29 +499,37 @@ fun TeleCloudStorageSetupCard(
             Spacer(Modifier.height(6.dp))
             Text(
                 when {
+                    layout.chatFolderWarning.isNotBlank() ->
+                        "TeleCloud tab: not confirmed. " + layout.chatFolderWarning +
+                            " The groups still work and can be opened from your chat list."
                     layout.hasChatFolderTab ->
                         "TeleCloud tab: created. All 6 groups sit inside it in Telegram."
-                    layout.chatFolderWarning.isNotBlank() ->
-                        "TeleCloud tab: not created. " + layout.chatFolderWarning +
-                            " The groups still work and can be opened from your chat list."
                     else ->
                         "TeleCloud tab: not created yet. Setup puts all 6 groups " +
                             "inside it where Telegram allows."
                 },
-                color = TcMuted, fontSize = 12.sp, lineHeight = 16.sp
+                color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 if (folderTopics.isEmpty()) {
-                    "Folder topics: none yet. Each folder you create becomes its own " +
-                        "topic inside the matching category group."
+                    "Folder topics: none yet. Each folder becomes its own topic " +
+                        "inside its matching group: the category screen it was " +
+                        "created on, or the group matching its first upload."
                 } else {
                     "Folder topics: " + folderTopics.joinToString("; ") { mapping ->
                         mapping.folderName + " (in " + mapping.category.roomTitle + ")"
                     }
                 },
-                color = TcMuted, fontSize = 12.sp, lineHeight = 16.sp
+                color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
             )
+            if (layout.topicCleanupStatus.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    layout.topicCleanupStatus,
+                    color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
+                )
+            }
             if (running) {
                 Spacer(Modifier.height(14.dp))
                 LinearProgressIndicator(
@@ -524,7 +538,7 @@ fun TeleCloudStorageSetupCard(
                     color = TcBlue, trackColor = TcSegmentTrack
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(progressMessage, color = TcMuted, fontSize = 13.sp, lineHeight = 18.sp)
+                Text(progressMessage, color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp)
             }
             if (resultMessage.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
@@ -537,14 +551,14 @@ fun TeleCloudStorageSetupCard(
             Spacer(Modifier.height(14.dp))
             Box(
                 Modifier.fillMaxWidth().height(52.dp).clip(CircleShape)
-                    .background(if (running) TcSegmentTrack else TcInk)
+                    .background(if (running) TcSegmentTrack else TcInkNow)
                     .pressScaleClick(enabled = !running, onClick = { runSetup() }),
                 contentAlignment = Alignment.Center
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         if (failureMessage.isNotBlank()) Icons.Default.Refresh else Icons.Default.CloudUpload,
-                        null, tint = if (running) TcMuted else Color.White,
+                        null, tint = if (running) TcMutedNow else Color.White,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -553,17 +567,172 @@ fun TeleCloudStorageSetupCard(
                             running -> "Setting up TeleCloud storage"
                             !telegramConnected -> "Connect Telegram first"
                             failureMessage.isNotBlank() -> "Retry setup"
-                            layout.isSetUp && layout.hasSectorTopics ->
+                            layout.isSetUp && layout.hasDefaultTopics ->
                                 "Check TeleCloud storage again"
                             readyGroups > 0 -> "Finish TeleCloud storage setup"
                             else -> "Set up TeleCloud storage"
                         },
-                        color = if (running) TcMuted else Color.White,
+                        color = if (running) TcMutedNow else Color.White,
                         fontWeight = FontWeight.SemiBold, fontSize = 15.sp
                     )
                 }
             }
+            if (telegramConnected && layout.isSetUp) {
+                AllBackupCopySection(storage)
+            }
         }
+    }
+}
+
+/**
+ * Simple copy from All Backup into a folder: select a backed-up file,
+ * select a folder, tap Copy. The file is copied into that folder's own
+ * topic and the original stays in All Backup. A folder with no topic
+ * yet gets its topic in the group matching the copied file's type,
+ * unless it was created from a category screen, which wins.
+ */
+@Composable
+private fun AllBackupCopySection(storage: TelegramStorage) {
+    val context = LocalContext.current
+    var files by remember { mutableStateOf<List<TelegramCloudFile>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var selectedMessageId by remember { mutableLongStateOf(0L) }
+    var selectedFolderId by remember { mutableStateOf("") }
+    var copying by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    val folders = remember { CloudFolderStore(context).load() }
+
+    fun loadFiles() {
+        if (loading) return
+        loading = true
+        storage.listAllBackupFiles(limit = 50) { result ->
+            loading = false
+            when (result) {
+                is StorageResult.Success -> {
+                    files = result.value.files
+                    if (files.none { it.messageId == selectedMessageId }) {
+                        selectedMessageId = files.firstOrNull()?.messageId ?: 0L
+                    }
+                    status = if (files.isEmpty()) {
+                        "No files in All Backup yet. Backed-up photos and " +
+                            "videos will appear here."
+                    } else ""
+                }
+                is StorageResult.Failure -> status = result.message
+            }
+        }
+    }
+    LaunchedEffect(Unit) { loadFiles() }
+
+    Spacer(Modifier.height(16.dp))
+    HorizontalDivider(color = TcDivider)
+    Spacer(Modifier.height(14.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Copy from All Backup to a folder",
+                fontWeight = FontWeight.SemiBold, fontSize = 15.sp
+            )
+            Text(
+                "The copy goes into the folder's own topic. The original " +
+                    "stays in All Backup.",
+                color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp
+            )
+        }
+        IconButton(onClick = { loadFiles() }, enabled = !loading) {
+            Icon(Icons.Default.Refresh, "Reload All Backup files", tint = TcBlue)
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    if (loading && files.isEmpty()) {
+        Text("Loading All Backup files", color = TcMutedNow, fontSize = 13.sp)
+    }
+    files.take(20).forEach { file ->
+        Row(
+            Modifier.fillMaxWidth()
+                .pressScaleClick(onClick = { selectedMessageId = file.messageId })
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = selectedMessageId == file.messageId,
+                onClick = { selectedMessageId = file.messageId }
+            )
+            Column(Modifier.weight(1f)) {
+                Text(file.name, maxLines = 1, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(tcFormatSize(file.size), color = TcMutedNow, fontSize = 12.sp)
+            }
+        }
+    }
+    if (files.size > 20) {
+        Text(
+            "Showing the newest 20 of ${files.size} loaded files.",
+            color = TcMutedNow, fontSize = 12.sp
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    if (folders.isEmpty()) {
+        Text(
+            "Create a folder first, then copy files into it here.",
+            color = TcMutedNow, fontSize = 13.sp
+        )
+    } else {
+        Text("Copy into folder", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+        folders.take(20).forEach { folder ->
+            Row(
+                Modifier.fillMaxWidth()
+                    .pressScaleClick(onClick = { selectedFolderId = folder.id })
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = selectedFolderId == folder.id,
+                    onClick = { selectedFolderId = folder.id }
+                )
+                Icon(Icons.Default.Folder, null, tint = TcBlue, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(folder.name, maxLines = 1, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+    if (status.isNotBlank()) {
+        Spacer(Modifier.height(8.dp))
+        Text(status, color = TcMutedNow, fontSize = 12.sp, lineHeight = 16.sp)
+    }
+    Spacer(Modifier.height(12.dp))
+    val selectedFile = files.firstOrNull { it.messageId == selectedMessageId }
+    val selectedFolder = folders.firstOrNull { it.id == selectedFolderId }
+    val canCopy = selectedFile != null && selectedFolder != null && !copying
+    Box(
+        Modifier.fillMaxWidth().height(48.dp).clip(CircleShape)
+            .background(if (canCopy) TcInkNow else TcSegmentTrack)
+            .pressScaleClick(enabled = canCopy, onClick = {
+                if (selectedFile == null || selectedFolder == null) return@pressScaleClick
+                copying = true
+                status = "Copying \"${selectedFile.name}\" into \"${selectedFolder.name}\""
+                storage.copyFromAllBackupToFolder(
+                    messageIds = listOf(selectedFile.messageId),
+                    folderKey = selectedFolder.id,
+                    folderName = selectedFolder.name,
+                    category = TelegramStorage.classify(selectedFile.name, selectedFile.mimeType)
+                ) { result ->
+                    copying = false
+                    status = when (result) {
+                        is StorageResult.Success ->
+                            "Copied \"${selectedFile.name}\" into " +
+                                "\"${selectedFolder.name}\". The original stays " +
+                                "in All Backup."
+                        is StorageResult.Failure -> result.message
+                    }
+                }
+            }),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            if (copying) "Copying" else "Copy to folder",
+            color = if (canCopy) Color.White else TcMutedNow,
+            fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+        )
     }
 }
 
@@ -573,7 +742,7 @@ private fun StructureTile(label: String, value: String, modifier: Modifier = Mod
         modifier.clip(RoundedCornerShape(18.dp)).background(Color(0xFFF4F6FA)).padding(14.dp)
     ) {
         Text(value, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text(label, color = TcMuted, fontSize = 12.sp)
+        Text(label, color = TcMutedNow, fontSize = 12.sp)
     }
 }
 
@@ -619,7 +788,7 @@ fun CloudGalleryScreen(
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 HandHeading("Cloud gallery", size = 28)
-                Text("${media.size} items in Telegram", color = TcMuted, fontSize = 13.sp)
+                Text("${media.size} items in Telegram", color = TcMutedNow, fontSize = 13.sp)
             }
             BlackCircleButton(Icons.Default.Refresh, "Refresh", onRefresh)
         }
@@ -695,8 +864,8 @@ private fun CloudThumb(file: TelegramCloudFile) {
                 tint = fileKindColor(cloudKind(file)), modifier = Modifier.size(42.dp)
             )
             Spacer(Modifier.height(8.dp))
-            Text(file.name, maxLines = 2, fontSize = 12.sp, color = TcMuted)
-            Text(tcFormatSize(file.size), fontSize = 11.sp, color = TcMuted)
+            Text(file.name, maxLines = 2, fontSize = 12.sp, color = TcMutedNow)
+            Text(tcFormatSize(file.size), fontSize = 11.sp, color = TcMutedNow)
         }
     }
 }
@@ -790,7 +959,7 @@ private fun CloudPhotoViewer(
 
     if (shareLinkDialog) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
             onDismissRequest = { shareLinkDialog = false },
             title = { Text("Share links are not available yet") },
             text = {
@@ -804,7 +973,7 @@ private fun CloudPhotoViewer(
     }
     if (confirmDelete) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
             onDismissRequest = { confirmDelete = false },
             title = { Text("Delete from Telegram?") },
             text = { Text("\"${file.name}\" will be deleted from your Telegram cloud.") },
@@ -872,7 +1041,7 @@ fun CloudSearchScreen(
                 },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
+                    focusedContainerColor = TcCardNow, unfocusedContainerColor = TcCardNow,
                     focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
                 )
             )
@@ -899,7 +1068,7 @@ fun CloudSearchScreen(
                 items(folderResults, key = { "folder-$it" }) { name ->
                     WhiteCard(Modifier.fillMaxWidth()) {
                         ToolRowContent(Icons.Default.Folder, name, "Cloud folder") {
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                         }
                     }
                 }
@@ -913,10 +1082,10 @@ fun CloudSearchScreen(
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(file.name, maxLines = 1, fontWeight = FontWeight.Medium)
-                                Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                                Text(tcFormatSize(file.size), color = TcMutedNow, fontSize = 12.sp)
                             }
                             IconButton(onClick = { onDownload(file.fileId) }) {
-                                Icon(Icons.Default.Download, "Download", tint = TcMuted)
+                                Icon(Icons.Default.Download, "Download", tint = TcMutedNow)
                             }
                         }
                     }
@@ -931,12 +1100,12 @@ fun CloudSearchScreen(
 private fun EqualPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
         modifier.height(42.dp).clip(CircleShape)
-            .background(if (selected) TcInk else TcCard)
+            .background(if (selected) TcInkNow else TcCardNow)
             .pressScaleClick(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
-            label, color = if (selected) Color.White else TcInk,
+            label, color = if (selected) Color.White else TcInkNow,
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
         )
     }

@@ -113,7 +113,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Ink = TcInk
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -630,15 +629,30 @@ private fun TeleCloudApp() {
         }
     }
 
+    val systemDark = isSystemInDarkTheme()
+    val palette = tcPalette(systemDark)
     val colorScheme = if (appSettings.dynamicColours && Build.VERSION.SDK_INT >= 31) {
-        androidx.compose.material3.dynamicLightColorScheme(context).copy(
-            scrim = Color.Black.copy(alpha = 0.55f)
+        val dynamic = if (systemDark) {
+            androidx.compose.material3.dynamicDarkColorScheme(context)
+        } else {
+            androidx.compose.material3.dynamicLightColorScheme(context)
+        }
+        dynamic.copy(scrim = Color.Black.copy(alpha = 0.55f))
+    } else if (systemDark) {
+        darkColorScheme(
+            background = Color(0xFF0A111E), surface = Color(0xFF182130),
+            surfaceContainerHigh = Color(0xFF182130),
+            surfaceContainer = Color(0xFF141C2A),
+            primary = palette.ink, onPrimary = palette.onInk,
+            onBackground = palette.ink, onSurface = palette.ink,
+            onSurfaceVariant = palette.muted,
+            secondary = TcBlue, scrim = Color.Black.copy(alpha = 0.55f)
         )
     } else {
         lightColorScheme(
             background = Color(0xFFECF0F3), surface = TcCard,
             surfaceContainerHigh = TcCard, surfaceContainer = TcCard,
-            primary = Ink, onBackground = Ink, onSurface = Ink,
+            primary = TcInk, onBackground = TcInk, onSurface = TcInk,
             secondary = TcBlue, scrim = Color.Black.copy(alpha = 0.55f)
         )
     }
@@ -669,6 +683,7 @@ private fun TeleCloudApp() {
 
     MaterialTheme(
         colorScheme = colorScheme,
+        typography = TcTypography,
         shapes = Shapes(
             extraLarge = RoundedCornerShape(28.dp),
             large = RoundedCornerShape(24.dp),
@@ -677,7 +692,8 @@ private fun TeleCloudApp() {
     ) {
         CompositionLocalProvider(
             LocalTcAnimationsEnabled provides animationsEnabled,
-            LocalTcDarkTheme provides isSystemInDarkTheme()
+            LocalTcDarkTheme provides systemDark,
+            LocalTextStyle provides TextStyle(fontFamily = TcFontFamily)
         ) {
         TeleCloudBackground {
         Box(Modifier.fillMaxSize()) {
@@ -987,13 +1003,13 @@ private fun TeleCloudApp() {
                         ) {
                             Row(
                                 Modifier.fillMaxWidth().clip(CircleShape)
-                                    .background(TcInk)
+                                    .background(TcSelectedNow)
                                     .pressScaleClick(onClick = { uploadDialogHidden = false })
                                     .padding(horizontal = 18.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    Icons.Default.CloudUpload, null, tint = Color.White,
+                                    Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(Modifier.width(10.dp))
@@ -1001,7 +1017,7 @@ private fun TeleCloudApp() {
                                     if (activeUpload.total > 1) {
                                         "Uploading ${activeUpload.index + 1} of ${activeUpload.total}"
                                     } else "Uploading ${activeUpload.fileName}",
-                                    color = Color.White, fontSize = 14.sp,
+                                    color = TcSelectedFgNow, fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -1009,7 +1025,7 @@ private fun TeleCloudApp() {
                                 if (activeUpload.percent in 0..100) {
                                     Text(
                                         "${activeUpload.percent}%",
-                                        color = Color.White, fontSize = 14.sp,
+                                        color = TcSelectedFgNow, fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -1180,11 +1196,11 @@ private fun LocalFilesScreen(
             ) {
                 folderStack.forEachIndexed { index, folder ->
                     if (index > 0) {
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted, modifier = Modifier.size(17.dp))
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow, modifier = Modifier.size(17.dp))
                     }
                     Text(
                         if (index == 0) "Internal Storage" else folder.name ?: "Folder",
-                        color = if (index == folderStack.lastIndex) TcInk else TcMuted,
+                        color = if (index == folderStack.lastIndex) TcInkNow else TcMutedNow,
                         fontWeight = if (index == folderStack.lastIndex) FontWeight.SemiBold else FontWeight.Normal,
                         fontSize = 13.sp,
                         modifier = Modifier.clickable { onNavigate(index) }
@@ -1205,7 +1221,7 @@ private fun LocalFilesScreen(
                 },
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
+                    focusedContainerColor = TcCardNow, unfocusedContainerColor = TcCardNow,
                     focusedBorderColor = Color.Transparent, unfocusedBorderColor = Color.Transparent
                 )
             )
@@ -1222,7 +1238,7 @@ private fun LocalFilesScreen(
                 )
                 TextButton(onClick = { selectedUris = emptySet() }) { Text("Cancel") }
                 Box(
-                    Modifier.height(48.dp).clip(CircleShape).background(TcInk)
+                    Modifier.height(48.dp).clip(CircleShape).background(TcSelectedNow)
                         .pressScaleClick(onClick = {
                             val docs = visible.filter { it.uri.toString() in selectedUris }
                             selectedUris = emptySet()
@@ -1232,12 +1248,12 @@ private fun LocalFilesScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.CloudUpload, null, tint = Color.White,
+                            Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
                             modifier = Modifier.size(19.dp)
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "Upload ${selectedUris.size} to cloud", color = Color.White,
+                            "Upload ${selectedUris.size} to cloud", color = TcSelectedFgNow,
                             fontWeight = FontWeight.SemiBold, fontSize = 14.sp
                         )
                     }
@@ -1256,8 +1272,8 @@ private fun LocalFilesScreen(
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Button(
                         onClick = onChooseFolder, shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcInk)
-                    ) { Text("Choose folder", color = Color.White) }
+                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                    ) { Text("Choose folder", color = TcSelectedFgNow) }
                 }
             }
             documents == null -> LoadingState("Loading files…")
@@ -1279,7 +1295,7 @@ private fun LocalFilesScreen(
                     Column(
                         Modifier.clip(RoundedCornerShape(20.dp)).background(Color.White.copy(alpha = 0.75f))
                             .then(
-                                if (isSelected) Modifier.border(2.dp, TcInk, RoundedCornerShape(20.dp))
+                                if (isSelected) Modifier.border(2.dp, TcInkNow, RoundedCornerShape(20.dp))
                                 else Modifier
                             )
                             .combinedClickable(
@@ -1304,7 +1320,7 @@ private fun LocalFilesScreen(
                             if (doc.isDirectory) Icons.Default.Folder
                             else fileKindIcon(fileKindOf(doc.name, false), doc.name),
                             null,
-                            tint = if (doc.isDirectory) TcInk else fileKindColor(fileKindOf(doc.name, false)),
+                            tint = if (doc.isDirectory) TcInkNow else fileKindColor(fileKindOf(doc.name, false)),
                             modifier = Modifier.size(40.dp)
                         )
                         Spacer(Modifier.height(9.dp))
@@ -1327,7 +1343,7 @@ private fun LocalFilesScreen(
                     val isSelected = doc.uri.toString() in selectedUris
                     WhiteCard(
                         Modifier.fillMaxWidth().then(
-                            if (isSelected) Modifier.border(2.dp, TcInk, RoundedCornerShape(24.dp))
+                            if (isSelected) Modifier.border(2.dp, TcInkNow, RoundedCornerShape(24.dp))
                             else Modifier
                         ).combinedClickable(
                             onClick = {
@@ -1353,10 +1369,10 @@ private fun LocalFilesScreen(
                             if (doc.isDirectory) {
                                 Box(
                                     Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                                        .background(TcSegmentTrack),
+                                        .background(TcSegmentTrackNow),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Default.Folder, null, tint = TcInk, modifier = Modifier.size(27.dp))
+                                    Icon(Icons.Default.Folder, null, tint = TcInkNow, modifier = Modifier.size(27.dp))
                                 }
                             } else {
                                 FileTypeBadge(doc.name, false)
@@ -1372,21 +1388,21 @@ private fun LocalFilesScreen(
                                         "${tcFormatSize(doc.length())} · " +
                                             dateFormat.format(Date(doc.lastModified()))
                                     },
-                                    color = TcMuted, fontSize = 12.sp
+                                    color = TcMutedNow, fontSize = 12.sp
                                 )
                             }
                             if (isSelected) {
                                 Box(
-                                    Modifier.size(28.dp).clip(CircleShape).background(TcInk),
+                                    Modifier.size(28.dp).clip(CircleShape).background(TcSelectedNow),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        Icons.Default.Check, "Selected", tint = Color.White,
+                                        Icons.Default.Check, "Selected", tint = TcSelectedFgNow,
                                         modifier = Modifier.size(17.dp)
                                     )
                                 }
                             } else {
-                                Icon(Icons.Default.MoreVert, null, tint = TcMuted)
+                                Icon(Icons.Default.MoreVert, null, tint = TcMutedNow)
                             }
                         }
                     }
@@ -1399,7 +1415,7 @@ private fun LocalFilesScreen(
         ModalBottomSheet(
             onDismissRequest = { showSortSheet = false },
             shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
-            containerColor = TcCard,
+            containerColor = TcSheetNow,
             scrimColor = Color.Black.copy(alpha = 0.45f),
             dragHandle = {
                 Box(
@@ -1409,6 +1425,7 @@ private fun LocalFilesScreen(
                 )
             }
         ) {
+            TcWindowBackdropBlur()
             Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 34.dp)) {
                 Text("Sort by", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 Spacer(Modifier.height(10.dp))
@@ -1429,12 +1446,12 @@ private fun LocalFilesScreen(
                         if (sortMode == mode) {
                             Icon(
                                 if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
-                                null, tint = TcInk
+                                null, tint = TcInkNow
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1458,7 +1475,7 @@ private fun LocalFilesScreen(
                     }.padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInk)
+                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInkNow)
                     Spacer(Modifier.width(12.dp))
                     Text(
                         if (hasFolder) "Change folder" else "Choose folder",
@@ -1471,7 +1488,7 @@ private fun LocalFilesScreen(
                     }.padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Refresh, null, tint = TcInk)
+                    Icon(Icons.Default.Refresh, null, tint = TcInkNow)
                     Spacer(Modifier.width(12.dp))
                     Text("Refresh", fontSize = 16.sp)
                 }
@@ -1551,7 +1568,7 @@ private fun SearchFilesScreen(
                 value = query, onValueChange = { query = it },
                 modifier = Modifier.weight(1f), singleLine = true,
                 placeholder = { Text("Search files and folders") },
-                leadingIcon = { Icon(Icons.Default.Search, null, tint = Color(0xFF2C3642)) },
+                leadingIcon = { Icon(Icons.Default.Search, null, tint = TcMutedNow) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
                         IconButton(onClick = { query = "" }) {
@@ -1562,10 +1579,10 @@ private fun SearchFilesScreen(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 shape = RoundedCornerShape(28.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
+                    focusedContainerColor = TcCardNow, unfocusedContainerColor = TcCardNow,
                     focusedBorderColor = Color.Transparent,
                     unfocusedBorderColor = Color.Transparent,
-                    cursorColor = TcInk
+                    cursorColor = TcInkNow
                 )
             )
         }
@@ -1592,8 +1609,8 @@ private fun SearchFilesScreen(
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Button(
                             onClick = onChooseFolder, shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = TcInk)
-                        ) { Text("Choose a device folder", color = Color.White) }
+                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                        ) { Text("Choose a device folder", color = TcSelectedFgNow) }
                     }
                 }
             }
@@ -1605,7 +1622,7 @@ private fun SearchFilesScreen(
                 if (results.isNotEmpty()) {
                     item(key = "device-label") {
                         Text(
-                            "On this device · ${results.size}", color = TcMuted,
+                            "On this device · ${results.size}", color = TcMutedNow,
                             fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
@@ -1630,10 +1647,10 @@ private fun SearchFilesScreen(
                                     Text(
                                         if (item.isDirectory) "Folder"
                                         else tcFormatSize(item.length()),
-                                        color = TcMuted, fontSize = 12.sp
+                                        color = TcMutedNow, fontSize = 12.sp
                                     )
                                 }
-                                Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                                Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                             }
                         }
                     }
@@ -1641,7 +1658,7 @@ private fun SearchFilesScreen(
                 if (cloudResults.isNotEmpty()) {
                     item(key = "cloud-label") {
                         Text(
-                            "Telegram cloud · ${cloudResults.size}", color = TcMuted,
+                            "Telegram cloud · ${cloudResults.size}", color = TcMutedNow,
                             fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
@@ -1664,10 +1681,10 @@ private fun SearchFilesScreen(
                                     )
                                     Text(
                                         tcFormatSize(file.size) + " · in your cloud",
-                                        color = TcMuted, fontSize = 12.sp
+                                        color = TcMutedNow, fontSize = 12.sp
                                     )
                                 }
-                                Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                                Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                             }
                         }
                     }
@@ -1679,7 +1696,7 @@ private fun SearchFilesScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             OutlinedButton(onClick = onChooseFolder, shape = CircleShape) {
-                                Text("Choose a device folder to search it too", color = TcInk)
+                                Text("Choose a device folder to search it too", color = TcInkNow)
                             }
                         }
                     }
@@ -1810,7 +1827,7 @@ private fun ConnectTelegramScreen(
         ) {
             Spacer(Modifier.height(30.dp))
             Box(
-                Modifier.size(74.dp).clip(CircleShape).background(TcInk).riseIn(0),
+                Modifier.size(74.dp).clip(CircleShape).background(TcSelectedNow).riseIn(0),
                 contentAlignment = Alignment.Center
             ) {
                 TeleCloudLogo(Modifier.fillMaxSize(), bitmap = logoBitmap)
@@ -1820,7 +1837,7 @@ private fun ConnectTelegramScreen(
             Spacer(Modifier.height(12.dp))
             Text(
                 "Sign in once. Your files live in your own Telegram account. TeleCloud keeps the folders.",
-                color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp,
+                color = TcMutedNow, fontSize = 15.sp, lineHeight = 22.sp,
                 modifier = Modifier.riseIn(120)
             )
             Spacer(Modifier.height(30.dp))
@@ -1836,14 +1853,14 @@ private fun ConnectTelegramScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
-                            Modifier.size(56.dp).clip(CircleShape).background(TcCard)
-                                .border(1.dp, TcInk.copy(alpha = 0.1f), CircleShape),
+                            Modifier.size(56.dp).clip(CircleShape).background(TcCardNow)
+                                .border(1.dp, TcInkNow.copy(alpha = 0.1f), CircleShape),
                             contentAlignment = Alignment.Center
-                        ) { Icon(icon, null, tint = TcInk, modifier = Modifier.size(26.dp)) }
+                        ) { Icon(icon, null, tint = TcInkNow, modifier = Modifier.size(26.dp)) }
                         Spacer(Modifier.width(16.dp))
                         Column {
                             Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                            Text(subtitle, color = TcMuted, fontSize = 13.sp)
+                            Text(subtitle, color = TcMutedNow, fontSize = 13.sp)
                         }
                     }
                 }
@@ -1882,7 +1899,7 @@ private fun ConnectTelegramScreen(
                 IconButton(onClick = {
                     if (inLoginFlow) onBack() else showPhoneEntry = false
                 }) {
-                    Icon(Icons.Default.ArrowBack, "Back", tint = TcInk, modifier = Modifier.size(28.dp))
+                    Icon(Icons.Default.ArrowBack, "Back", tint = TcInkNow, modifier = Modifier.size(28.dp))
                 }
             }
         }
@@ -1901,7 +1918,7 @@ private fun ConnectTelegramScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            Icons.Default.ChatBubble, null, tint = TcInk,
+                            Icons.Default.ChatBubble, null, tint = TcInkNow,
                             modifier = Modifier.size(38.dp)
                         )
                     }
@@ -1910,13 +1927,13 @@ private fun ConnectTelegramScreen(
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "Telegram sent a 6-digit login code to your Telegram app. Type it here to finish connecting.",
-                        color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp,
+                        color = TcMutedNow, fontSize = 15.sp, lineHeight = 22.sp,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.widthIn(max = 340.dp)
                     )
                     Spacer(Modifier.height(18.dp))
                     Text(
-                        "Login code", color = TcMuted, fontSize = 14.sp,
+                        "Login code", color = TcMutedNow, fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     TwofoldOtpField(
@@ -1945,7 +1962,7 @@ private fun ConnectTelegramScreen(
                                         androidx.compose.ui.text.SpanStyle(
                                             fontWeight = FontWeight.Bold,
                                             textDecoration = TextDecoration.LineThrough,
-                                            color = TcInk
+                                            color = TcInkNow
                                         )
                                     )
                                     append(failedCode!!)
@@ -1960,7 +1977,7 @@ private fun ConnectTelegramScreen(
                                 fontSize = 15.sp, fontWeight = FontWeight.SemiBold
                             )
                             checking -> Text(
-                                "Checking your code", color = TcMuted, fontSize = 15.sp
+                                "Checking your code", color = TcMutedNow, fontSize = 15.sp
                             )
                         }
                     }
@@ -2013,7 +2030,7 @@ private fun ConnectTelegramScreen(
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "Did not get it? Check your other Telegram sessions first.",
-                        color = TcMuted, fontSize = 13.sp, textAlign = TextAlign.Center
+                        color = TcMutedNow, fontSize = 13.sp, textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(18.dp))
                     SecurityWarning(
@@ -2046,12 +2063,12 @@ private fun ConnectTelegramScreen(
                 ) {
                     Box(
                         Modifier.size(74.dp).clip(RoundedCornerShape(23.dp))
-                            .background(if (dark) Color.White else TcInk),
+                            .background(if (dark) Color.White else TcInkNow),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Default.Lock, null,
-                            tint = if (dark) TcInk else Color.White,
+                            tint = if (dark) TcInkNow else Color.White,
                             modifier = Modifier.size(38.dp)
                         )
                     }
@@ -2060,7 +2077,7 @@ private fun ConnectTelegramScreen(
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "Your Telegram account has a two-step verification password. Enter it to finish signing in.",
-                        color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp,
+                        color = TcMutedNow, fontSize = 15.sp, lineHeight = 22.sp,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.widthIn(max = 340.dp)
                     )
@@ -2092,9 +2109,9 @@ private fun ConnectTelegramScreen(
                         }),
                         shape = RoundedCornerShape(20.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = TcCard, unfocusedContainerColor = TcCard,
-                            focusedBorderColor = TcInk.copy(alpha = 0.5f),
-                            cursorColor = TcInk
+                            focusedContainerColor = TcCardNow, unfocusedContainerColor = TcCardNow,
+                            focusedBorderColor = TcInkNow.copy(alpha = 0.5f),
+                            cursorColor = TcInkNow
                         )
                     )
                     Spacer(Modifier.height(18.dp))
@@ -2121,7 +2138,7 @@ private fun ConnectTelegramScreen(
                     onClick = onLogout,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = CircleShape
-                ) { Text("Disconnect Telegram", color = Ink) }
+                ) { Text("Disconnect Telegram", color = TcInkNow) }
             }
             else -> {
                 val sending = stage == TelegramAuthUiState.Stage.CONNECTING ||
@@ -2139,7 +2156,7 @@ private fun ConnectTelegramScreen(
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "Sign in to your own Telegram account. TeleCloud uses your Saved Messages as private cloud storage, your files stay in your account.",
-                        color = TcMuted, fontSize = 15.sp, lineHeight = 22.sp,
+                        color = TcMutedNow, fontSize = 15.sp, lineHeight = 22.sp,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.widthIn(max = 340.dp)
                     )
@@ -2147,8 +2164,8 @@ private fun ConnectTelegramScreen(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(
                             Modifier.height(58.dp).clip(RoundedCornerShape(18.dp))
-                                .background(TcCard)
-                                .border(1.dp, TcSkeleton, RoundedCornerShape(18.dp))
+                                .background(TcCardNow)
+                                .border(1.dp, TcSkeletonNow, RoundedCornerShape(18.dp))
                                 .pressScaleClick(onClick = { showCountryPicker = true })
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -2157,7 +2174,7 @@ private fun ConnectTelegramScreen(
                             Spacer(Modifier.width(7.dp))
                             Text(countryCode, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             Icon(
-                                Icons.Default.KeyboardArrowDown, null, tint = TcMuted,
+                                Icons.Default.KeyboardArrowDown, null, tint = TcMutedNow,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -2177,17 +2194,17 @@ private fun ConnectTelegramScreen(
                             }),
                             shape = RoundedCornerShape(18.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = TcCard,
-                                unfocusedContainerColor = TcCard,
-                                focusedBorderColor = TcInk,
-                                cursorColor = TcInk
+                                focusedContainerColor = TcCardNow,
+                                unfocusedContainerColor = TcCardNow,
+                                focusedBorderColor = TcInkNow,
+                                cursorColor = TcInkNow
                             )
                         )
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "Type your number the normal way, no need to add $countryCode. Telegram will send you a login code.",
-                        color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp,
+                        color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp,
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (!apiConfigured) {
@@ -2213,7 +2230,7 @@ private fun ConnectTelegramScreen(
                 authState.message,
                 color = if (stage == TelegramAuthUiState.Stage.ERROR) {
                     Color(0xFFB3261E)
-                } else TcMuted,
+                } else TcMutedNow,
                 fontSize = 13.sp, lineHeight = 19.sp
             )
         }
@@ -2244,6 +2261,7 @@ private fun CountryPickerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        TcWindowBackdropBlur()
         AnimatedVisibility(
             visible = appeared,
             enter = fadeIn(tween(340, easing = TcScreenEase)) +
@@ -2252,7 +2270,7 @@ private fun CountryPickerDialog(
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 40.dp)
-                    .clip(RoundedCornerShape(30.dp)).background(TcCard)
+                    .clip(RoundedCornerShape(30.dp)).background(TcSheetNow)
                     .padding(start = 22.dp, end = 22.dp, top = 24.dp, bottom = 14.dp)
             ) {
                 Text(
@@ -2266,11 +2284,11 @@ private fun CountryPickerDialog(
                     placeholder = { Text("Search country or code") },
                     shape = RoundedCornerShape(16.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = Color.White.copy(alpha = 0.55f),
-                        unfocusedContainerColor = Color.White.copy(alpha = 0.55f),
-                        focusedBorderColor = TcInk.copy(alpha = 0.4f),
-                        unfocusedBorderColor = Color(0xFFC3CEDB),
-                        cursorColor = TcInk
+                        focusedContainerColor = TcCardNow.copy(alpha = 0.55f),
+                        unfocusedContainerColor = TcCardNow.copy(alpha = 0.55f),
+                        focusedBorderColor = TcInkNow.copy(alpha = 0.4f),
+                        unfocusedBorderColor = TcDividerNow,
+                        cursorColor = TcInkNow
                     )
                 )
                 Spacer(Modifier.height(12.dp))
@@ -2295,7 +2313,7 @@ private fun CountryPickerDialog(
                                 modifier = Modifier.weight(1f), textAlign = TextAlign.Start
                             )
                             Text(
-                                country.dialCode, color = TcMuted, fontSize = 15.sp,
+                                country.dialCode, color = TcMutedNow, fontSize = 15.sp,
                                 textAlign = TextAlign.End
                             )
                         }
@@ -2304,7 +2322,7 @@ private fun CountryPickerDialog(
                 TextButton(
                     onClick = onDismiss,
                     modifier = Modifier.align(Alignment.End)
-                ) { Text("Cancel", fontSize = 16.sp, color = TcInk) }
+                ) { Text("Cancel", fontSize = 16.sp, color = TcInkNow) }
             }
         }
     }
@@ -2648,7 +2666,7 @@ private fun SavedMessagesScreen(
                 } else {
                     "Connected · " + state.displayName.ifBlank { "TeleCloud account" }
                 },
-                color = TcMuted, fontSize = 13.sp, maxLines = 1,
+                color = TcMutedNow, fontSize = 13.sp, maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
@@ -2661,15 +2679,15 @@ private fun SavedMessagesScreen(
                 badgeIcon = Icons.Default.CloudUpload
             )
             Box(
-                Modifier.weight(1f).height(52.dp).clip(CircleShape).background(TcCard)
-                    .border(1.5.dp, Color(0xFFD5DDE6), CircleShape)
+                Modifier.weight(1f).height(52.dp).clip(CircleShape).background(TcCardNow)
+                    .border(1.5.dp, TcDividerNow, CircleShape)
                     .pressScaleClick(onClick = { newFolderName = ""; showCreateFolder = true }),
                 contentAlignment = Alignment.Center
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInk, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInkNow, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("New folder", color = TcInk, fontWeight = FontWeight.SemiBold)
+                    Text("New folder", color = TcInkNow, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -2679,27 +2697,27 @@ private fun SavedMessagesScreen(
                 Modifier.clip(CircleShape)
                     .background(
                         if (originalQuality) Color(0xFF1F9D55).copy(alpha = 0.14f)
-                        else TcMuted.copy(alpha = 0.14f)
+                        else TcMutedNow.copy(alpha = 0.14f)
                     )
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         Icons.Default.HighQuality, null,
-                        tint = if (originalQuality) Color(0xFF0D7A4B) else TcMuted,
+                        tint = if (originalQuality) Color(0xFF0D7A4B) else TcMutedNow,
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
                         if (originalQuality) "Original quality" else "Original quality off",
-                        color = if (originalQuality) Color(0xFF0D7A4B) else TcMuted,
+                        color = if (originalQuality) Color(0xFF0D7A4B) else TcMutedNow,
                         fontSize = 13.sp, fontWeight = FontWeight.Bold
                     )
                 }
             }
             Spacer(Modifier.width(10.dp))
             Text(
-                "Select one or more files", color = TcMuted, fontSize = 13.sp
+                "Select one or more files", color = TcMutedNow, fontSize = 13.sp
             )
         }
         if (activeFolder != null) {
@@ -2709,7 +2727,7 @@ private fun SavedMessagesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 PillChip("Telegram Cloud", false) { onBackToSavedMessages() }
-                Icon(Icons.Default.ChevronRight, null, tint = TcMuted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow, modifier = Modifier.size(18.dp))
                 PillChip(activeFolder.title, true) {}
             }
         }
@@ -2719,7 +2737,7 @@ private fun SavedMessagesScreen(
                 state.message,
                 color = if (state.message.contains("failed", true) ||
                     state.message.contains("could not", true)
-                ) Color(0xFFB3261E) else TcMuted,
+                ) Color(0xFFB3261E) else TcMutedNow,
                 fontSize = 13.sp
             )
         }
@@ -2730,14 +2748,14 @@ private fun SavedMessagesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "FOLDERS", color = TcMuted, fontSize = 12.sp,
+                    "FOLDERS", color = TcMutedNow, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("${state.folders.size}", color = TcMuted, fontSize = 12.sp)
+                Text("${state.folders.size}", color = TcMutedNow, fontSize = 12.sp)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "Overview", color = TcInk, fontSize = 13.sp,
+                    "Overview", color = TcInkNow, fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable { onOpenOverview() }
                         .padding(horizontal = 6.dp, vertical = 4.dp)
@@ -2752,7 +2770,7 @@ private fun SavedMessagesScreen(
                         Text(
                             "Groups and channels created by your Telegram account appear here. " +
                                 "Tap New folder to create a private one.",
-                            color = TcMuted, fontSize = 13.sp, lineHeight = 19.sp
+                            color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
                         )
                     }
                 }
@@ -2768,14 +2786,14 @@ private fun SavedMessagesScreen(
                     items(state.folders, key = { it.chatId }) { folder ->
                         Column(
                             Modifier.height(122.dp).clip(RoundedCornerShape(24.dp))
-                                .background(TcCard)
+                                .background(TcCardNow)
                                 .pressScaleClick(onClick = { onOpenFolder(folder.chatId) })
                                 .padding(14.dp)
                         ) {
-                            Icon(Icons.Default.Folder, null, tint = TcInk, modifier = Modifier.size(38.dp))
+                            Icon(Icons.Default.Folder, null, tint = TcInkNow, modifier = Modifier.size(38.dp))
                             Spacer(Modifier.height(10.dp))
                             Text(folder.title, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            Text(folder.kind, color = TcMuted, fontSize = 12.sp)
+                            Text(folder.kind, color = TcMutedNow, fontSize = 12.sp)
                         }
                     }
                 }
@@ -2787,16 +2805,16 @@ private fun SavedMessagesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "FILES", color = TcMuted, fontSize = 12.sp,
+                    "FILES", color = TcMutedNow, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("${files.size}", color = TcMuted, fontSize = 12.sp)
+                Text("${files.size}", color = TcMutedNow, fontSize = 12.sp)
             }
         }
 
         if (state.cloudLoading) {
-            LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInk)
+            LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInkNow)
             Spacer(Modifier.height(12.dp))
         }
         if (files.isEmpty()) {
@@ -2811,7 +2829,7 @@ private fun SavedMessagesScreen(
                 if (state.canLoadMore) {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         OutlinedButton(onClick = onLoadMore, shape = CircleShape) {
-                            Text("Load older messages", color = TcInk)
+                            Text("Load older messages", color = TcInkNow)
                         }
                     }
                 }
@@ -2827,14 +2845,14 @@ private fun SavedMessagesScreen(
             ) {
                 items(files, key = { it.messageId }) { file ->
                     Column(
-                        Modifier.clip(RoundedCornerShape(20.dp)).background(TcCard)
+                        Modifier.clip(RoundedCornerShape(20.dp)).background(TcCardNow)
                             .padding(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         FileTypeBadge(file.name, false, size = 48)
                         Spacer(Modifier.height(8.dp))
                         Text(file.name, maxLines = 2, fontSize = 11.sp, textAlign = TextAlign.Center)
-                        Text(tcFormatSize(file.size), color = TcMuted, fontSize = 11.sp)
+                        Text(tcFormatSize(file.size), color = TcMutedNow, fontSize = 11.sp)
                     }
                 }
             }
@@ -2843,7 +2861,7 @@ private fun SavedMessagesScreen(
                 OutlinedButton(
                     onClick = onLoadMore, enabled = !state.cloudLoading,
                     modifier = Modifier.fillMaxWidth(), shape = CircleShape
-                ) { Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInk) }
+                ) { Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInkNow) }
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -2857,12 +2875,12 @@ private fun SavedMessagesScreen(
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(file.name, fontWeight = FontWeight.Medium, maxLines = 1)
-                                Text(tcFormatSize(file.size), color = TcMuted, fontSize = 12.sp)
+                                Text(tcFormatSize(file.size), color = TcMutedNow, fontSize = 12.sp)
                                 if (file.progress in 1..99) {
                                     Spacer(Modifier.height(5.dp))
                                     LinearProgressIndicator(
                                         progress = { file.progress / 100f },
-                                        modifier = Modifier.fillMaxWidth(), color = TcInk
+                                        modifier = Modifier.fillMaxWidth(), color = TcInkNow
                                     )
                                 } else if (file.progress == 100) {
                                     Text("Downloaded", color = TcGreen, fontSize = 11.sp)
@@ -2900,7 +2918,7 @@ private fun SavedMessagesScreen(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                         shape = CircleShape
                     ) {
-                        Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInk)
+                        Text(if (state.cloudLoading) "Loading…" else "Load older messages", color = TcInkNow)
                     }
                 }
             }
@@ -2908,12 +2926,12 @@ private fun SavedMessagesScreen(
     }
     if (showCreateFolder) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { showCreateFolder = false },
-            title = { Text("Create private folder") },
+            title = { TcWindowBackdropBlur(); Text("Create private folder") },
             text = {
                 Column {
-                    Text("A new private Telegram group will be created for this folder.", color = TcMuted, fontSize = 13.sp)
+                    Text("A new private Telegram group will be created for this folder.", color = TcMutedNow, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = newFolderName,
@@ -2930,8 +2948,8 @@ private fun SavedMessagesScreen(
                             }
                         }),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = TcInk.copy(alpha = 0.5f),
-                            cursorColor = TcInk
+                            focusedBorderColor = TcInkNow.copy(alpha = 0.5f),
+                            cursorColor = TcInkNow
                         )
                     )
                 }
@@ -3040,6 +3058,7 @@ private fun UploadCloudDialog(
         onDismissRequest = { if (done || failed) onClose() else onHide() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        TcWindowBackdropBlur()
         AnimatedVisibility(
             visible = appeared,
             enter = fadeIn(tween(340, easing = TcScreenEase)) +
@@ -3049,7 +3068,7 @@ private fun UploadCloudDialog(
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 28.dp)
                     .clip(RoundedCornerShape(30.dp))
-                    .background(if (dark) Color(0xFF1B2739) else TcCard)
+                    .background(TcSheetNow)
                     .padding(horizontal = 24.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -3061,7 +3080,7 @@ private fun UploadCloudDialog(
                         else -> "Uploading to your cloud"
                     },
                     fontSize = 19.sp, fontWeight = FontWeight.Bold,
-                    color = if (dark) Color(0xFFEEF3FA) else TcInk,
+                    color = if (dark) Color(0xFFEEF3FA) else TcInkNow,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(6.dp))
@@ -3070,7 +3089,7 @@ private fun UploadCloudDialog(
                         .background(
                             if (state.originalQuality) {
                                 Color(0xFF1F9D55).copy(alpha = if (dark) 0.25f else 0.14f)
-                            } else TcMuted.copy(alpha = 0.16f)
+                            } else TcMutedNow.copy(alpha = 0.16f)
                         )
                         .padding(horizontal = 12.dp, vertical = 5.dp)
                 ) {
@@ -3079,7 +3098,7 @@ private fun UploadCloudDialog(
                             Icons.Default.HighQuality, null,
                             tint = if (state.originalQuality) {
                                 if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
-                            } else TcMuted,
+                            } else TcMutedNow,
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(Modifier.width(6.dp))
@@ -3088,7 +3107,7 @@ private fun UploadCloudDialog(
                             else "Original quality off",
                             color = if (state.originalQuality) {
                                 if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
-                            } else TcMuted,
+                            } else TcMutedNow,
                             fontSize = 13.sp, fontWeight = FontWeight.Bold
                         )
                     }
@@ -3257,14 +3276,14 @@ private fun UploadCloudDialog(
                                         done -> Color(0xFF0D7A4B)
                                         failed -> Color(0xFFD64545)
                                         dark -> Color.White
-                                        else -> TcInk
+                                        else -> TcInkNow
                                     }
                                 )
                                 .padding(horizontal = 15.dp, vertical = 5.dp)
                         ) {
                             Text(
                                 "$percentShown%",
-                                color = if (dark && !done && !failed) TcInk else Color.White,
+                                color = if (dark && !done && !failed) TcInkNow else Color.White,
                                 fontSize = 15.sp, fontWeight = FontWeight.Bold
                             )
                         }
@@ -3302,7 +3321,7 @@ private fun UploadCloudDialog(
                                 Column(Modifier.weight(1f, fill = false)) {
                                     Text(
                                         state.fileName,
-                                        color = if (dark) Color(0xFFEEF3FA) else TcInk,
+                                        color = if (dark) Color(0xFFEEF3FA) else TcInkNow,
                                         fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis
                                     )
@@ -3313,7 +3332,7 @@ private fun UploadCloudDialog(
                                             state.total > 1 -> "File ${state.index + 1} of ${state.total}"
                                             else -> "To your Telegram cloud"
                                         },
-                                        color = if (dark) Color(0xFFC7D3E2) else TcMuted,
+                                        color = if (dark) Color(0xFFC7D3E2) else TcMutedNow,
                                         fontSize = 13.sp, maxLines = 1
                                     )
                                 }
@@ -3354,7 +3373,7 @@ private fun UploadCloudDialog(
                         done -> if (dark) Color(0xFF5FD598) else Color(0xFF0D7A4B)
                         failed -> if (dark) Color(0xFFFF9C9C) else Color(0xFFD64545)
                         dark -> Color(0xFFC7D3E2)
-                        else -> TcMuted
+                        else -> TcMutedNow
                     },
                     fontSize = 15.sp,
                     fontWeight = if (done || failed) FontWeight.SemiBold else FontWeight.Normal,
@@ -3371,22 +3390,22 @@ private fun UploadCloudDialog(
                         OutlinedButton(
                             onClick = onClose, shape = CircleShape,
                             modifier = Modifier.weight(1f).height(52.dp)
-                        ) { Text("Close", color = if (dark) Color.White else TcInk) }
+                        ) { Text("Close", color = if (dark) Color.White else TcInkNow) }
                         Button(
                             onClick = onRetry, shape = CircleShape,
                             modifier = Modifier.weight(1f).height(52.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
                         ) {
-                            Icon(Icons.Default.Refresh, null, tint = Color.White, modifier = Modifier.size(19.dp))
+                            Icon(Icons.Default.Refresh, null, tint = TcSelectedFgNow, modifier = Modifier.size(19.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Retry", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("Retry", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold)
                         }
                     } else if (done) {
                         Button(
                             onClick = onClose, shape = CircleShape,
                             modifier = Modifier.fillMaxWidth().height(52.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TcInk)
-                        ) { Text("Done", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                        ) { Text("Done", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
                     } else {
                         OutlinedButton(
                             onClick = onHide, shape = CircleShape,
@@ -3394,7 +3413,7 @@ private fun UploadCloudDialog(
                         ) {
                             Text(
                                 "Hide, keep uploading",
-                                color = if (dark) Color.White else TcInk
+                                color = if (dark) Color.White else TcInkNow
                             )
                         }
                     }

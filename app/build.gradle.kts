@@ -12,8 +12,8 @@ android {
         applicationId = "app.telecloud.cloud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.4.1"
+        versionCode = 8
+        versionName = "0.4.2"
         ndk { abiFilters += listOf("arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TELEGRAM_API_ID", "\"${providers.environmentVariable("TELEGRAM_API_ID").orElse("0").get()}\"")
@@ -61,3 +61,18 @@ val decodeLauncherIcon by tasks.registering {
     }
 }
 tasks.named("preBuild").configure { dependsOn(decodeLauncherIcon) }
+
+// Decode bundled Manrope font files (OFL, see assets/licenses/MANROPE-OFL.txt)
+// from base64 text so the repository stays text-only.
+val decodeManropeFonts by tasks.registering {
+    doLast {
+        listOf("regular", "medium", "semibold", "bold", "extrabold").forEach { weight ->
+            val encoded = file("src/main/fonts/manrope_$weight.ttf.b64")
+            if (!encoded.isFile) throw GradleException("Missing Manrope font: ${encoded.path}")
+            val output = file("src/main/res/font/manrope_$weight.ttf")
+            output.parentFile.mkdirs()
+            output.writeBytes(Base64.getDecoder().decode(encoded.readText().replace("\\s".toRegex(), "")))
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(decodeManropeFonts) }

@@ -265,6 +265,9 @@ internal fun PlayerSheetScaffold(
         dragHandle = null,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
+        // Backdrop blur only; sheet colours stay identical for video
+        // and audio, in light and dark.
+        TcWindowBackdropBlur()
         Column(
             Modifier
                 .fillMaxWidth()

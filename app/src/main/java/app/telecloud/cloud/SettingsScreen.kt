@@ -56,7 +56,9 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("responsibility_shown", false)
         set(value) = prefs.edit().putBoolean("responsibility_shown", value).apply()
 
-    fun backgroundBrush(): Brush = if (themeName == "Silver Glass") {
+    fun backgroundBrush(dark: Boolean = false): Brush = if (dark) {
+        TcDarkGradient
+    } else if (themeName == "Silver Glass") {
         Brush.verticalGradient(
             listOf(Color(0xFFF7F9FC), Color(0xFFE1E6EA), Color(0xFFA9B5C1))
         )
@@ -124,7 +126,7 @@ fun SettingsScreen(
                     )
                     Icon(
                         if (responsibilityOpen) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        null, tint = TcMuted
+                        null, tint = TcMutedNow
                     )
                 }
                 if (responsibilityOpen) {
@@ -138,11 +140,11 @@ fun SettingsScreen(
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.DarkMode, null, tint = TcInk)
+                    Icon(Icons.Default.DarkMode, null, tint = TcInkNow)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Theme", fontWeight = FontWeight.Medium)
-                        Text(themeName, color = TcMuted, fontSize = 13.sp)
+                        Text(themeName, color = TcMutedNow, fontSize = 13.sp)
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -174,7 +176,7 @@ fun SettingsScreen(
                 ) {
                     dynamicColours = it; settings.dynamicColours = it; onAppearanceChanged()
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 SettingsToggleRow(
                     Icons.Default.AutoAwesome, "Animations",
                     "Motion and transitions",
@@ -195,7 +197,7 @@ fun SettingsScreen(
                     showHidden = it
                     toolPrefs.edit().putBoolean("show_hidden_browser", it).apply()
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 SettingsToggleRow(
                     Icons.Default.SortByAlpha, "Show file extensions",
                     "Display .pdf, .jpg and so on", showExtensions
@@ -203,17 +205,17 @@ fun SettingsScreen(
                     showExtensions = it
                     toolPrefs.edit().putBoolean("show_extensions", it).apply()
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Delete, null, tint = TcInk)
+                    Icon(Icons.Default.Delete, null, tint = TcInkNow)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Use recycle bin", fontWeight = FontWeight.Medium)
-                        Text("Deleted files are kept for 30 days", color = TcMuted, fontSize = 12.sp)
+                        Text("Deleted files are kept for 30 days", color = TcMutedNow, fontSize = 12.sp)
                     }
                     Switch(checked = true, onCheckedChange = null, enabled = false)
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 SettingsToggleRow(
                     Icons.Default.Warning, "Confirm before deleting",
                     "Ask before removing files", confirmDeleting
@@ -240,16 +242,16 @@ fun SettingsScreen(
                         Toast.LENGTH_SHORT
                     ).show()
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 Box(Modifier.pressScaleClick(onClick = onOpenVault)) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Lock, null, tint = TcInk)
+                        Icon(Icons.Default.Lock, null, tint = TcInkNow)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Private Vault", fontWeight = FontWeight.Medium)
-                            Text("PIN-protected files kept privately on this device", color = TcMuted, fontSize = 12.sp)
+                            Text("PIN-protected files kept privately on this device", color = TcMutedNow, fontSize = 12.sp)
                         }
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                 }
             }
@@ -268,7 +270,7 @@ fun SettingsScreen(
                     if (telegramConnected) "Create links people can open"
                     else "Connect Telegram to create file links"
                 ) {
-                    Text("Soon", color = TcMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Soon", color = TcMutedNow, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -285,7 +287,7 @@ fun SettingsScreen(
                     autoSync.wifiOnly = it
                     AutoSyncScheduler.schedule(context)
                 }
-                HorizontalDivider(color = TcDivider)
+                HorizontalDivider(color = TcDividerNow)
                 SettingsToggleRow(
                     Icons.Default.HighQuality, "Original quality",
                     "Upload photos & videos with no compression",
@@ -302,7 +304,7 @@ fun SettingsScreen(
                 ToolRowContent(
                     Icons.Default.Sync, "Assign a folder to sync",
                     "Connect Telegram to back up a folder automatically."
-                ) { Icon(Icons.Default.ChevronRight, null, tint = TcMuted) }
+                ) { Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow) }
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -333,7 +335,7 @@ fun SettingsScreen(
                 ToolRowContent(
                     Icons.Default.CleaningServices, "Clear download cache",
                     when { cacheSize < 0 -> "Measuring…"; cacheSize == 0L -> "No downloaded cloud files on this phone yet."; else -> "${tcFormatSize(cacheSize)} in cache" }
-                ) { Icon(Icons.Default.ChevronRight, null, tint = TcMuted) }
+                ) { Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow) }
             }
         }
 
@@ -350,10 +352,10 @@ fun SettingsScreen(
                     ).show()
                 })) {
                     ToolRowContent(Icons.Default.Refresh, "Rebuild file index", "Rescan your device to refresh search results") {
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                 }
-                HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
+                HorizontalDivider(color = TcDividerNow, modifier = Modifier.padding(start = 82.dp))
                 Box(Modifier.pressScaleClick(onClick = {
                     infoDialog = "Privacy policy" to
                         "Your files live in your own Telegram account and on this device. " +
@@ -364,10 +366,10 @@ fun SettingsScreen(
                         "above shows exactly which groups and topics exist."
                 })) {
                     ToolRowContent(Icons.Default.PrivacyTip, "Privacy policy", "How TeleCloud handles your data") {
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                 }
-                HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
+                HorizontalDivider(color = TcDividerNow, modifier = Modifier.padding(start = 82.dp))
                 Box(Modifier.pressScaleClick(onClick = {
                     try {
                         context.startActivity(
@@ -380,7 +382,7 @@ fun SettingsScreen(
                     }
                 })) {
                     ToolRowContent(Icons.Default.SupportAgent, "Contact support", "Email the developer") {
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                 }
             }
@@ -402,10 +404,10 @@ fun SettingsScreen(
                     ) { Icon(Icons.Default.Cloud, null, tint = Color.White, modifier = Modifier.size(26.dp)) }
                     Spacer(Modifier.width(16.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("About TeleCloud", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInk)
-                        Text("Your files, in your own Telegram account", color = TcMuted, fontSize = 13.sp)
+                        Text("About TeleCloud", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TcInkNow)
+                        Text("Your files, in your own Telegram account", color = TcMutedNow, fontSize = 13.sp)
                     }
-                    Icon(Icons.Default.ChevronRight, null, tint = TcMuted.copy(alpha = 0.55f))
+                    Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow.copy(alpha = 0.55f))
                 }
             }
         }
@@ -420,16 +422,16 @@ fun SettingsScreen(
                     ) {
                         Box(Modifier.size(10.dp).clip(CircleShape).background(TcGreen))
                     }
-                    HorizontalDivider(color = TcDivider, modifier = Modifier.padding(start = 82.dp))
+                    HorizontalDivider(color = TcDividerNow, modifier = Modifier.padding(start = 82.dp))
                     Box(Modifier.pressScaleClick(onClick = onSignOut)) {
                         ToolRowContent(Icons.Default.Logout, "Sign out of Telegram", "Disconnect Telegram from TeleCloud") {
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                         }
                     }
                 } else {
                     Box(Modifier.pressScaleClick(onClick = onConnectTelegram)) {
                         ToolRowContent(Icons.Default.Send, "Connect Telegram", "Sign in to use your Telegram as a cloud drive") {
-                            Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                            Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                         }
                     }
                 }
@@ -440,9 +442,9 @@ fun SettingsScreen(
 
     infoDialog?.let { (title, body) ->
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCard,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { infoDialog = null },
-            title = { Text(title) },
+            title = { TcWindowBackdropBlur(); Text(title) },
             text = { Text(body) },
             confirmButton = { TextButton(onClick = { infoDialog = null }) { Text("OK") } }
         )
@@ -461,7 +463,7 @@ fun ResponsibilityBullets() {
         bullets.forEach { bullet ->
             Row {
                 Box(
-                    Modifier.padding(top = 7.dp).size(7.dp).clip(CircleShape).background(TcInk)
+                    Modifier.padding(top = 7.dp).size(7.dp).clip(CircleShape).background(TcSelectedNow)
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(bullet, fontSize = 14.sp, lineHeight = 20.sp)
@@ -477,9 +479,9 @@ private fun ThemePreviewCard(
     modifier: Modifier = Modifier, onClick: () -> Unit
 ) {
     Column(
-        modifier.clip(RoundedCornerShape(20.dp)).background(TcCard)
+        modifier.clip(RoundedCornerShape(20.dp)).background(TcCardNow)
             .then(
-                if (selected) Modifier.border(2.5.dp, TcInk, RoundedCornerShape(20.dp))
+                if (selected) Modifier.border(2.5.dp, TcInkNow, RoundedCornerShape(20.dp))
                 else Modifier.border(1.dp, Color(0xFFE2E7F0), RoundedCornerShape(20.dp))
             )
             .pressScaleClick(onClick = onClick).padding(12.dp)
@@ -497,14 +499,14 @@ private fun ThemePreviewCard(
             }
             if (selected) {
                 Box(
-                    Modifier.align(Alignment.TopEnd).size(28.dp).clip(CircleShape).background(TcInk),
+                    Modifier.align(Alignment.TopEnd).size(28.dp).clip(CircleShape).background(TcSelectedNow),
                     contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(16.dp)) }
+                ) { Icon(Icons.Default.Check, null, tint = TcSelectedFgNow, modifier = Modifier.size(16.dp)) }
             }
         }
         Spacer(Modifier.height(10.dp))
         Text(name, fontWeight = FontWeight.SemiBold)
-        Text(subtitle, color = TcMuted, fontSize = 12.sp)
+        Text(subtitle, color = TcMutedNow, fontSize = 12.sp)
     }
 }
 
@@ -514,11 +516,11 @@ private fun SettingsToggleRow(
     title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit
 ) {
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, tint = TcInk)
+        Icon(icon, null, tint = TcInkNow)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = TcMuted, fontSize = 12.sp, lineHeight = 17.sp)
+            Text(subtitle, color = TcMutedNow, fontSize = 12.sp, lineHeight = 17.sp)
         }
         Spacer(Modifier.width(10.dp))
         Switch(checked = checked, onCheckedChange = onChange)

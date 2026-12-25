@@ -1,6 +1,8 @@
 package app.telecloud.cloud
 
 import android.graphics.BlurMaskFilter
+import android.os.Build
+import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
@@ -49,7 +51,9 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -63,12 +67,14 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.nativeCanvas
@@ -77,10 +83,16 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -88,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import kotlinx.coroutines.delay
 import kotlin.math.min
 
@@ -102,12 +115,14 @@ import kotlin.math.min
  * component in this file; the default is light, so existing screens are
  * unchanged until the coordinator wires a dark flag.
  *
- * Note on blur: Compose has no cheap backdrop blur for in-flow cards, and
- * the UI file itself drops backdrop-filter on repeated rows/cards for
- * scroll performance (only floating layers keep it). These surfaces use
- * the same translucent gradient fills, hairline borders and dual shadows,
- * which read as frosted glass over the glow background without a blur
- * layer per card.
+ * Blur: only floating layers blur, like the UI file (repeated rows and
+ * cards keep the translucent fill only, for scroll performance). Dialogs
+ * and bottom sheets live in their own window, so [TcWindowBackdropBlur]
+ * uses the platform blur-behind (API 31+) for a true backdrop blur. The
+ * floating bottom nav is in the main window, so [TcFrostedBackdropLayer]
+ * blurs an aligned copy of the glow background plus the glass fill on a
+ * background-only layer; nav text and icons sit above it, unblurred.
+ * Below API 31 both fall back to the translucent glass fill.
  */
 
 // ---------------------------------------------------------------- tokens
@@ -162,6 +177,61 @@ val LocalTcAnimationsEnabled = compositionLocalOf { true }
 /** Dark theme flag. Provide at the app root (coordinator) once a dark
  *  setting exists; every component here reads it. Default light. */
 val LocalTcDarkTheme = compositionLocalOf { false }
+
+/**
+ * Manrope, the UI file typeface, bundled from Google Fonts (v23 static
+ * instances, weights 400 to 800). Licence: SIL Open Font License 1.1,
+ * shipped at assets/licenses/MANROPE-OFL.txt. Headings in the UI file
+ * are weight 800, greeting 600, body 400; [TcTypography] mirrors that.
+ */
+val TcFontFamily = FontFamily(
+    Font(R.font.manrope_regular, FontWeight.Normal),
+    Font(R.font.manrope_medium, FontWeight.Medium),
+    Font(R.font.manrope_semibold, FontWeight.SemiBold),
+    Font(R.font.manrope_bold, FontWeight.Bold),
+    Font(R.font.manrope_extrabold, FontWeight.ExtraBold)
+)
+
+/** Material typography in Manrope, default sizes kept for parity. */
+val TcTypography: Typography = Typography().let { base ->
+    Typography(
+        displayLarge = base.displayLarge.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        displayMedium = base.displayMedium.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        displaySmall = base.displaySmall.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        headlineLarge = base.headlineLarge.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        headlineMedium = base.headlineMedium.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        headlineSmall = base.headlineSmall.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.ExtraBold),
+        titleLarge = base.titleLarge.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.Bold),
+        titleMedium = base.titleMedium.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.SemiBold),
+        titleSmall = base.titleSmall.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.SemiBold),
+        bodyLarge = base.bodyLarge.copy(fontFamily = TcFontFamily),
+        bodyMedium = base.bodyMedium.copy(fontFamily = TcFontFamily),
+        bodySmall = base.bodySmall.copy(fontFamily = TcFontFamily),
+        labelLarge = base.labelLarge.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.SemiBold),
+        labelMedium = base.labelMedium.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.SemiBold),
+        labelSmall = base.labelSmall.copy(fontFamily = TcFontFamily, fontWeight = FontWeight.SemiBold)
+    )
+}
+
+/** Theme-switching tokens for surfaces that used the light constants.
+ *  In light theme each value equals the constant it replaces, so light
+ *  rendering is unchanged; in dark theme it follows the palette. */
+val TcFaintNow: Color @Composable get() = tcCurrentPalette().faint
+val TcDividerNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color.White.copy(alpha = 0.12f) else TcDivider
+val TcSegmentTrackNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color.White.copy(alpha = 0.10f) else TcSegmentTrack
+val TcSkeletonNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color(0xFF24344A) else TcSkeleton
+val TcPaleNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color.White.copy(alpha = 0.08f) else TcPale
+
+/** Translucent sheet/dialog container (UI file glass-strong). With
+ *  [TcWindowBackdropBlur] the blurred backdrop shows through; without
+ *  blur support it still reads as frosted glass over the scrim. */
+val TcSheetNow: Color @Composable get() =
+    if (LocalTcDarkTheme.current) Color(0xFF141C2A).copy(alpha = 0.86f)
+    else Color.White.copy(alpha = 0.86f)
 
 /** Full light/dark palette. Use [tcCurrentPalette] inside composables, or
  *  [tcPalette] with an explicit flag outside composition. */
@@ -257,35 +327,135 @@ fun TeleCloudBackground(content: @Composable () -> Unit) {
 fun TeleCloudBackground(dark: Boolean, content: @Composable () -> Unit) {
     Box(Modifier.fillMaxSize()) {
         Canvas(Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    if (dark) listOf(Color(0xFF131C2A), Color(0xFF0A111E))
-                    else listOf(Color(0xFFEEF2F6), Color(0xFFDDE6EE), Color(0xFFB9C7D6))
-                )
-            )
-            fun glow(cx: Float, cy: Float, radiusDp: Float, color: Color, alpha: Float) {
-                val r = radiusDp.dp.toPx()
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(color.copy(alpha = alpha), Color.Transparent),
-                        center = Offset(cx, cy), radius = r
-                    ),
-                    radius = r, center = Offset(cx, cy)
-                )
-            }
-            val w = size.width
-            val h = size.height
-            if (dark) {
-                glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.34f)
-                glow(1.04f * w, 0.30f * h, 320f, Color(0xFF967CFF), 0.28f)
-            } else {
-                glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.50f)
-                glow(1.04f * w, 0.22f * h, 320f, Color(0xFF2DC4B2), 0.42f)
-                glow(-0.12f * w, 0.68f * h, 360f, Color(0xFF967CFF), 0.40f)
-                glow(1.02f * w, 0.96f * h, 320f, Color(0xFFFFB266), 0.38f)
-            }
+            drawTcGlowBackdrop(dark, Offset.Zero, size)
         }
         content()
+    }
+}
+
+/**
+ * Draws the glow background for a full-screen area of [screenSize] whose
+ * top-left sits at [origin] relative to this canvas. The floating nav
+ * passes a negative origin so its blurred copy lines up with the real
+ * background behind it.
+ */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTcGlowBackdrop(
+    dark: Boolean, origin: Offset, screenSize: Size
+) {
+    val w = screenSize.width
+    val h = screenSize.height
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = if (dark) listOf(Color(0xFF131C2A), Color(0xFF0A111E))
+            else listOf(Color(0xFFEEF2F6), Color(0xFFDDE6EE), Color(0xFFB9C7D6)),
+            startY = origin.y, endY = origin.y + h
+        ),
+        topLeft = origin, size = screenSize
+    )
+    fun glow(cx: Float, cy: Float, radiusDp: Float, color: Color, alpha: Float) {
+        val r = radiusDp.dp.toPx()
+        val center = Offset(origin.x + cx, origin.y + cy)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(color.copy(alpha = alpha), Color.Transparent),
+                center = center, radius = r
+            ),
+            radius = r, center = center
+        )
+    }
+    if (dark) {
+        glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.34f)
+        glow(1.04f * w, 0.30f * h, 320f, Color(0xFF967CFF), 0.28f)
+    } else {
+        glow(0.06f * w, -0.04f * h, 340f, TcBlue, 0.50f)
+        glow(1.04f * w, 0.22f * h, 320f, Color(0xFF2DC4B2), 0.42f)
+        glow(-0.12f * w, 0.68f * h, 360f, Color(0xFF967CFF), 0.40f)
+        glow(1.02f * w, 0.96f * h, 320f, Color(0xFFFFB266), 0.38f)
+    }
+}
+
+// -------------------------------------------------------- backdrop blur
+
+/**
+ * True backdrop blur for a dialog or bottom sheet. Call it inside the
+ * dialog/sheet content: on API 31+ it sets the platform blur-behind on
+ * that window (UI file glass-strong is blur 18px), so everything behind
+ * the window is blurred by the system and shows through a translucent
+ * container such as [TcSheetNow]. Below API 31, or when the device has
+ * cross-window blur disabled, it is a no-op and the translucent
+ * container over the scrim is the fallback. Content itself is never
+ * blurred.
+ */
+@Composable
+fun TcWindowBackdropBlur(blurRadius: Dp = 18.dp) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    DisposableEffect(view, blurRadius) {
+        val window = (view.parent as? DialogWindowProvider)?.window
+        if (window != null && Build.VERSION.SDK_INT >= 31) {
+            val radiusPx = with(density) { blurRadius.roundToPx() }
+            val attrs = window.attributes
+            attrs.flags = attrs.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            attrs.blurBehindRadius = radiusPx
+            window.attributes = attrs
+        }
+        onDispose {
+            if (window != null && Build.VERSION.SDK_INT >= 31) {
+                val attrs = window.attributes
+                attrs.flags = attrs.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
+                attrs.blurBehindRadius = 0
+                window.attributes = attrs
+            }
+        }
+    }
+}
+
+/**
+ * Background-only frosted layer for floating in-window surfaces (the
+ * bottom nav). It draws an aligned copy of the glow background plus the
+ * glass [fillColors], clipped to [shape], and blurs only that layer via
+ * a RenderEffect blur on API 31+ (UI file nav is blur 18px). Put it as
+ * the first child of the surface box, sized with matchParentSize, and
+ * draw text/icons as later siblings so they stay sharp. Below API 31
+ * the same translucent fill is drawn unblurred. Scrolling content that
+ * passes under the surface is covered by the glass fill, as in the UI
+ * file where the nav fill is near-opaque; the glow behind it is what
+ * blurs and shows through.
+ */
+@Composable
+fun TcFrostedBackdropLayer(
+    shape: Shape,
+    fillColors: List<Color>,
+    modifier: Modifier = Modifier,
+    blurRadius: Dp = 18.dp,
+    dark: Boolean? = null
+) {
+    val isDark = dark ?: LocalTcDarkTheme.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    var rootPosition by remember { mutableStateOf(Offset.Zero) }
+    val screenSize = with(density) {
+        Size(configuration.screenWidthDp.dp.toPx(), configuration.screenHeightDp.dp.toPx())
+    }
+    val blurPx = with(density) { blurRadius.toPx() }
+    Box(
+        modifier
+            .onGloballyPositioned { rootPosition = it.positionInRoot() }
+            .clip(shape)
+            .graphicsLayer {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                }
+            }
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawTcGlowBackdrop(isDark, Offset(-rootPosition.x, -rootPosition.y), screenSize)
+        }
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.linearGradient(fillColors)
+            )
+        )
     }
 }
 
@@ -536,7 +706,7 @@ fun Modifier.pressScaleClick(
 /** Skeleton shimmer sweep; static when animations are off. */
 @Composable
 fun Modifier.tcShimmer(): Modifier {
-    if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeleton)
+    if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeletonNow)
     val transition = rememberInfiniteTransition(label = "tcShimmer")
     val progress by transition.animateFloat(
         initialValue = 0f, targetValue = 1f,
@@ -691,7 +861,7 @@ fun TcSplashScreen(
 fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
     val palette = tcCurrentPalette()
     Text(
-        text, modifier = modifier, fontFamily = FontFamily.SansSerif,
+        text, modifier = modifier, fontFamily = TcFontFamily,
         fontWeight = FontWeight.ExtraBold, fontSize = size.sp, color = palette.ink,
         lineHeight = (size * 1.14f).sp, letterSpacing = (-size * 0.02f).sp
     )
@@ -872,7 +1042,11 @@ fun TcActionPill(
                     CircleShape, pressed = pressed, darkSurface = true, small = true
                 ) else Modifier.tcGlassSurface(
                     CircleShape,
-                    fillColors = listOf(Color.White.copy(alpha = 0.42f), Color.White.copy(alpha = 0.42f)),
+                    fillColors = if (palette.dark) {
+                        listOf(Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.10f))
+                    } else {
+                        listOf(Color.White.copy(alpha = 0.42f), Color.White.copy(alpha = 0.42f))
+                    },
                     shadowScale = 0f
                 )
             )
@@ -886,7 +1060,7 @@ fun TcActionPill(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text,
-                color = if (enabled) palette.selectedFg else Color(0xFF5D6B7A),
+                color = if (enabled) palette.selectedFg else palette.faint,
                 fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -900,7 +1074,7 @@ fun TcActionPill(
                 ) {
                     Icon(
                         badgeIcon, null,
-                        tint = if (enabled) palette.selectedBadgeFg else Color(0xFF5D6B7A),
+                        tint = if (enabled) palette.selectedBadgeFg else palette.faint,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -1165,17 +1339,25 @@ fun TcFloatingBottomNav(
         )
         animated
     }
-    BoxWithConstraints(
+    val navBorder = if (palette.dark) {
+        Color.White.copy(alpha = 0.22f)
+    } else Color.White.copy(alpha = 0.90f)
+    Box(
         modifier.fillMaxWidth().height(64.dp)
             .tcGlassSurface(
                 CircleShape,
-                fillColors = palette.navGlass,
-                borderColor = if (palette.dark) {
-                    Color.White.copy(alpha = 0.22f)
-                } else Color.White.copy(alpha = 0.90f)
+                fillColors = listOf(Color.Transparent, Color.Transparent),
+                borderColor = navBorder
             )
-            .padding(6.dp)
     ) {
+        // Blurred glow backdrop + glass fill, background layer only.
+        TcFrostedBackdropLayer(
+            shape = CircleShape,
+            fillColors = palette.navGlass,
+            modifier = Modifier.matchParentSize()
+        )
+        Box(Modifier.matchParentSize().border(1.dp, navBorder, CircleShape))
+        BoxWithConstraints(Modifier.fillMaxSize().padding(6.dp)) {
         val innerWidth = maxWidth
         val totalWeight = weights.sum().coerceAtLeast(0.01f)
         var pillX = 0.dp
@@ -1217,7 +1399,7 @@ fun TcFloatingBottomNav(
                                         .background(TcGreen)
                                         .border(
                                             2.dp,
-                                            if (selected) Color.Transparent else Color.White,
+                                            if (selected) Color.Transparent else if (palette.dark) Color(0xFF141C2A) else Color.White,
                                             CircleShape
                                         )
                                 )
@@ -1234,6 +1416,7 @@ fun TcFloatingBottomNav(
                     }
                 }
             }
+        }
         }
     }
 }

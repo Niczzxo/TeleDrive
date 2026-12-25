@@ -743,9 +743,9 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     playlistTarget?.let { song ->
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { playlistTarget = null },
-            title = { Text("Add to playlist") },
+            title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {
                 Column {
                     playlists.keys.sorted().forEach { name ->
@@ -782,9 +782,9 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     if (creatingPlaylist) {
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { creatingPlaylist = false },
-            title = { Text("Create playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            title = { TcWindowBackdropBlur(); Text("Create playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
                 OutlinedTextField(
                     value = newName, onValueChange = { newName = it.take(60) },
@@ -1117,9 +1117,9 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
 
     if (showQueue) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { showQueue = false },
-            title = { Text("Queue (${controller.queue.size})") },
+            title = { TcWindowBackdropBlur(); Text("Queue (${controller.queue.size})") },
             text = {
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     itemsIndexed(controller.queue, key = { _, s -> s.id }) { i, queued ->
@@ -1193,9 +1193,9 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     if (showAddPlaylist && song != null) {
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { showAddPlaylist = false },
-            title = { Text("Add to playlist") },
+            title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {
                 Column {
                     playlists.keys.sorted().forEach { name ->

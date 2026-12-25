@@ -74,7 +74,7 @@ import kotlin.coroutines.resume
  *
  * Files over Telegram's 2 GB document limit are marked too-large with
  * their name and size, shown in the card, and never retried silently;
- * the user can explicitly retry them (for example after Premium).
+ * the user can explicitly retry them.
  */
 class AutoSyncStore(context: Context) {
     private val prefs = context.applicationContext
@@ -106,7 +106,7 @@ class AutoSyncStore(context: Context) {
         get() = prefs.getString("last_status", "").orEmpty()
         set(value) = prefs.edit().putString("last_status", value).apply()
 
-    /** Retryable failures from the last run, one "name — reason" per line. */
+    /** Retryable failures from the last run, one "name: reason" per line. */
     var lastFailures: List<String>
         get() = prefs.getString("last_failures", "").orEmpty()
             .split('\n').filter { it.isNotBlank() }
@@ -534,7 +534,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
             store.failedCount = 0
             store.lastFailures = emptyList()
             store.lastStatus = buildString {
-                append("Up to date — no new photos or videos to back up")
+                append("Up to date: no new photos or videos to back up")
                 val tooLarge = store.tooLargeDetails().size
                 if (tooLarge > 0) {
                     append("; $tooLarge file${if (tooLarge == 1) "" else "s"} too large " +
@@ -615,12 +615,12 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                         UploadOutcome.FAILED -> {
                             failed++
-                            failures.add("${media.name} — upload failed, will retry")
+                            failures.add("${media.name}: upload failed, will retry")
                         }
                         UploadOutcome.TIMED_OUT -> {
                             failed++
                             failures.add(
-                                "${media.name} — upload did not finish in time; " +
+                                "${media.name}: upload did not finish in time; " +
                                     "it may still be sending in Telegram, check " +
                                     "before the retry to avoid a duplicate"
                             )
@@ -638,7 +638,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
             } catch (e: Exception) {
                 failed++
                 failures.add(
-                    "${media.name} — ${e.message?.takeIf { it.isNotBlank() } ?: "could not be read"}, will retry"
+                    "${media.name}: ${e.message?.takeIf { it.isNotBlank() } ?: "could not be read"}, will retry"
                 )
                 if (!handedOff) preparedFile?.let { it.delete(); it.parentFile?.delete() }
             }
@@ -912,7 +912,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
         private const val NOTIFICATION_ID = 4201
         private const val PHOTO_BATCH = 50
         private const val VIDEO_BATCH = 5
-        /** Telegram document limit without Premium (4 GB Premium unknown). */
+        /** Telegram document size limit used by this app. */
         private const val TELEGRAM_LIMIT_BYTES = 2L * 1024 * 1024 * 1024
         private const val LARGE_VIDEO_BYTES = 50L * 1024 * 1024
         private const val FREE_SPACE_MARGIN = 64L * 1024 * 1024
@@ -973,7 +973,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 append(store.currentPhase.ifBlank { "Uploading" })
                 append(" ${store.currentKind} ${store.currentFile}")
                 if (store.currentSize > 0) append(" (${formatAutoSyncBytes(store.currentSize)})")
-                if (store.currentProgress in 0..100) append(" — ${store.currentProgress}%")
+                if (store.currentProgress in 0..100) append(": ${store.currentProgress}%")
             }
         } else ""
         if (store.enabled) {
@@ -997,7 +997,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 Box(
                     Modifier.size(54.dp).clip(CircleShape).background(TcSegmentTrack),
                     contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.CloudUpload, null, tint = TcInk, modifier = Modifier.size(27.dp)) }
+                ) { Icon(Icons.Default.CloudUpload, null, tint = TcInkNow, modifier = Modifier.size(27.dp)) }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text("Auto-sync photos & videos", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -1011,7 +1011,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                                 "and videos upload to Saved Messages. Set up " +
                                 "TeleCloud storage above and they will go to the " +
                                 "All Backup group instead.",
-                        color = TcMuted, fontSize = 13.sp, lineHeight = 18.sp
+                        color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp
                     )
                 }
                 Switch(checked = enabled, onCheckedChange = { turnOn ->
@@ -1051,9 +1051,9 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Connect Telegram to start syncing", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text("Nothing syncs until you sign in. After sign in, TeleCloud creates your storage groups and topics.", color = TcMuted, fontSize = 12.sp)
+                            Text("Nothing syncs until you sign in. After sign in, TeleCloud creates your storage groups and topics.", color = TcMutedNow, fontSize = 12.sp)
                         }
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMuted)
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                     Spacer(Modifier.height(10.dp))
                 }
@@ -1116,7 +1116,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                             } catch (_: Exception) { }
                         },
                         shape = CircleShape
-                    ) { Text("Open settings", color = TcInk, fontSize = 13.sp) }
+                    ) { Text("Open settings", color = TcInkNow, fontSize = 13.sp) }
                     Spacer(Modifier.height(10.dp))
                 }
 
@@ -1149,7 +1149,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                     Text(
                         "Backed up: ${countLabel(it.photoBackedUp, MediaKind.PHOTO)} · " +
                             countLabel(it.videoBackedUp, MediaKind.VIDEO),
-                        color = TcMuted, fontSize = 13.sp
+                        color = TcMutedNow, fontSize = 13.sp
                     )
                 }
                 if (currentLine.isNotBlank()) {
@@ -1157,7 +1157,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                     if (paused) {
                         Text(
                             "Pause takes effect after the current file finishes.",
-                            color = TcMuted, fontSize = 12.sp
+                            color = TcMutedNow, fontSize = 12.sp
                         )
                     }
                 }
@@ -1171,7 +1171,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                         else ->
                             "Not synced yet. Existing photos and videos will sync in batches."
                     },
-                    color = TcMuted, fontSize = 13.sp
+                    color = TcMutedNow, fontSize = 13.sp
                 )
                 if (lastFailures.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
@@ -1189,7 +1189,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 if (tooLargeDetails.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Too large for Telegram's 2 GB limit — not retried:",
+                        "Too large for Telegram's 2 GB limit, not retried:",
                         fontWeight = FontWeight.Medium, fontSize = 13.sp
                     )
                     tooLargeDetails.take(5).forEach {
@@ -1206,8 +1206,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                         AutoSyncScheduler.syncNow(context, force = false)
                         Toast.makeText(
                             context,
-                            "Too-large files will be tried again, for example " +
-                                "if you now have Telegram Premium.",
+                            "Too-large files will be tried again.",
                             Toast.LENGTH_LONG
                         ).show()
                         refreshStatus()
@@ -1222,7 +1221,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Wi-Fi only", fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text("Wait for an unmetered connection, videos included", color = TcMuted, fontSize = 12.sp)
+                        Text("Wait for an unmetered connection, videos included", color = TcMutedNow, fontSize = 12.sp)
                     }
                     Switch(checked = wifiOnly, onCheckedChange = {
                         wifiOnly = it; store.wifiOnly = it
@@ -1235,7 +1234,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("Charging only", fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text("Sync in the background only while charging", color = TcMuted, fontSize = 12.sp)
+                        Text("Sync in the background only while charging", color = TcMutedNow, fontSize = 12.sp)
                     }
                     Switch(checked = chargingOnly, onCheckedChange = {
                         chargingOnly = it; store.chargingOnly = it
@@ -1254,7 +1253,7 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                             }
                         },
                         shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcInk)
+                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
                     ) {
                         Icon(Icons.Default.Sync, null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -1271,10 +1270,10 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                     ) {
                         Icon(
                             if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                            null, tint = TcInk, modifier = Modifier.size(18.dp)
+                            null, tint = TcInkNow, modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text(if (paused) "Resume" else "Pause", color = TcInk, fontSize = 13.sp)
+                        Text(if (paused) "Resume" else "Pause", color = TcInkNow, fontSize = 13.sp)
                     }
                 }
                 if (store.baselineSec > 0) {
@@ -1309,13 +1308,13 @@ private fun PermissionRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            "$label — $state",
+            "$label: $state",
             fontWeight = FontWeight.Medium, fontSize = 13.sp,
             modifier = Modifier.weight(1f)
         )
         if (showAllow) {
             OutlinedButton(onClick = onAllow, shape = CircleShape) {
-                Text("Allow $label", color = TcInk, fontSize = 13.sp)
+                Text("Allow $label", color = TcInkNow, fontSize = 13.sp)
             }
         }
     }

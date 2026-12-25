@@ -18,13 +18,16 @@ import java.util.concurrent.ConcurrentHashMap
  *   ("room"): a Photos group, a Videos group, an Audio group, a Documents
  *   group, an Others group, plus a separate All Backup group. Six groups,
  *   never one merged group.
- * - Inside each group, sector topics are created at setup (see
- *   StorageRouting.DEFAULT_SECTORS), and each user folder becomes its own
- *   topic inside the group matching its category.
- * - A user folder becomes a forum topic inside the room matching the
- *   category chosen when the folder was created (default: Others).
- *   Mixed-type folders therefore live in exactly one room; the category
- *   is a creation-time choice, not guessed from contents later.
+ * - Inside each group there is exactly ONE default topic, named for the
+ *   category (Photos, Videos, Audio, Documents, Others, All Backup).
+ *   No other default topics are created. Each user folder becomes its
+ *   own separate topic inside its matching group, next to that default.
+ * - There is no folder type picker. A folder created from a category
+ *   screen (Gallery/Photos, Videos, Music/Audio, Documents/Files)
+ *   belongs to that category. A generic folder gets its topic in the
+ *   group matching the first file uploaded into it, and that group is
+ *   then fixed for the folder; later files of other types still go to
+ *   the same folder topic.
  * - Manual uploads auto-sort by file type into the matching room
  *   (its default category topic). Uploading while inside a folder goes to that
  *   folder's topic instead, whatever the file type.
@@ -65,26 +68,38 @@ sealed class StorageResult<out T> {
 
 /**
  * Snapshot of the persisted layout. Chat id 0 / folder id 0 = not set up.
- * [sectorTopicIds] keys are "ROOMKEY|Sector" (room key = category name, or
- * "ALL_BACKUP"). [chatFolderWarning] is the real Telegram reason the
- * TeleCloud tab could not be created/updated (for example the free
- * chat-folder limit); the groups and topics still work without the tab.
+ * [sectorTopicIds] keys are "ROOMKEY|Topic" (room key = category name, or
+ * "ALL_BACKUP"); only the one default topic per group is created now, but
+ * entries for the extra topics an older version created may still be
+ * present until cleanup removes them. [chatFolderWarning] is the real
+ * reason the TeleCloud tab could not be created/updated; when it is not
+ * blank the tab must not be claimed to hold the groups, even if an older
+ * tab id is still persisted. [topicCleanupStatus] is the honest result
+ * of the last legacy extra-topic cleanup pass ("" = not run yet).
  */
 data class StorageLayout(
     val chatFolderId: Int = 0,
     val roomChatIds: Map<StorageCategory, Long> = emptyMap(),
     val allBackupChatId: Long = 0L,
     val sectorTopicIds: Map<String, Int> = emptyMap(),
-    val chatFolderWarning: String = ""
+    val chatFolderWarning: String = "",
+    val topicCleanupStatus: String = ""
 ) {
     val isSetUp: Boolean
         get() = allBackupChatId != 0L &&
             StorageCategory.entries.all { (roomChatIds[it] ?: 0L) != 0L }
     val hasChatFolderTab: Boolean get() = chatFolderId != 0
-    val hasSectorTopics: Boolean
-        get() = StorageRouting.DEFAULT_SECTORS.all { (roomKey, sectors) ->
-            sectors.all { (sectorTopicIds[StorageRouting.sectorKey(roomKey, it)] ?: 0) != 0 }
+    /** True only when every group has its one default topic recorded. */
+    val hasDefaultTopics: Boolean
+        get() = StorageRouting.DEFAULT_TOPICS.all { (roomKey, topics) ->
+            topics.all { (sectorTopicIds[StorageRouting.sectorKey(roomKey, it)] ?: 0) != 0 }
         }
+    /** Older name kept for callers; means [hasDefaultTopics]. */
+    val hasSectorTopics: Boolean get() = hasDefaultTopics
+    fun defaultTopicId(roomKey: String): Int? =
+        sectorTopicIds[
+            StorageRouting.sectorKey(roomKey, StorageRouting.defaultSectorFor(roomKey))
+        ]?.takeIf { it != 0 }
     fun sectorTopicId(roomKey: String, sector: String): Int? =
         sectorTopicIds[StorageRouting.sectorKey(roomKey, sector)]?.takeIf { it != 0 }
 }
@@ -99,7 +114,7 @@ data class SetupProgress(
 
 /**
  * Pure routing rules: file type to category group, folder type to category
- * group, and the default sector topics created inside each group. No
+ * group, and the one default topic created inside each group. No
  * Android or TDLib types, so this is unit-testable as-is; [selfCheck]
  * returns the list of failed cases (empty = all routing cases pass).
  */
@@ -122,17 +137,37 @@ object StorageRouting {
     }
 
     /**
-     * Topics created inside each separate category group at setup: the
-     * default category topic first, then sector topics. User folders add
-     * their own separate topic in the matching group on top of these.
+     * The only topics setup creates: exactly ONE default topic per
+     * group, named for its category. User folders add their own
+     * separate topic in the matching group on top of this one.
      */
-    val DEFAULT_SECTORS: Map<String, List<String>> = linkedMapOf(
-        StorageCategory.PHOTOS.name to listOf("Photos", "Camera", "Screenshots"),
-        StorageCategory.VIDEOS.name to listOf("Videos", "Camera", "Downloads"),
-        StorageCategory.AUDIO.name to listOf("Audio", "Music", "Voice"),
-        StorageCategory.DOCUMENTS.name to listOf("Documents", "PDFs", "Office"),
-        StorageCategory.OTHERS.name to listOf("Others", "Apps", "Archives"),
-        ALL_BACKUP_KEY to listOf("All Backup", "Photos", "Videos")
+    val DEFAULT_TOPICS: Map<String, List<String>> = linkedMapOf(
+        StorageCategory.PHOTOS.name to listOf("Photos"),
+        StorageCategory.VIDEOS.name to listOf("Videos"),
+        StorageCategory.AUDIO.name to listOf("Audio"),
+        StorageCategory.DOCUMENTS.name to listOf("Documents"),
+        StorageCategory.OTHERS.name to listOf("Others"),
+        ALL_BACKUP_KEY to listOf("All Backup")
+    )
+
+    /** Older name kept for callers; same one-default-topic map. */
+    val DEFAULT_SECTORS: Map<String, List<String>> get() = DEFAULT_TOPICS
+
+    /**
+     * Extra default topics an older version created inside each group.
+     * Setup cleans these up best-effort (see TelegramStorage cleanup):
+     * only a topic that is proven app-created from the persisted layout
+     * and proven to hold no routed files is deleted or closed. The
+     * default topic and user folder topics are never in this list for
+     * their own group, and are additionally guarded by id at cleanup.
+     */
+    val LEGACY_EXTRA_TOPICS: Map<String, List<String>> = linkedMapOf(
+        StorageCategory.PHOTOS.name to listOf("Camera", "Screenshots"),
+        StorageCategory.VIDEOS.name to listOf("Camera", "Downloads"),
+        StorageCategory.AUDIO.name to listOf("Music", "Voice"),
+        StorageCategory.DOCUMENTS.name to listOf("PDFs", "Office"),
+        StorageCategory.OTHERS.name to listOf("Apps", "Archives"),
+        ALL_BACKUP_KEY to listOf("Photos", "Videos")
     )
 
     fun sectorKey(roomKey: String, sector: String): String = "$roomKey|$sector"
@@ -171,20 +206,35 @@ object StorageRouting {
     }
 
     /**
-     * Folder type chosen at folder creation to its category group: an image
-     * folder lives in Photos, a video folder in Videos, and so on. Mixed
-     * or unknown folder types go to Others, never guessed from contents.
+     * Category a folder belongs to, inferred from where it was created,
+     * never picked by the user: a folder made on the Gallery/Photos
+     * screen belongs to Photos, on Videos to Videos, on Music/Audio to
+     * Audio, on Documents/Files to Documents, on Others to Others.
+     * Returns null for a generic folder (created outside a category
+     * screen, stored as "mixed"/blank): its group is decided by the
+     * first file uploaded into it, then fixed.
      */
-    fun categoryForFolderType(folderType: String): StorageCategory =
-        when (folderType.trim().lowercase()) {
-            "image", "images", "photo", "photos", "picture", "pictures" ->
+    fun categoryForFolderContext(context: String): StorageCategory? =
+        when (context.trim().lowercase()) {
+            "gallery", "image", "images", "photo", "photos", "picture", "pictures" ->
                 StorageCategory.PHOTOS
             "video", "videos", "movie", "movies" -> StorageCategory.VIDEOS
             "audio", "music", "song", "songs", "voice" -> StorageCategory.AUDIO
-            "document", "documents", "doc", "docs", "pdf", "office" ->
+            "files", "file", "document", "documents", "doc", "docs", "pdf", "office" ->
                 StorageCategory.DOCUMENTS
-            else -> StorageCategory.OTHERS
+            "other", "others" -> StorageCategory.OTHERS
+            else -> null
         }
+
+    /**
+     * Older non-null form kept for existing callers. Note it maps a
+     * generic folder to Others, so new code should prefer
+     * [categoryForFolderContext] and let the first upload decide.
+     * TelegramStorage itself ignores an Others hint for a folder whose
+     * stored context is generic, so uploads still infer correctly.
+     */
+    fun categoryForFolderType(folderType: String): StorageCategory =
+        categoryForFolderContext(folderType) ?: StorageCategory.OTHERS
 
     /** Routing cases; returns descriptions of any that fail. */
     fun selfCheck(): List<String> {
@@ -205,22 +255,29 @@ object StorageRouting {
         expect("app.apk", "application/vnd.android.package-archive", StorageCategory.OTHERS)
         expect("backup.zip", "application/zip", StorageCategory.OTHERS)
         expect("data.bin", "", StorageCategory.OTHERS)
-        if (categoryForFolderType("image") != StorageCategory.PHOTOS)
-            failures.add("image folder must map to Photos group")
-        if (categoryForFolderType("video") != StorageCategory.VIDEOS)
-            failures.add("video folder must map to Videos group")
-        if (categoryForFolderType("audio") != StorageCategory.AUDIO)
-            failures.add("audio folder must map to Audio group")
-        if (categoryForFolderType("document") != StorageCategory.DOCUMENTS)
-            failures.add("document folder must map to Documents group")
-        if (categoryForFolderType("mixed") != StorageCategory.OTHERS)
-            failures.add("mixed folder must map to Others group")
-        DEFAULT_SECTORS.forEach { (roomKey, sectors) ->
-            if (sectors.isEmpty() || sectors.distinct().size != sectors.size)
-                failures.add("sector list for $roomKey is empty or has duplicates")
-            if (defaultSectorFor(roomKey) !in sectors)
+        if (categoryForFolderContext("Gallery") != StorageCategory.PHOTOS)
+            failures.add("folder made on Gallery must belong to Photos group")
+        if (categoryForFolderContext("Videos") != StorageCategory.VIDEOS)
+            failures.add("folder made on Videos must belong to Videos group")
+        if (categoryForFolderContext("Music") != StorageCategory.AUDIO)
+            failures.add("folder made on Music must belong to Audio group")
+        if (categoryForFolderContext("Files") != StorageCategory.DOCUMENTS)
+            failures.add("folder made on Files must belong to Documents group")
+        if (categoryForFolderContext("mixed") != null)
+            failures.add("generic folder must wait for its first upload")
+        if (categoryForFolderContext("") != null)
+            failures.add("folder with no context must wait for its first upload")
+        DEFAULT_TOPICS.forEach { (roomKey, topics) ->
+            if (topics.size != 1)
+                failures.add("group $roomKey must have exactly one default topic")
+            if (defaultSectorFor(roomKey) !in topics)
                 failures.add("default topic missing for $roomKey")
+            val extras = LEGACY_EXTRA_TOPICS[roomKey].orEmpty()
+            if (extras.any { it in topics })
+                failures.add("legacy cleanup list for $roomKey contains its default topic")
         }
+        if (DEFAULT_TOPICS.size != 6)
+            failures.add("there must be exactly 6 groups with a default topic")
         return failures
     }
 }
@@ -340,7 +397,8 @@ class TelegramStorage(
             roomChatIds = rooms,
             allBackupChatId = prefs.getLong("all_backup_chat_id", 0L),
             sectorTopicIds = sectors,
-            chatFolderWarning = prefs.getString("chat_folder_warning", "").orEmpty()
+            chatFolderWarning = prefs.getString("chat_folder_warning", "").orEmpty(),
+            topicCleanupStatus = prefs.getString("topic_cleanup_status", "").orEmpty()
         )
     }
 
@@ -358,6 +416,7 @@ class TelegramStorage(
             .putLong("all_backup_chat_id", layout.allBackupChatId)
             .putString("sector_topics", sectors.toString())
             .putString("chat_folder_warning", layout.chatFolderWarning)
+            .putString("topic_cleanup_status", layout.topicCleanupStatus)
             .commit()
     }
 
@@ -457,8 +516,10 @@ class TelegramStorage(
     /**
      * Creates whatever is missing, step by step with visible progress:
      * the 5 separate category groups (Photos, Videos, Audio, Documents,
-     * Others), the separate All Backup group, the sector topics inside
-     * each group, and the "TeleCloud" chat folder tab containing all six
+     * Others), the separate All Backup group, the one default topic
+     * inside each group, cleanup of the extra default topics an older
+     * version created, folder topics for folders whose group is already
+     * known, and the "TeleCloud" chat folder tab containing all six
      * groups where Telegram allows it.
      *
      * Idempotent and resumable: every created group/topic is persisted
@@ -467,9 +528,12 @@ class TelegramStorage(
      * searched by exact title and adopted before anything new is created.
      * A failure reports Telegram's real reason with the partial layout;
      * retrying reuses everything already created, so no duplicates.
-     * The tab is the one optional piece: if Telegram refuses it (free
-     * chat-folder limit), setup still succeeds for groups/topics and the
-     * reason is kept in [StorageLayout.chatFolderWarning] for the UI.
+     * The tab is the one optional piece: if Telegram refuses it (chat
+     * folder limit), setup still succeeds for groups/topics and the
+     * reason, with what to do about it, is kept in
+     * [StorageLayout.chatFolderWarning] for the UI. Cleanup of legacy
+     * extra topics is best-effort and never fails setup; its honest
+     * result is kept in [StorageLayout.topicCleanupStatus].
      */
     fun ensureStorage(
         onProgress: (SetupProgress) -> Unit,
@@ -494,20 +558,29 @@ class TelegramStorage(
         val sectorTopicIds = current.sectorTopicIds.toMutableMap()
         var chatFolderId = current.chatFolderId
         var chatFolderWarning = current.chatFolderWarning
+        var topicCleanupStatus = current.topicCleanupStatus
 
         // Work list: each category group separately, All Backup last.
         val work = mutableListOf<Triple<String, StorageCategory?, String>>()
         StorageCategory.entries.forEach { work.add(Triple(it.name, it, it.roomTitle)) }
         work.add(Triple(StorageRouting.ALL_BACKUP_KEY, null, ALL_BACKUP_TITLE))
 
-        // Existing user folders without a topic get one backfilled during
-        // setup, inside the group for their category (Others when the
-        // folder has no category recorded, the mixed-folder default).
-        val foldersToBackfill = try {
+        // Existing user folders get their topic backfilled during setup
+        // only when their group is already known: a topic mapping exists
+        // (group fixed), or the folder was created from a category
+        // screen. A generic folder with no topic yet is left alone here;
+        // its topic is created in the group matching its first upload.
+        val allFolders = try {
             CloudFolderStore(appContext).load()
         } catch (_: Exception) { emptyList() }
+        val foldersToBackfill = allFolders.filter { folder ->
+            folderMapping(folder.id) != null ||
+                StorageRouting.categoryForFolderContext(folder.category) != null
+        }
+        val genericFoldersWaiting = allFolders.size - foldersToBackfill.size
         val totalSteps = work.size +
-            StorageRouting.DEFAULT_SECTORS.values.sumOf { it.size } +
+            StorageRouting.DEFAULT_TOPICS.values.sumOf { it.size } +
+            StorageRouting.LEGACY_EXTRA_TOPICS.values.sumOf { it.size } +
             foldersToBackfill.size + 1
         var completedSteps = 0
         fun progress(message: String, warning: Boolean = false) {
@@ -520,7 +593,7 @@ class TelegramStorage(
         }
         fun snapshot() = StorageLayout(
             chatFolderId, rooms.toMap(), allBackupChatId,
-            sectorTopicIds.toMap(), chatFolderWarning
+            sectorTopicIds.toMap(), chatFolderWarning, topicCleanupStatus
         )
         fun fail(message: String) {
             persistLayout(snapshot())
@@ -537,16 +610,23 @@ class TelegramStorage(
                         chatFolderId = result.value.chatFolderId
                         chatFolderWarning = ""
                     }
-                    is StorageResult.Failure -> chatFolderWarning = result.message
+                    is StorageResult.Failure -> {
+                        chatFolderWarning = result.message
+                        // Keep a real tab id Telegram returned, but the
+                        // warning stays, so the tab is not claimed to
+                        // hold the 6 groups until a retry confirms it.
+                        result.partial?.chatFolderId
+                            ?.takeIf { it != 0 }?.let { chatFolderId = it }
+                    }
                 }
                 completedSteps++
                 persistLayout(snapshot())
                 progress(
                     if (chatFolderWarning.isBlank())
-                        "TeleCloud storage is ready: 6 groups with topics, in the " +
-                            "\"$CHAT_FOLDER_NAME\" tab."
+                        "TeleCloud storage is ready: 6 groups, each with its " +
+                            "default topic, in the \"$CHAT_FOLDER_NAME\" tab."
                     else
-                        "Groups and topics are ready. $chatFolderWarning",
+                        "Groups and default topics are ready. $chatFolderWarning",
                     warning = chatFolderWarning.isNotBlank()
                 )
                 finishSetup(StorageResult.Success(snapshot()), onProgress, callback)
@@ -559,10 +639,18 @@ class TelegramStorage(
         lateinit var folderStep: (Int) -> Unit
         folderStep = { index ->
             if (index >= foldersToBackfill.size) {
+                if (genericFoldersWaiting > 0) {
+                    progress(
+                        "$genericFoldersWaiting folder(s) have no topic yet. " +
+                            "Each gets its topic in the group matching the " +
+                            "first file uploaded into it."
+                    )
+                }
                 tabPhase()
             } else {
                 val folder = foldersToBackfill[index]
                 val category = folderMapping(folder.id)?.category
+                    ?: StorageRouting.categoryForFolderContext(folder.category)
                     ?: StorageCategory.OTHERS
                 progress(
                     "Checking topic for folder \"${folder.name}\" in ${category.roomTitle}"
@@ -587,21 +675,40 @@ class TelegramStorage(
             }
         }
 
-        // Phase 2: sector topics inside each group, one group at a time.
+        // Phase 2c: best-effort cleanup of the extra default topics an
+        // older version created. Never fails setup; the result is
+        // persisted and shown in the setup card exactly as it happened.
+        fun cleanupPhase() {
+            progress("Checking for extra topics from the older layout")
+            cleanupLegacyExtraTopics(snapshot(), sectorTopicIds,
+                onEachChecked = { message ->
+                    completedSteps++
+                    persistLayout(snapshot())
+                    progress(message)
+                }
+            ) { status ->
+                topicCleanupStatus = status
+                persistLayout(snapshot())
+                progress(status)
+                folderStep(0)
+            }
+        }
+
+        // Phase 2: the one default topic inside each group.
         lateinit var topicStep: (Int) -> Unit
         topicStep = { index ->
             if (index >= work.size) {
-                folderStep(0)
+                cleanupPhase()
             } else {
                 val (roomKey, category, title) = work[index]
                 val chatId = if (category != null) rooms[category] ?: 0L else allBackupChatId
-                val sectors = StorageRouting.DEFAULT_SECTORS[roomKey].orEmpty()
-                progress("Creating topics in $title")
-                ensureSectorTopics(roomKey, title, chatId, sectors, sectorTopicIds,
-                    onEachDone = { sector ->
+                val topics = StorageRouting.DEFAULT_TOPICS[roomKey].orEmpty()
+                progress("Checking the default topic in $title")
+                ensureSectorTopics(roomKey, title, chatId, topics, sectorTopicIds,
+                    onEachDone = { topic ->
                         completedSteps++
                         persistLayout(snapshot())
-                        progress("Topic \"$sector\" is ready in $title")
+                        progress("Default topic \"$topic\" is ready in $title")
                     }
                 ) { result ->
                     when (result) {
@@ -789,10 +896,12 @@ class TelegramStorage(
     }
 
     /**
-     * Ensures the default sector topics exist inside one group. Existing
-     * topics are matched by exact name and reused (so retry after a flood
-     * wait creates only what is missing); each new topic id is recorded in
-     * [sectorTopicIds] and reported via [onEachDone] for persistence.
+     * Ensures the one default topic exists inside one group. An existing
+     * topic is matched by exact name and reused (so retry after a flood
+     * wait creates only what is missing), unless that topic is a user
+     * folder's topic, which is never adopted as the default. Each topic
+     * id is recorded in [sectorTopicIds] and reported via [onEachDone]
+     * for persistence.
      */
     private fun ensureSectorTopics(
         roomKey: String,
@@ -815,8 +924,10 @@ class TelegramStorage(
                     )
                 )
                 is StorageResult.Success -> {
+                    val folderTopicIds = folderMappings()
+                        .filter { it.roomChatId == chatId }.map { it.topicId }.toSet()
                     val existingByName = listed.value
-                        .filter { !it.isGeneral }
+                        .filter { !it.isGeneral && it.forumTopicId !in folderTopicIds }
                         .associateBy { it.name.lowercase() }
                     var index = 0
                     lateinit var next: () -> Unit
@@ -865,7 +976,248 @@ class TelegramStorage(
         }
     }
 
-    /** Topic list of one group (first 100; sector/folder names searched). */
+    /**
+     * Best-effort cleanup of the extra default topics an older version
+     * created (StorageRouting.LEGACY_EXTRA_TOPICS), for groups that
+     * already exist. A topic is touched only when ALL of these hold:
+     * its exact name is in the legacy list for that exact group, the
+     * persisted layout records that same topic id for that name (proof
+     * this app created it, not the user), it is not the group's default
+     * topic, it is not any user folder's topic, no user folder shares
+     * its name, and a message check of the topic finds no routed files.
+     * Then: proven empty (zero messages) topics are deleted with
+     * DeleteForumTopic; topics with non-file messages only are closed
+     * with ToggleForumTopicIsClosed, never deleted. Anything that
+     * cannot be proven is skipped untouched and named in the returned
+     * status. Never fails setup; [onEachChecked] fires once per legacy
+     * name so setup progress stays honest.
+     */
+    private fun cleanupLegacyExtraTopics(
+        layout: StorageLayout,
+        sectorTopicIds: MutableMap<String, Int>,
+        onEachChecked: (String) -> Unit,
+        callback: (String) -> Unit
+    ) {
+        data class Extra(val roomKey: String, val title: String, val chatId: Long, val name: String)
+        val extras = mutableListOf<Extra>()
+        StorageCategory.entries.forEach { category ->
+            val chatId = layout.roomChatIds[category] ?: 0L
+            StorageRouting.LEGACY_EXTRA_TOPICS[category.name].orEmpty().forEach { name ->
+                extras.add(Extra(category.name, category.roomTitle, chatId, name))
+            }
+        }
+        StorageRouting.LEGACY_EXTRA_TOPICS[StorageRouting.ALL_BACKUP_KEY].orEmpty()
+            .forEach { name ->
+                extras.add(
+                    Extra(StorageRouting.ALL_BACKUP_KEY, ALL_BACKUP_TITLE, layout.allBackupChatId, name)
+                )
+            }
+        val folderTopicIds = folderMappings()
+            .map { it.roomChatId to it.topicId }.toSet()
+        val userFolderNames = try {
+            CloudFolderStore(appContext).load().map { it.name.lowercase() }.toSet()
+        } catch (_: Exception) { emptySet() }
+
+        var deleted = 0
+        var closed = 0
+        var alreadyGone = 0
+        val skipped = mutableListOf<String>()
+        // Topic lists are fetched once per group and reused for its names.
+        val topicsByChat = mutableMapOf<Long, StorageResult<List<TdApi.ForumTopicInfo>>>()
+
+        fun finish() {
+            val parts = mutableListOf<String>()
+            if (deleted > 0) parts.add("deleted $deleted")
+            if (closed > 0) parts.add("closed $closed")
+            if (alreadyGone > 0) parts.add("already gone $alreadyGone")
+            val status = when {
+                parts.isEmpty() && skipped.isEmpty() ->
+                    "Extra topic cleanup: no extra topics from the older layout were found."
+                else -> buildString {
+                    append("Extra topic cleanup: ")
+                    append(if (parts.isEmpty()) "nothing removed" else parts.joinToString(", "))
+                    append(".")
+                    if (skipped.isNotEmpty()) {
+                        append(" Skipped, left untouched: ")
+                        append(skipped.joinToString("; "))
+                        append(".")
+                    }
+                }
+            }
+            callback(status)
+        }
+
+        var index = 0
+        lateinit var next: () -> Unit
+        fun checked(message: String) {
+            onEachChecked(message)
+            index++
+            next()
+        }
+        next = {
+            if (index >= extras.size) {
+                finish()
+            } else {
+                val extra = extras[index]
+                val key = StorageRouting.sectorKey(extra.roomKey, extra.name)
+                val persistedId = sectorTopicIds[key] ?: 0
+                val label = "\"${extra.name}\" in ${extra.title}"
+                fun skip(reason: String) {
+                    skipped.add("$label ($reason)")
+                    checked("Extra topic $label: skipped, $reason")
+                }
+                if (extra.chatId == 0L) {
+                    skip("group is missing, could not check")
+                } else {
+                    val cached = topicsByChat[extra.chatId]
+                    if (cached == null) {
+                        listTopics(extra.chatId, "") { listed ->
+                            topicsByChat[extra.chatId] = listed
+                            next()
+                        }
+                    } else when (cached) {
+                        is StorageResult.Failure ->
+                            skip("could not list topics: ${cached.message}")
+                        is StorageResult.Success -> {
+                            val found = cached.value.firstOrNull {
+                                !it.isGeneral && it.name.equals(extra.name, ignoreCase = true)
+                            }
+                            when {
+                                found == null -> {
+                                    if (persistedId != 0) {
+                                        sectorTopicIds.remove(key)
+                                        alreadyGone++
+                                    }
+                                    checked("Extra topic $label: not present")
+                                }
+                                found.forumTopicId == layout.defaultTopicId(extra.roomKey) ->
+                                    skip("it is the default topic")
+                                (extra.chatId to found.forumTopicId) in folderTopicIds ->
+                                    skip("it is a folder topic")
+                                extra.name.lowercase() in userFolderNames ->
+                                    skip("a folder has this name, cannot prove it is not yours")
+                                persistedId == 0 || persistedId != found.forumTopicId ->
+                                    skip("cannot prove the app created it")
+                                else -> checkTopicMessages(extra.chatId, found.forumTopicId) { check ->
+                                    when {
+                                        check == null ->
+                                            skip("could not check its messages")
+                                        check.second < 0 ->
+                                            skip("has more messages than could be checked")
+                                        check.second > 0 ->
+                                            skip("holds ${check.second} file(s)")
+                                        check.first == 0 ->
+                                            deleteOrCloseTopic(
+                                                extra.chatId, found, preferDelete = true
+                                            ) { outcome ->
+                                                when (outcome) {
+                                                    "deleted" -> {
+                                                        sectorTopicIds.remove(key); deleted++
+                                                        checked("Extra topic $label: deleted")
+                                                    }
+                                                    "closed" -> {
+                                                        sectorTopicIds.remove(key); closed++
+                                                        checked(
+                                                            "Extra topic $label: closed " +
+                                                                "(Telegram would not delete it)"
+                                                        )
+                                                    }
+                                                    else -> skip(outcome)
+                                                }
+                                            }
+                                        else ->
+                                            // Messages exist but none are files.
+                                            // Not proven empty, so close only.
+                                            deleteOrCloseTopic(
+                                                extra.chatId, found, preferDelete = false
+                                            ) { outcome ->
+                                                when (outcome) {
+                                                    "closed" -> {
+                                                        sectorTopicIds.remove(key); closed++
+                                                        checked("Extra topic $label: closed")
+                                                    }
+                                                    else -> skip(outcome)
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        next()
+    }
+
+    /**
+     * Message check for one topic: Pair(total messages seen, file
+     * messages seen) over the newest 100, or null when Telegram did not
+     * answer, in which case emptiness is not proven and cleanup skips.
+     */
+    private fun checkTopicMessages(
+        chatId: Long,
+        topicId: Int,
+        callback: (Pair<Int, Int>?) -> Unit
+    ) {
+        val search = TdApi.SearchChatMessages().apply {
+            this.chatId = chatId
+            this.topicId = TdApi.MessageTopicForum().apply { forumTopicId = topicId }
+            query = ""
+            senderId = null
+            fromMessageId = 0L
+            offset = 0
+            limit = 100
+            filter = null
+        }
+        send(search) { result, _ ->
+            val found = result as? TdApi.FoundChatMessages
+            if (found == null) callback(null)
+            else {
+                val messages = found.messages.toList()
+                val files = messages.count { manager.toCloudFile(it) != null }
+                // More history than one page means not proven file-free;
+                // report -1 so cleanup skips instead of guessing.
+                val unprovenMore = found.nextFromMessageId != 0L && files == 0
+                callback(messages.size to if (unprovenMore) -1 else files)
+            }
+        }
+    }
+
+    /**
+     * Deletes a proven-empty legacy topic, or closes it when deletion
+     * is not allowed or emptiness was not proven. Callback value is
+     * "deleted", "closed", or a skip reason with Telegram's error.
+     */
+    private fun deleteOrCloseTopic(
+        chatId: Long,
+        topic: TdApi.ForumTopicInfo,
+        preferDelete: Boolean,
+        callback: (String) -> Unit
+    ) {
+        fun close() {
+            if (topic.isClosed) { callback("closed"); return }
+            val toggle = TdApi.ToggleForumTopicIsClosed().apply {
+                this.chatId = chatId
+                forumTopicId = topic.forumTopicId
+                isClosed = true
+            }
+            send(toggle) { _, error ->
+                if (error == null) callback("closed")
+                else callback("could not close it: ${friendlyError(error)}")
+            }
+        }
+        if (!preferDelete) { close(); return }
+        val delete = TdApi.DeleteForumTopic().apply {
+            this.chatId = chatId
+            forumTopicId = topic.forumTopicId
+        }
+        send(delete) { _, error ->
+            if (error == null) callback("deleted") else close()
+        }
+    }
+
+    /** Topic list of one group (first 100; default/folder names searched). */
     private fun listTopics(
         chatId: Long,
         query: String,
@@ -1001,6 +1353,54 @@ class TelegramStorage(
         val roomIds = (layout.roomChatIds.values + layout.allBackupChatId)
             .filter { it != 0L }.distinct()
 
+        // The exact message for the chat-folder limit: say what is
+        // wrong, what the user must remove, and to tap Retry. The tab
+        // is never claimed to exist when this is shown.
+        fun tabFailure(action: String, error: String?): String {
+            val raw = error ?: "unknown Telegram error"
+            val limitHit = raw.contains("limit", ignoreCase = true) ||
+                raw.contains("too many", ignoreCase = true) ||
+                raw.contains("CHAT_FOLDER", ignoreCase = true) ||
+                raw.contains("folder", ignoreCase = true)
+            return if (limitHit) {
+                "The \"$CHAT_FOLDER_NAME\" tab was not created because " +
+                    "Telegram's chat folder limit is full. Remove another " +
+                    "chat folder in Telegram, then tap Retry setup. Your " +
+                    "6 groups and their default topics still work without " +
+                    "the tab. (Telegram said: $raw)"
+            } else {
+                "The \"$CHAT_FOLDER_NAME\" tab could not be $action: $raw. " +
+                    "Tap Retry setup to try again. Your 6 groups and their " +
+                    "default topics still work without the tab."
+            }
+        }
+
+        // Only claim the tab once Telegram confirms all 6 groups are
+        // really included in it.
+        fun verifyTab(folderId: Int) {
+            val get = TdApi.GetChatFolder().apply { chatFolderId = folderId }
+            send(get) { result, error ->
+                val folder = result as? TdApi.ChatFolder
+                val included = folder?.let {
+                    it.includedChatIds.toList() + it.pinnedChatIds.toList()
+                }.orEmpty()
+                if (folder != null && included.containsAll(roomIds)) {
+                    callback(StorageResult.Success(layout.copy(chatFolderId = folderId)))
+                } else {
+                    callback(
+                        StorageResult.Failure(
+                            "The \"$CHAT_FOLDER_NAME\" tab could not be " +
+                                "confirmed to contain all 6 groups" +
+                                (error?.let { ": $it" } ?: ".") +
+                                " Tap Retry setup. The groups still work " +
+                                "from your chat list.",
+                            layout.copy(chatFolderId = folderId)
+                        )
+                    )
+                }
+            }
+        }
+
         fun createTab() {
             val create = TdApi.CreateChatFolder().apply {
                 folder = chatFolderObject(null, roomIds.toLongArray())
@@ -1008,16 +1408,10 @@ class TelegramStorage(
             send(create) { result, error ->
                 val info = result as? TdApi.ChatFolderInfo
                 if (info != null) {
-                    callback(StorageResult.Success(layout.copy(chatFolderId = info.id)))
+                    verifyTab(info.id)
                 } else {
                     callback(
-                        StorageResult.Failure(
-                            "Storage rooms are ready, but the \"$CHAT_FOLDER_NAME\" " +
-                                "tab could not be created: " +
-                                (error ?: "unknown Telegram error") +
-                                " (Telegram limits chat folders on free accounts.)",
-                            layout
-                        )
+                        StorageResult.Failure(tabFailure("created", error), layout)
                     )
                 }
             }
@@ -1040,15 +1434,11 @@ class TelegramStorage(
                     send(edit) { editResult, editError ->
                         val info = editResult as? TdApi.ChatFolderInfo
                         if (info != null) {
-                            callback(
-                                StorageResult.Success(layout.copy(chatFolderId = info.id))
-                            )
+                            verifyTab(info.id)
                         } else {
                             callback(
                                 StorageResult.Failure(
-                                    "Storage rooms are ready, but the " +
-                                        "\"$CHAT_FOLDER_NAME\" tab could not be updated: " +
-                                        (editError ?: error ?: "unknown Telegram error"),
+                                    tabFailure("updated", editError ?: error),
                                     layout
                                 )
                             )
@@ -1073,19 +1463,27 @@ class TelegramStorage(
 
     // ---------- folder topics ----------
 
+    /** Stored creation context of a folder, if the folder record exists. */
+    private fun storedFolder(folderKey: String): TeleCloudFolder? = try {
+        CloudFolderStore(appContext).load().firstOrNull { it.id == folderKey }
+    } catch (_: Exception) { null }
+
     /**
-     * Ensures [folderKey] has a topic in the room for [category] (the
-     * category chosen at folder creation; default Others for mixed
-     * folders). An existing mapping is verified against the room's topic
-     * list; a deleted topic is recreated. If the category changed since
-     * the mapping was made, a new topic is created in the new room and
-     * the mapping moves - files already in the old topic stay there
-     * (Telegram has no topic move), which the caller should surface.
+     * Ensures [folderKey] has its own topic in its matching group.
+     * There is no folder type picker: [category] is the inferred group,
+     * from the category screen the folder was created on, or from the
+     * first file uploaded/copied into a generic folder. When [category]
+     * is null the stored creation context is used; a generic folder
+     * with neither gets a Failure explaining its topic is created on
+     * first upload, and no topic is created in a guessed group.
+     * An existing mapping is fixed: its group never changes, whatever
+     * category is passed later. A deleted topic is recreated in the
+     * same group.
      */
     fun ensureFolderTopic(
         folderKey: String,
         folderName: String,
-        category: StorageCategory = StorageCategory.OTHERS,
+        category: StorageCategory? = null,
         callback: (StorageResult<FolderTopicMapping>) -> Unit
     ) {
         val name = folderName.trim().take(128)
@@ -1093,16 +1491,32 @@ class TelegramStorage(
             post(callback, StorageResult.Failure("Folder needs a name first."))
             return
         }
-        val roomChatId = layout().roomChatIds[category] ?: 0L
+        val existing = folderMapping(folderKey)
+        val resolved = existing?.category ?: category
+            ?: storedFolder(folderKey)?.let {
+                StorageRouting.categoryForFolderContext(it.category)
+            }
+        if (resolved == null) {
+            post(
+                callback,
+                StorageResult.Failure(
+                    "Folder \"$name\" has no topic yet. Its topic will be " +
+                        "created in the group matching the first file " +
+                        "uploaded into it."
+                )
+            )
+            return
+        }
+        val roomChatId = layout().roomChatIds[resolved] ?: 0L
         if (roomChatId == 0L) {
             // Self-heal: creating a folder topic first creates the groups.
             ensureStorage { ensured ->
                 val readyRoom = (when (ensured) {
                     is StorageResult.Success -> ensured.value
                     is StorageResult.Failure -> ensured.partial
-                })?.roomChatIds?.get(category) ?: 0L
+                })?.roomChatIds?.get(resolved) ?: 0L
                 if (readyRoom != 0L) {
-                    ensureFolderTopic(folderKey, folderName, category, callback)
+                    ensureFolderTopic(folderKey, folderName, resolved, callback)
                 } else {
                     val reason = (ensured as? StorageResult.Failure)?.message
                         ?: "TeleCloud storage is not set up yet."
@@ -1111,21 +1525,18 @@ class TelegramStorage(
             }
             return
         }
-        val existing = folderMapping(folderKey)
-        if (existing != null && existing.category == category &&
-            existing.roomChatId == roomChatId
-        ) {
+        if (existing != null && existing.roomChatId == roomChatId) {
             verifyTopic(existing) { stillThere ->
                 if (stillThere) {
                     val renamed = existing.copy(folderName = name)
                     persistFolderMapping(renamed)
                     post(callback, StorageResult.Success(renamed))
                 } else {
-                    createTopic(folderKey, name, category, roomChatId, callback)
+                    createTopic(folderKey, name, resolved, roomChatId, callback)
                 }
             }
         } else {
-            createTopic(folderKey, name, category, roomChatId, callback)
+            createTopic(folderKey, name, resolved, roomChatId, callback)
         }
     }
 
@@ -1156,10 +1567,21 @@ class TelegramStorage(
     ) {
         // Adopt an existing exact-name topic in this group first (mapping
         // lost, or a previous create succeeded before the app died), so a
-        // folder never gets duplicate topics on retry.
+        // folder never gets duplicate topics on retry. Never adopt the
+        // group's default topic or a legacy extra topic: a folder named
+        // like one of those gets its own separate topic.
+        val currentLayout = layout()
+        val reservedIds = mutableSetOf<Int>()
+        currentLayout.defaultTopicId(category.name)?.let { reservedIds.add(it) }
+        StorageRouting.LEGACY_EXTRA_TOPICS[category.name].orEmpty().forEach { extra ->
+            currentLayout.sectorTopicId(category.name, extra)?.let { reservedIds.add(it) }
+        }
         listTopics(roomChatId, name) { listed ->
             val adopted = (listed as? StorageResult.Success)?.value
-                ?.firstOrNull { !it.isGeneral && it.name.equals(name, ignoreCase = true) }
+                ?.firstOrNull {
+                    !it.isGeneral && it.name.equals(name, ignoreCase = true) &&
+                        it.forumTopicId !in reservedIds
+                }
             if (adopted != null) {
                 val mapping = FolderTopicMapping(
                     folderKey, name, category, roomChatId, adopted.forumTopicId
@@ -1214,7 +1636,7 @@ class TelegramStorage(
      * Manual upload with auto-sort: each file goes to the separate group
      * matching its type, into that group's default category topic, for
      * example the "Photos" topic in the Photos group (the
-     * General topic only if setup has not created sector topics yet), as
+     * General topic only if setup has not created the default topic yet), as
      * a document. Sequential queue with
      * per-file progress. Requires ensureStorage to have succeeded.
      */
@@ -1245,18 +1667,37 @@ class TelegramStorage(
         )
     }
 
-    /** Upload while inside a folder: everything goes to that folder topic. */
+    /**
+     * Upload while inside a folder: everything goes to that folder's
+     * own topic, whatever the file types. If the folder has no topic
+     * yet, its group is inferred, never picked: the category screen it
+     * was created on wins, otherwise the first uploaded file's type
+     * decides, and the group is then fixed. An Others [category] hint
+     * for a generic folder is ignored, because older callers mapped
+     * "mixed" to Others; the first file decides instead.
+     */
     fun uploadToFolder(
         folderKey: String,
         folderName: String,
-        category: StorageCategory = StorageCategory.OTHERS,
+        category: StorageCategory? = null,
         items: List<UploadItem>,
         deleteSourcesAfterUpload: Boolean = false,
         waitForUploadComplete: Boolean = true,
         onProgress: (UploadProgress) -> Unit = {},
         onComplete: (uploaded: List<UploadedFile>, failed: List<Pair<String, String>>) -> Unit
     ) {
-        ensureFolderTopic(folderKey, folderName, category) { result ->
+        val stored = storedFolder(folderKey)
+        val contextCategory = stored?.let {
+            StorageRouting.categoryForFolderContext(it.category)
+        }
+        val resolved = folderMapping(folderKey)?.category ?: contextCategory
+            ?: if (stored != null) {
+                // Generic folder: first upload file type decides.
+                items.firstOrNull()?.let { classify(it.fileName, it.mimeType) }
+            } else {
+                category ?: items.firstOrNull()?.let { classify(it.fileName, it.mimeType) }
+            }
+        ensureFolderTopic(folderKey, folderName, resolved) { result ->
             when (result) {
                 is StorageResult.Success -> {
                     val mapping = result.value
@@ -1508,7 +1949,7 @@ class TelegramStorage(
         messageIds: List<Long>,
         folderKey: String,
         folderName: String,
-        category: StorageCategory = StorageCategory.OTHERS,
+        category: StorageCategory? = null,
         callback: (StorageResult<List<Long>>) -> Unit
     ) {
         val fromChatId = layout().allBackupChatId
@@ -1516,7 +1957,15 @@ class TelegramStorage(
             post(callback, StorageResult.Failure("All Backup is not set up yet."))
             return
         }
-        ensureFolderTopic(folderKey, folderName, category) { result ->
+        // Group inference, same rule as uploads: existing topic fixed,
+        // then creation-screen context, then the copied file's type as
+        // passed by the caller. The original stays in All Backup.
+        val resolved = folderMapping(folderKey)?.category
+            ?: storedFolder(folderKey)?.let {
+                StorageRouting.categoryForFolderContext(it.category)
+            }
+            ?: category
+        ensureFolderTopic(folderKey, folderName, resolved) { result ->
             when (result) {
                 is StorageResult.Success -> copyMessages(
                     fromChatId, messageIds,
