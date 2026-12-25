@@ -94,7 +94,8 @@ jobs:
         run: |
           BT="$ANDROID_SDK_ROOT/build-tools/36.0.0"
           "$BT/zipalign" -p -f 4 "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/debug/TeleDrive-aligned.apk"
-          "$BT/apksigner" sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "app/build/outputs/apk/debug/TeleDrive.apk" "app/build/outputs/apk/debug/TeleDrive-aligned.apk"
+          keytool -genkeypair -keystore /tmp/teledrive.keystore -storepass android -keypass android -alias teledrive -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TeleDrive, O=TeleDrive, C=BD"
+          "$BT/apksigner" sign --v1-signing-enabled true --v2-signing-enabled true --ks /tmp/teledrive.keystore --ks-pass pass:android --key-pass pass:android --ks-key-alias teledrive --out "app/build/outputs/apk/debug/TeleDrive.apk" "app/build/outputs/apk/debug/TeleDrive-aligned.apk"
           APK="app/build/outputs/apk/debug/TeleDrive.apk"           
           "$BT/apksigner" verify --verbose "$APK"
           test -s "$APK"
