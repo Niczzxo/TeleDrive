@@ -115,13 +115,13 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0-android
-          name: TeleCloud v0.2.0 — Android APK
+          tag_name: v0.3.0-android
+          name: TeleCloud v0.3.0 — Android APK
           body: |
             TeleCloud for Android - Telegram cloud file manager built with Kotlin and Jetpack Compose.
 
             - Package: app.telecloud.cloud
-            - Version: 0.2.0 (debug build, arm64-v8a, MIUI install compatibility fix)
+            - Version: 0.3.0 (debug build, arm64-v8a, MIUI install compatibility fix)
             - Download TeleCloud.apk below and install it on your Android phone.
             - Telegram login and Saved Messages upload/download/delete still need real-device testing; please report any issue.
           files: app/build/outputs/apk/debug/TeleCloud.apk
