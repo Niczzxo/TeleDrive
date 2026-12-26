@@ -537,7 +537,7 @@ class TelegramClientManager(
         publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Creating private Telegram forum group...", cloudFiles = latestCloudFiles, cloudLoading = true))
         val args = ForumGroupCreation.args(title, "Private file storage created by TeleCloud")
         val create = TdApi.CreateNewSupergroupChat(
-            args.title, args.isChannel, args.isForum, args.description, null, 0, false
+            args.title, args.isForum, args.isChannel, args.description, null, 0, false
         )
         activeClient.send(create) { result ->
             when (result) {

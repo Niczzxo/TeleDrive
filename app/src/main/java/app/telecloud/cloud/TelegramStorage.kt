@@ -66,8 +66,9 @@ enum class StorageCategory(val roomTitle: String, val topicIconColor: Int) {
  * The ONE place that decides how a TeleCloud supergroup is created.
  *
  * Regression guard for the v0.4.3 bug: createRoom passed
- * CreateNewSupergroupChat(title, true, false, ...), which is
- * isChannel = true, isForum = false, so Telegram made CHANNELS with no
+ * CreateNewSupergroupChat positional args in the wrong order. TDLib
+ * order is (title, isForum, isChannel); passing channel/forum swapped
+ * made Telegram create CHANNELS with no
  * topics and setup then failed before the TeleCloud tab step. Every
  * TeleCloud room and folder group must be a private forum GROUP:
  * isChannel = false, isForum = true. Both creation sites
@@ -1613,6 +1614,7 @@ class TelegramStorage(
         fun searchOnServer() {
             val search = TdApi.SearchChatsOnServer().apply {
                 query = "TeleCloud"
+                typeFilter = null
                 limit = 100
             }
             send(search) { result, error ->
@@ -2827,7 +2829,7 @@ class TelegramStorage(
             "Private TeleCloud storage room. Files here belong to your account."
         )
         val create = TdApi.CreateNewSupergroupChat(
-            args.title, args.isChannel, args.isForum, args.description,
+            args.title, args.isForum, args.isChannel, args.description,
             null, 0, false
         )
         send(create) { result, error ->
