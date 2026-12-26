@@ -79,6 +79,24 @@ data class PlayerFileInfo(
     val audioText: String = "AAC · 44100 Hz · 2 ch · 192 kbps"
 )
 
+/**
+ * Real track choices for the quality, subtitle and audio sheets, filled
+ * in by the player from the open file. Empty option lists keep the
+ * design sample rows, which is only for previews; the video and music
+ * players always pass the file's real tracks plus an honest note when
+ * the file has a single stream and there is nothing to switch to.
+ * Subtitle options start with Off and Auto, then any embedded track
+ * names and the loaded subtitle file name.
+ */
+data class PlayerTrackOptions(
+    val qualityOptions: List<String> = emptyList(),
+    val qualityNote: String = "",
+    val audioTrackOptions: List<String> = emptyList(),
+    val audioTrackNote: String = "",
+    val subtitleTrackOptions: List<String> = listOf("Off", "Auto"),
+    val subtitleNote: String = "No subtitle tracks in this file."
+)
+
 val TcPlayerSpeedOptions: List<Float> =
     listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f)
 
@@ -129,6 +147,7 @@ fun VideoPlayerMoreSheet(
     onOpenWithAnotherApp: () -> Unit = {},
     onRotateScreen: () -> Unit = {},
     onLoadSubtitleFile: () -> Unit = {},
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
     PlayerMoreSheet(
@@ -148,6 +167,7 @@ fun VideoPlayerMoreSheet(
         onOpenWithAnotherApp = onOpenWithAnotherApp,
         onRotateScreen = onRotateScreen,
         onLoadSubtitleFile = onLoadSubtitleFile,
+        trackOptions = trackOptions,
         darkTheme = darkTheme
     )
 }
@@ -174,6 +194,7 @@ fun AudioPlayerMoreSheet(
     onEqualizerStateChange: (EqualizerState) -> Unit = {},
     audioSessionId: Int = 0,
     equalizerController: EqualizerController? = null,
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
     PlayerMoreSheet(
@@ -193,6 +214,7 @@ fun AudioPlayerMoreSheet(
         onOpenWithAnotherApp = {},
         onRotateScreen = {},
         onLoadSubtitleFile = {},
+        trackOptions = trackOptions,
         darkTheme = darkTheme
     )
 }
@@ -215,6 +237,7 @@ private fun PlayerMoreSheet(
     onOpenWithAnotherApp: () -> Unit,
     onRotateScreen: () -> Unit,
     onLoadSubtitleFile: () -> Unit,
+    trackOptions: PlayerTrackOptions,
     darkTheme: Boolean
 ) {
     var subSheet by remember { mutableStateOf(PlayerSubSheet.More) }
@@ -286,11 +309,13 @@ private fun PlayerMoreSheet(
                 ) { subSheet = PlayerSubSheet.Settings }
             }
             PlayerSubSheet.Speed -> PlaybackSpeedContent(state, onStateChange, colors)
-            PlayerSubSheet.Quality -> QualityContent(state, onStateChange, colors)
+            PlayerSubSheet.Quality -> QualityContent(state, onStateChange, colors, trackOptions = trackOptions)
             PlayerSubSheet.Subtitles -> SubtitlesContent(
-                state, onStateChange, colors, onLoadSubtitleFile
+                state, onStateChange, colors, onLoadSubtitleFile, trackOptions
             )
-            PlayerSubSheet.AudioTrack -> AudioTrackContent(state, onStateChange, colors)
+            PlayerSubSheet.AudioTrack -> AudioTrackContent(
+                state, onStateChange, colors, trackOptions
+            )
             PlayerSubSheet.Equalizer -> EqualizerSheetContent(
                 state = equalizerState,
                 onStateChange = onEqualizerStateChange,
@@ -352,10 +377,11 @@ fun QualitySheet(
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
     sampleQualityLabel: String = "1080p · 30 fps · 8.0 Mbps",
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
-        QualityContent(state, onStateChange, colors, sampleQualityLabel)
+        QualityContent(state, onStateChange, colors, sampleQualityLabel, trackOptions)
     }
 }
 
@@ -365,10 +391,11 @@ fun SubtitlesSheet(
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
     onLoadSubtitleFile: () -> Unit = {},
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
-        SubtitlesContent(state, onStateChange, colors, onLoadSubtitleFile)
+        SubtitlesContent(state, onStateChange, colors, onLoadSubtitleFile, trackOptions)
     }
 }
 
@@ -377,10 +404,11 @@ fun AudioTrackSheet(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
     darkTheme: Boolean = isSystemInDarkTheme()
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
-        AudioTrackContent(state, onStateChange, colors)
+        AudioTrackContent(state, onStateChange, colors, trackOptions)
     }
 }
 
@@ -516,13 +544,26 @@ private fun QualityContent(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     colors: PlayerSheetColors,
-    sampleQualityLabel: String = "1080p · 30 fps · 8.0 Mbps"
+    sampleQualityLabel: String = "1080p · 30 fps · 8.0 Mbps",
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions()
 ) {
     PlayerSheetTitle("Quality", colors)
-    listOf("Auto", sampleQualityLabel).forEach { option ->
+    val options = trackOptions.qualityOptions.ifEmpty {
+        listOf("Auto", sampleQualityLabel)
+    }
+    options.forEach { option ->
         PlayerSheetChoiceRow(option, state.quality == option, colors) {
             onStateChange(state.copy(quality = option))
         }
+    }
+    if (trackOptions.qualityNote.isNotBlank()) {
+        Text(
+            trackOptions.qualityNote,
+            color = colors.subText,
+            fontSize = 14.5.sp,
+            lineHeight = 21.sp,
+            modifier = Modifier.padding(vertical = 6.dp)
+        )
     }
 }
 
@@ -531,16 +572,17 @@ private fun SubtitlesContent(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     colors: PlayerSheetColors,
-    onLoadSubtitleFile: () -> Unit
+    onLoadSubtitleFile: () -> Unit,
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions()
 ) {
     PlayerSheetTitle("Subtitles", colors)
-    listOf("Off", "Auto").forEach { option ->
+    trackOptions.subtitleTrackOptions.forEach { option ->
         PlayerSheetChoiceRow(option, state.subtitleTrack == option, colors) {
             onStateChange(state.copy(subtitleTrack = option))
         }
     }
     Text(
-        "No subtitle tracks in this file.",
+        trackOptions.subtitleNote,
         color = colors.subText,
         fontSize = 14.5.sp,
         lineHeight = 21.sp,
@@ -587,13 +629,26 @@ private fun SubtitlesContent(
 private fun AudioTrackContent(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
-    colors: PlayerSheetColors
+    colors: PlayerSheetColors,
+    trackOptions: PlayerTrackOptions = PlayerTrackOptions()
 ) {
     PlayerSheetTitle("Audio track", colors)
-    listOf("Off", "Auto", "Stereo · AAC").forEach { option ->
+    val options = trackOptions.audioTrackOptions.ifEmpty {
+        listOf("Off", "Auto", "Stereo · AAC")
+    }
+    options.forEach { option ->
         PlayerSheetChoiceRow(option, state.audioTrack == option, colors) {
             onStateChange(state.copy(audioTrack = option))
         }
+    }
+    if (trackOptions.audioTrackNote.isNotBlank()) {
+        Text(
+            trackOptions.audioTrackNote,
+            color = colors.subText,
+            fontSize = 14.5.sp,
+            lineHeight = 21.sp,
+            modifier = Modifier.padding(vertical = 6.dp)
+        )
     }
 }
 

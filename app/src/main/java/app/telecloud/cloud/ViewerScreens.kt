@@ -8,12 +8,21 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.ExifInterface
+import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import android.widget.Toast
+import android.view.SurfaceHolder
 import android.view.View
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -58,6 +67,7 @@ import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -67,6 +77,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
@@ -102,6 +114,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -111,6 +124,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,6 +132,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -131,13 +148,17 @@ import kotlin.math.roundToInt
  * MediaItem, a Song or a cloud file onto it without a shared model change.
  * [sizeBytes] below zero means unknown. [subtitleText] is shown as the
  * caption line when subtitles are on; leave it null for no caption line.
+ * [dateAddedMs] and [location] feed the photo viewer's time and location
+ * caption; zero or blank hides that part of the caption.
  */
 data class ViewerMediaItem(
     val uri: Uri,
     val name: String,
     val sizeBytes: Long = -1L,
     val isUploaded: Boolean = false,
-    val subtitleText: String? = null
+    val subtitleText: String? = null,
+    val dateAddedMs: Long = 0L,
+    val location: String = ""
 )
 
 private fun viewerMetaText(item: ViewerMediaItem, index: Int, total: Int): String {
@@ -328,7 +349,35 @@ fun PhotoViewerScreen(
                                 color = TcMutedNow, fontSize = 14.sp
                             )
                             Spacer(Modifier.height(10.dp))
-                            ViewerMoreRow(Icons.Default.Info, "File info", viewerMetaText(currentItem, pagerState.currentPage, items.size)) {
+                            var starred by remember(currentItem.uri) {
+                                mutableStateOf(MediaStars.isStarred(context, currentItem.uri))
+                            }
+                            ViewerMoreRow(
+                                if (starred) Icons.Default.Star else Icons.Default.StarBorder,
+                                if (starred) "Remove star" else "Star",
+                                "Shows in Library \u203a Starred",
+                                tint = if (starred) TcStarGold else null
+                            ) {
+                                starred = MediaStars.toggle(context, currentItem.uri)
+                                Toast.makeText(
+                                    context,
+                                    if (starred) "Starred, find it in Library \u203a Starred"
+                                    else "Removed from Starred",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            ViewerMoreRow(
+                                Icons.Default.Info, "File info",
+                                listOfNotNull(
+                                    if (currentItem.sizeBytes >= 0) {
+                                        tcFormatSize(currentItem.sizeBytes)
+                                    } else null,
+                                    currentItem.location.ifBlank {
+                                        if (currentItem.isUploaded) "Uploaded"
+                                        else "On this device"
+                                    }
+                                ).joinToString(" \u00b7 ")
+                            ) {
                                 showMore = false; showInfo = true
                             }
                             ViewerMoreRow(
@@ -343,13 +392,16 @@ fun PhotoViewerScreen(
                                 if (currentItem.isUploaded) onDownload?.invoke(currentItem)
                                 else onUpload?.invoke(currentItem)
                             }
-                            ViewerMoreRow(Icons.Default.Share, "Share", "Share this photo") {
+                            ViewerMoreRow(Icons.Default.Share, "Share", "Create a Telegram file link") {
                                 showMore = false
                                 if (onShare != null) onShare(currentItem)
                                 else launchViewerShare(context, currentItem, isVideo = false)
                             }
                             if (onDelete != null) {
-                                ViewerMoreRow(Icons.Default.Delete, "Delete", "", danger = true) {
+                                ViewerMoreRow(
+                                    Icons.Default.Delete, "Delete",
+                                    "Moves to recycle bin for 30 days", danger = true
+                                ) {
                                     showMore = false; onDelete(currentItem)
                                 }
                             }
@@ -377,6 +429,77 @@ fun PhotoViewerScreen(
                             }
                         }
                     )
+                }
+            }
+        }
+
+        // Time and location caption over the photo, bottom-left like the
+        // UI file, sitting above the footer actions. Hides with chrome.
+        if (currentItem.dateAddedMs > 0L || currentItem.location.isNotBlank()) {
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { chromeSlidePx },
+                exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { chromeSlidePx },
+                modifier = Modifier.align(Alignment.BottomStart)
+            ) {
+                Column(
+                    Modifier.navigationBarsPadding()
+                        .padding(start = 18.dp, end = 18.dp, bottom = 108.dp)
+                ) {
+                    if (currentItem.dateAddedMs > 0L) {
+                        val date = java.util.Date(currentItem.dateAddedMs)
+                        val timeText = java.text.SimpleDateFormat(
+                            "h:mm", java.util.Locale.US
+                        ).format(date)
+                        val amPm = java.text.SimpleDateFormat(
+                            "a", java.util.Locale.US
+                        ).format(date)
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Text(
+                                timeText, color = Color.White, fontSize = 43.sp,
+                                fontWeight = FontWeight.Light,
+                                style = TextStyle(
+                                    shadow = Shadow(
+                                        Color.Black.copy(alpha = 0.55f),
+                                        Offset(0f, 2f), 12f
+                                    )
+                                )
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                amPm, color = Color.White, fontSize = 17.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                                style = TextStyle(
+                                    shadow = Shadow(
+                                        Color.Black.copy(alpha = 0.55f),
+                                        Offset(0f, 2f), 12f
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    if (currentItem.location.isNotBlank()) {
+                        Spacer(Modifier.height(7.dp))
+                        Row(
+                            Modifier.clip(RoundedCornerShape(6.dp))
+                                .background(Color.White.copy(alpha = 0.30f))
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.LocationOn, null, tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                currentItem.location.uppercase(),
+                                color = Color.White, fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold, letterSpacing = 0.54.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -456,6 +579,7 @@ private fun ViewerMoreRow(
     title: String,
     subtitle: String,
     danger: Boolean = false,
+    tint: Color? = null,
     onClick: () -> Unit
 ) {
     Row(
@@ -465,7 +589,7 @@ private fun ViewerMoreRow(
     ) {
         Icon(
             icon, null,
-            tint = if (danger) Color(0xFFB3261E) else TcInkNow,
+            tint = tint ?: if (danger) Color(0xFFB3261E) else TcInkNow,
             modifier = Modifier.size(24.dp)
         )
         Spacer(Modifier.width(14.dp))
@@ -701,6 +825,96 @@ private class TcVideoView(context: Context) : VideoView(context) {
     }
 }
 
+/** Real track labels from MediaPlayer, mapped to player track indices. */
+private data class PlayerTrackLabels(
+    val video: Map<String, Int>,
+    val audio: Map<String, Int>,
+    val subtitles: Map<String, Int>
+)
+
+private fun uniqueTrackLabel(base: String, taken: Set<String>): String {
+    if (base !in taken) return base
+    var suffix = 2
+    while ("$base ($suffix)" in taken) suffix++
+    return "$base ($suffix)"
+}
+
+private fun readPlayerTracks(player: MediaPlayer): PlayerTrackLabels {
+    val video = linkedMapOf<String, Int>()
+    val audio = linkedMapOf<String, Int>()
+    val subtitles = linkedMapOf<String, Int>()
+    val infos = runCatching { player.trackInfo }.getOrNull().orEmpty()
+    infos.forEachIndexed { index, info ->
+        val format = runCatching { info.format }.getOrNull()
+        val language = runCatching { info.language }.getOrNull()
+            ?.takeIf { it.isNotBlank() && it != "und" }
+            ?.uppercase()
+        val mime = format?.let {
+            runCatching { it.getString(MediaFormat.KEY_MIME) }.getOrNull()
+        }
+        val codec = mime?.substringAfterLast('/')?.uppercase()
+        fun intKey(key: String): Int? = format?.let {
+            runCatching {
+                if (it.containsKey(key)) it.getInteger(key) else null
+            }.getOrNull()
+        }
+        when (info.trackType) {
+            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_VIDEO -> {
+                val height = intKey(MediaFormat.KEY_HEIGHT)
+                val width = intKey(MediaFormat.KEY_WIDTH)
+                val fps = format?.let {
+                    runCatching {
+                        if (it.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            it.getFloat(MediaFormat.KEY_FRAME_RATE)
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                }
+                val bitrate = intKey(MediaFormat.KEY_BIT_RATE)
+                val parts = mutableListOf<String>()
+                when {
+                    height != null && height > 0 -> parts += "${height}p"
+                    width != null && height != null -> parts += "$width×$height"
+                    codec != null -> parts += codec
+                    else -> parts += "Video track ${video.size + 1}"
+                }
+                if (fps != null && fps > 0f) parts += "${fps.roundToInt()} fps"
+                if (bitrate != null && bitrate > 0) {
+                    parts += String.format(
+                        java.util.Locale.US, "%.1f Mbps", bitrate / 1_000_000f
+                    )
+                }
+                val label = uniqueTrackLabel(parts.joinToString(" · "), video.keys)
+                video[label] = index
+            }
+            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO -> {
+                val channels = intKey(MediaFormat.KEY_CHANNEL_COUNT)
+                val parts = mutableListOf<String>()
+                if (language != null) parts += language
+                parts += when (channels) {
+                    1 -> "Mono"
+                    2 -> "Stereo"
+                    null -> "Audio track ${audio.size + 1}"
+                    else -> "$channels ch"
+                }
+                if (codec != null) parts += codec
+                val label = uniqueTrackLabel(parts.joinToString(" · "), audio.keys)
+                audio[label] = index
+            }
+            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE,
+            MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT -> {
+                val base = language?.let { "$it subtitles" }
+                    ?: "Subtitle track ${subtitles.size + 1}"
+                val label = uniqueTrackLabel(base, subtitles.keys)
+                subtitles[label] = index
+            }
+            else -> Unit
+        }
+    }
+    return PlayerTrackLabels(video, audio, subtitles)
+}
+
 private const val HUD_VOLUME = 0
 private const val HUD_BRIGHTNESS = 1
 private const val HUD_SEEK = 2
@@ -718,12 +932,27 @@ private const val HUD_SEEK = 2
  * [onNext], rotate to match video, captions line from
  * [ViewerMediaItem.subtitleText], and the More, speed and subtitles sheets.
  *
- * Coordinator-owned: upload, download and subtitle file loading callbacks,
- * picture-in-picture entry (the activity must opt in and handle Home),
- * persisting the position from [onPositionChange] (called about every
- * 400 ms while composed), and keeping audio alive in the background, which
- * needs a foreground service. Quality and non-Off audio tracks are state
- * only because VideoView exposes a single stream.
+ * Subtitles: the Load subtitle file row opens a file picker for .srt,
+ * .vtt and .ass files, parsed by [SubtitleParser] and shown in sync with
+ * the position, with the text size and background box style settings.
+ * Embedded subtitle, audio and video tracks reported by MediaPlayer are
+ * listed in their sheets and selected with selectTrack; a file with a
+ * single stream says so in the sheet instead of offering fake choices.
+ * [onLoadSubtitleFile] is kept for compatibility but the built-in picker
+ * is used.
+ *
+ * Picture-in-picture: the PiP button enters PiP directly, and Home press
+ * enters it while playing when the PiP on Home setting is on (MainActivity
+ * forwards onUserLeaveHint to [PipController]). Background audio: while
+ * "Keep playing video audio in background" is on, this screen registers
+ * with [PlaybackHub] so [PlaybackService] shows the media notification
+ * and lock screen controls, and the video surface is detached when the
+ * app stops so the audio keeps playing. With the setting off, playback
+ * pauses when the app goes to the background.
+ *
+ * Coordinator-owned: upload and download callbacks, and persisting the
+ * position from [onPositionChange] (called about every 200 ms while
+ * composed).
  */
 @Composable
 fun VideoViewerScreen(
@@ -732,8 +961,8 @@ fun VideoViewerScreen(
     total: Int = 1,
     settings: PlayerSettingsState = PlayerSettingsState(),
     onSettingsChange: (PlayerSettingsState) -> Unit = {},
-    equalizerState: EqualizerState = EqualizerState(),
-    onEqualizerStateChange: (EqualizerState) -> Unit = {},
+    equalizerState: EqualizerState = SharedEqualizer.state,
+    onEqualizerStateChange: (EqualizerState) -> Unit = { SharedEqualizer.state = it },
     fileInfo: PlayerFileInfo? = null,
     startPositionMs: Long = 0L,
     onPositionChange: (Long) -> Unit = {},
@@ -759,6 +988,7 @@ fun VideoViewerScreen(
     val currentSettings by rememberUpdatedState(settings)
     val currentOnSettingsChange by rememberUpdatedState(onSettingsChange)
     val currentOnNext by rememberUpdatedState(onNext)
+    val currentOnPrevious by rememberUpdatedState(onPrevious)
     val currentOnPositionChange by rememberUpdatedState(onPositionChange)
     val currentOnAudioSessionId by rememberUpdatedState(onAudioSessionId)
 
@@ -778,6 +1008,28 @@ fun VideoViewerScreen(
     var showMore by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
     var showSubtitles by remember { mutableStateOf(false) }
+    var inPip by remember { mutableStateOf(false) }
+    var ducked by remember { mutableStateOf(false) }
+    var loadedSubtitle by remember(item.uri) { mutableStateOf<SubtitleTrack?>(null) }
+    var embeddedCueText by remember(item.uri) { mutableStateOf<String?>(null) }
+    var qualityOptions by remember(item.uri) { mutableStateOf(listOf("Auto")) }
+    var qualityNote by remember(item.uri) { mutableStateOf("") }
+    var audioTrackOptions by remember(item.uri) {
+        mutableStateOf(listOf("Off", "Auto"))
+    }
+    var audioTrackNote by remember(item.uri) { mutableStateOf("") }
+    var embeddedSubtitleLabels by remember(item.uri) {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    var videoTrackIndices by remember(item.uri) {
+        mutableStateOf<Map<String, Int>>(emptyMap())
+    }
+    var audioTrackIndices by remember(item.uri) {
+        mutableStateOf<Map<String, Int>>(emptyMap())
+    }
+    var subtitleTrackIndices by remember(item.uri) {
+        mutableStateOf<Map<String, Int>>(emptyMap())
+    }
 
     var hudKind by remember { mutableIntStateOf(HUD_VOLUME) }
     var hudLabel by remember { mutableStateOf<String?>(null) }
@@ -835,6 +1087,126 @@ fun VideoViewerScreen(
         interact()
     }
 
+    fun applyVolume() {
+        val volume = when {
+            currentSettings.audioTrack == "Off" -> 0f
+            ducked -> 0.2f
+            else -> 1f
+        }
+        runCatching { mediaPlayerHolder.value?.setVolume(volume, volume) }
+    }
+
+    // Background playback bridge: notification, lock screen and headset
+    // controls while "Keep playing video audio in background" is on.
+    val playbackClient = remember(item.uri) {
+        object : PlaybackClient {
+            override val playbackTitle: String get() = item.name
+            override val playbackSubtitle: String get() = "TeleCloud video"
+            override val playbackIsPlaying: Boolean get() = isPlaying
+            override val playbackPositionMs: Long get() = positionMs
+            override val playbackDurationMs: Long get() = durationMs
+            override val playbackHasNext: Boolean get() = currentOnNext != null
+            override val playbackHasPrevious: Boolean get() = currentOnPrevious != null
+            override fun playbackPlay() {
+                runCatching { videoViewHolder.value?.start() }
+                isPlaying = true
+                PlaybackHub.refresh()
+            }
+            override fun playbackPause() {
+                runCatching { videoViewHolder.value?.pause() }
+                isPlaying = false
+                PlaybackHub.refresh()
+            }
+            override fun playbackNext() {
+                if (currentOnNext != null) currentOnNext?.invoke()
+                else seekTo(durationMs)
+            }
+            override fun playbackPrevious() {
+                if (currentOnPrevious != null) currentOnPrevious?.invoke()
+                else seekTo(0L)
+            }
+            override fun playbackSeekTo(positionMs: Long) = seekTo(positionMs)
+            override fun playbackStop() {
+                playbackPause()
+                PlaybackHub.unregister(context.applicationContext, this)
+            }
+            override fun playbackSetDucked(duckedNow: Boolean) {
+                ducked = duckedNow
+                applyVolume()
+            }
+        }
+    }
+
+    // Subtitle file picker: .srt, .vtt and .ass files, parsed locally.
+    val subtitleScope = rememberCoroutineScope()
+    val subtitlePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        PipController.suppressAutoPip = false
+        if (uri == null) return@rememberLauncherForActivityResult
+        subtitleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    var name = "Subtitles"
+                    context.contentResolver.query(
+                        uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            cursor.getString(0)?.takeIf { it.isNotBlank() }
+                                ?.let { name = it }
+                        }
+                    }
+                    val text = context.contentResolver.openInputStream(uri)?.use { input ->
+                        input.readBytes().decodeToString()
+                    } ?: error("Could not read that file")
+                    name to SubtitleParser.parse(text, name)
+                }.getOrNull()
+            }
+            when {
+                loaded == null -> Toast.makeText(
+                    context, "Could not read that subtitle file.", Toast.LENGTH_LONG
+                ).show()
+                loaded.second.isEmpty() -> Toast.makeText(
+                    context,
+                    "No subtitles found in that file. Use a .srt, .vtt or .ass file.",
+                    Toast.LENGTH_LONG
+                ).show()
+                else -> {
+                    loadedSubtitle = SubtitleTrack(loaded.first, loaded.second)
+                    embeddedCueText = null
+                    currentOnSettingsChange(
+                        currentSettings.copy(subtitleTrack = loaded.first)
+                    )
+                    Toast.makeText(
+                        context,
+                        "Subtitles loaded: ${loaded.first} (${loaded.second.size} lines)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+    fun suppressPipForExternalScreen() {
+        PipController.suppressAutoPip = true
+        activity?.let { act ->
+            runCatching { act.setPictureInPictureParams(PipController.params(act)) }
+        }
+    }
+
+    fun loadSubtitleFile() {
+        suppressPipForExternalScreen()
+        // Subtitle files have unreliable MIME types, so accept any file
+        // and let the parser judge the content.
+        runCatching { subtitlePicker.launch(arrayOf("*/*")) }
+            .onFailure {
+                PipController.suppressAutoPip = false
+                Toast.makeText(
+                    context, "No file picker available on this device.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+    }
+
     // Release effects and restore window state when the player leaves.
     DisposableEffect(Unit) {
         onDispose {
@@ -849,10 +1221,182 @@ fun VideoViewerScreen(
             }
         }
     }
+    // Track choices belong to one file: a loaded subtitle name or a
+    // named audio/quality track from the previous video does not carry
+    // over. Off choices are kept.
+    LaunchedEffect(item.uri) {
+        val current = currentSettings
+        val reset = current.copy(
+            subtitleTrack = if (current.subtitleTrack in listOf("Off", "Auto")) {
+                current.subtitleTrack
+            } else {
+                "Auto"
+            },
+            quality = "Auto",
+            audioTrack = if (current.audioTrack in listOf("Off", "Auto")) {
+                current.audioTrack
+            } else {
+                "Auto"
+            }
+        )
+        if (reset != current) currentOnSettingsChange(reset)
+    }
+
+    // Reattach the video surface when it is recreated after background
+    // audio detached it.
+    val currentVideoView = videoViewHolder.value
+    DisposableEffect(currentVideoView) {
+        val view = currentVideoView
+        if (view == null) {
+            onDispose { }
+        } else {
+            val callback = object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    mediaPlayerHolder.value?.let { player ->
+                        runCatching { player.setSurface(holder.surface) }
+                    }
+                }
+                override fun surfaceChanged(
+                    holder: SurfaceHolder, format: Int, width: Int, height: Int
+                ) = Unit
+                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            }
+            view.holder.addCallback(callback)
+            onDispose { runCatching { view.holder.removeCallback(callback) } }
+        }
+    }
+
+    // Picture-in-picture: MainActivity forwards Home press and mode
+    // changes through PipController.
+    DisposableEffect(item.uri) {
+        PipController.videoOpen = true
+        PipController.onTogglePlay = { togglePlay() }
+        PipController.onModeChanged = { pip ->
+            inPip = pip
+            if (pip) chromeVisible = false
+        }
+        onDispose { PipController.clear() }
+    }
+    LaunchedEffect(
+        isPlaying, settings.pictureInPictureOnHome, videoWidth, videoHeight
+    ) {
+        PipController.isPlaying = isPlaying
+        PipController.enabledOnHome = settings.pictureInPictureOnHome
+        if (videoWidth > 0) PipController.videoWidth = videoWidth
+        if (videoHeight > 0) PipController.videoHeight = videoHeight
+        // Keeps the PiP play/pause button and auto-enter on Home current.
+        activity?.let { act ->
+            runCatching { act.setPictureInPictureParams(PipController.params(act)) }
+        }
+    }
+
+    // Audio focus while the background service is not in charge (the
+    // service requests focus itself when background audio is on), so
+    // starting a video pauses music and another app can take over.
+    val focusRequestHolder = remember(item.uri) {
+        mutableStateOf<AudioFocusRequest?>(null)
+    }
+    LaunchedEffect(isPlaying, settings.keepAudioInBackground, item.uri) {
+        val manager = audioManager ?: return@LaunchedEffect
+        if (isPlaying && !settings.keepAudioInBackground) {
+            if (focusRequestHolder.value == null) {
+                val request = AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                        ) {
+                            runCatching { videoViewHolder.value?.pause() }
+                            isPlaying = false
+                        }
+                    }
+                    .build()
+                focusRequestHolder.value = request
+                runCatching { manager.requestAudioFocus(request) }
+            }
+        } else {
+            focusRequestHolder.value?.let { request ->
+                runCatching { manager.abandonAudioFocusRequest(request) }
+            }
+            focusRequestHolder.value = null
+        }
+    }
+
+    // Background audio registration follows the player setting.
+    LaunchedEffect(settings.keepAudioInBackground, item.uri) {
+        if (settings.keepAudioInBackground) {
+            PlaybackHub.register(context.applicationContext, playbackClient)
+        } else {
+            PlaybackHub.unregister(context.applicationContext, playbackClient)
+        }
+    }
+
+    // App backgrounded: keep the audio going with the surface detached
+    // when the setting is on, otherwise pause. PiP keeps the activity
+    // started, so it is not affected.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentIsPlaying by rememberUpdatedState(isPlaying)
+    DisposableEffect(lifecycleOwner, item.uri) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (currentSettings.keepAudioInBackground) {
+                        runCatching { mediaPlayerHolder.value?.setSurface(null) }
+                        PlaybackHub.refresh()
+                    } else if (!currentSettings.keepAudioInBackground) {
+                        runCatching { videoViewHolder.value?.pause() }
+                        isPlaying = false
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    PipController.suppressAutoPip = false
+                    val view = videoViewHolder.value
+                    val player = mediaPlayerHolder.value
+                    if (view != null && player != null) {
+                        runCatching {
+                            val surface = view.holder.surface
+                            if (surface != null && surface.isValid) {
+                                player.setSurface(surface)
+                            }
+                        }
+                        // Resume if background audio was playing and the
+                        // system paused the player while stopped.
+                        if (currentSettings.keepAudioInBackground &&
+                            currentIsPlaying &&
+                            !runCatching { player.isPlaying }.getOrDefault(false)
+                        ) {
+                            runCatching { view.start() }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(item.uri) {
         val holder = videoViewHolder
+        val client = playbackClient
         onDispose {
-            if (!currentSettings.keepAudioInBackground) {
+            // Leaving the player inside the app stops playback. If the
+            // whole activity is being destroyed in the background while
+            // background audio is playing, keep it alive under the
+            // notification controls instead.
+            val keepPlaying = currentSettings.keepAudioInBackground &&
+                activity?.isDestroyed == true &&
+                !lifecycleOwner.lifecycle.currentState
+                    .isAtLeast(Lifecycle.State.STARTED)
+            if (!keepPlaying) {
+                PlaybackHub.unregister(context.applicationContext, client)
                 runCatching { holder.value?.stopPlayback() }
             }
         }
@@ -872,7 +1416,8 @@ fun VideoViewerScreen(
             val b = currentSettings.abPointBMs
             if (a != null && b != null && positionMs >= b) seekTo(a)
             currentOnPositionChange(positionMs)
-            delay(400)
+            if (currentSettings.keepAudioInBackground) PlaybackHub.refresh()
+            delay(200)
         }
     }
 
@@ -918,12 +1463,64 @@ fun VideoViewerScreen(
         if (!wasPlaying) runCatching { player.pause() }
     }
 
-    // Audio track Off mutes; other choices keep the single VideoView stream.
-    LaunchedEffect(settings.audioTrack, prepared, item.uri) {
+    // Audio track: Off mutes, a named track is selected on the player,
+    // Auto selects the first audio track.
+    LaunchedEffect(settings.audioTrack, prepared, audioTrackIndices, ducked) {
         val player = mediaPlayerHolder.value ?: return@LaunchedEffect
         if (!prepared) return@LaunchedEffect
-        val volume = if (settings.audioTrack == "Off") 0f else 1f
-        runCatching { player.setVolume(volume, volume) }
+        applyVolume()
+        val index = audioTrackIndices[settings.audioTrack]
+            ?: if (settings.audioTrack == "Auto") {
+                audioTrackIndices.values.firstOrNull()
+            } else {
+                null
+            }
+        if (index != null && audioTrackIndices.size > 1) {
+            runCatching { player.selectTrack(index) }
+        }
+    }
+
+    // Quality: a named video stream is selected on the player. Most
+    // files have one video stream, which the sheet says honestly.
+    LaunchedEffect(settings.quality, prepared, videoTrackIndices) {
+        val player = mediaPlayerHolder.value ?: return@LaunchedEffect
+        if (!prepared) return@LaunchedEffect
+        val index = videoTrackIndices[settings.quality]
+        if (index != null && videoTrackIndices.size > 1) {
+            runCatching { player.selectTrack(index) }
+        }
+    }
+
+    // Subtitles: Off deselects embedded tracks, a named embedded track
+    // is selected, Auto uses the loaded file when there is one and
+    // otherwise the first embedded track. A loaded file name means the
+    // overlay reads cues from that file.
+    LaunchedEffect(
+        settings.subtitleTrack, prepared, subtitleTrackIndices, loadedSubtitle
+    ) {
+        val player = mediaPlayerHolder.value ?: return@LaunchedEffect
+        if (!prepared) return@LaunchedEffect
+        val loaded = loadedSubtitle
+        val embeddedIndex = when {
+            settings.subtitleTrack == "Off" -> null
+            loaded != null && settings.subtitleTrack == loaded.name -> null
+            settings.subtitleTrack == "Auto" ->
+                if (loaded != null) null else subtitleTrackIndices.values.firstOrNull()
+            else -> subtitleTrackIndices[settings.subtitleTrack]
+        }
+        if (embeddedIndex != null) {
+            runCatching { player.selectTrack(embeddedIndex) }
+        } else {
+            subtitleTrackIndices.values.forEach { index ->
+                runCatching { player.deselectTrack(index) }
+            }
+            if (settings.subtitleTrack == "Off" ||
+                (loaded != null && settings.subtitleTrack == loaded.name) ||
+                (settings.subtitleTrack == "Auto" && loaded != null)
+            ) {
+                embeddedCueText = null
+            }
+        }
     }
 
     LaunchedEffect(equalizerState, audioSessionId) {
@@ -931,6 +1528,33 @@ fun VideoViewerScreen(
     }
 
     val captionsOn = settings.subtitleTrack != "Off"
+    val loaded = loadedSubtitle
+    val loadedCueText = if (
+        captionsOn && loaded != null &&
+        (settings.subtitleTrack == "Auto" || settings.subtitleTrack == loaded.name)
+    ) {
+        SubtitleParser.cueAt(loaded.cues, positionMs)?.text
+    } else {
+        null
+    }
+    val captionText = loadedCueText
+        ?: if (captionsOn) embeddedCueText ?: item.subtitleText else null
+    val sheetTrackOptions = PlayerTrackOptions(
+        qualityOptions = qualityOptions,
+        qualityNote = qualityNote,
+        audioTrackOptions = audioTrackOptions,
+        audioTrackNote = audioTrackNote,
+        subtitleTrackOptions = listOf("Off", "Auto") + embeddedSubtitleLabels +
+            listOfNotNull(loaded?.name),
+        subtitleNote = when {
+            loaded != null ->
+                "Loaded file: ${loaded.name} (${loaded.cues.size} lines). " +
+                    "Auto uses the loaded file."
+            embeddedSubtitleLabels.isNotEmpty() -> ""
+            else -> "No subtitle tracks in this file. " +
+                "Load a subtitle file to show captions."
+        }
+    )
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -982,6 +1606,57 @@ fun VideoViewerScreen(
                                         } else {
                                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                         }
+                                }
+                                // Real tracks from the file for the
+                                // quality, audio and subtitle sheets.
+                                val trackLabels = readPlayerTracks(player)
+                                videoTrackIndices = trackLabels.video
+                                audioTrackIndices = trackLabels.audio
+                                subtitleTrackIndices = trackLabels.subtitles
+                                embeddedSubtitleLabels =
+                                    trackLabels.subtitles.keys.toList()
+                                qualityOptions =
+                                    listOf("Auto") + trackLabels.video.keys
+                                qualityNote = if (trackLabels.video.size <= 1) {
+                                    "This file has one video stream, so there " +
+                                        "is no other quality to switch to."
+                                } else {
+                                    ""
+                                }
+                                audioTrackOptions =
+                                    listOf("Off", "Auto") + trackLabels.audio.keys
+                                audioTrackNote = if (trackLabels.audio.size <= 1) {
+                                    "This file has one audio track, so there " +
+                                        "is no other track to switch to. " +
+                                        "Off mutes the video."
+                                } else {
+                                    ""
+                                }
+                                runCatching {
+                                    player.setOnTimedTextListener { _, text ->
+                                        embeddedCueText = text?.text
+                                            ?.takeIf { it.isNotBlank() }
+                                    }
+                                }
+                                if (Build.VERSION.SDK_INT >= 28) {
+                                    runCatching {
+                                        player.setOnSubtitleDataListener { _, data ->
+                                            val raw = runCatching {
+                                                String(
+                                                    data.data,
+                                                    Charsets.UTF_8
+                                                )
+                                            }.getOrDefault("")
+                                            val readable = raw.trim().takeIf {
+                                                it.isNotBlank() && it.all { ch ->
+                                                    !ch.isISOControl() || ch == '\n'
+                                                }
+                                            }
+                                            if (readable != null) {
+                                                embeddedCueText = readable
+                                            }
+                                        }
+                                    }
                                 }
                                 prepared = true
                                 start()
@@ -1177,12 +1852,16 @@ fun VideoViewerScreen(
                 }
         )
 
-        // Caption line.
-        if (captionsOn && !item.subtitleText.isNullOrBlank()) {
+        // Caption line: loaded subtitle file cue, embedded cue, or the
+        // static caption text passed in by the caller.
+        if (!captionText.isNullOrBlank()) {
             Box(
                 Modifier.align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 128.dp, start = 24.dp, end = 24.dp)
+                    .padding(
+                        bottom = if (inPip) 16.dp else 128.dp,
+                        start = 24.dp, end = 24.dp
+                    )
                     .clip(RoundedCornerShape(8.dp))
                     .background(
                         if (settings.subtitleBackgroundBox) {
@@ -1194,9 +1873,10 @@ fun VideoViewerScreen(
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Text(
-                    item.subtitleText.orEmpty(),
+                    captionText.orEmpty(),
                     color = Color.White,
                     fontSize = (16f * settings.subtitleTextSizePercent / 100f).sp,
+                    lineHeight = (21f * settings.subtitleTextSizePercent / 100f).sp,
                     textAlign = TextAlign.Center
                 )
             }
@@ -1254,7 +1934,7 @@ fun VideoViewerScreen(
             }
         }
 
-        if (locked) {
+        if (locked && !inPip) {
             Box(
                 Modifier.align(Alignment.BottomStart)
                     .navigationBarsPadding()
@@ -1273,7 +1953,7 @@ fun VideoViewerScreen(
         }
 
         AnimatedVisibility(
-            visible = chromeVisible && !locked,
+            visible = chromeVisible && !locked && !inPip,
             enter = fadeIn(tween(250)),
             exit = fadeOut(tween(250))
         ) {
@@ -1331,7 +2011,19 @@ fun VideoViewerScreen(
                             tint = Color.White, modifier = Modifier.size(24.dp)
                         )
                     }
-                    IconButton(onClick = { interact(); onPictureInPicture() }) {
+                    IconButton(onClick = {
+                        interact()
+                        val act = activity
+                        val entered = act != null && PipController.enter(act)
+                        if (!entered) {
+                            onPictureInPicture()
+                            Toast.makeText(
+                                context,
+                                "Picture in picture is not available on this device.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }) {
                         Icon(
                             Icons.Default.PictureInPictureAlt, "Picture in picture",
                             tint = Color.White, modifier = Modifier.size(24.dp)
@@ -1552,15 +2244,18 @@ fun VideoViewerScreen(
                 if (item.isUploaded) onDownload?.invoke(item) else onUpload?.invoke(item)
             },
             onShare = {
+                suppressPipForExternalScreen()
                 if (onShare != null) onShare(item)
                 else launchViewerShare(context, item, isVideo = true)
             },
             onOpenWithAnotherApp = {
+                suppressPipForExternalScreen()
                 if (onOpenWithAnotherApp != null) onOpenWithAnotherApp(item)
                 else launchViewerOpenWith(context, item)
             },
             onRotateScreen = { cycleRotation() },
-            onLoadSubtitleFile = { onLoadSubtitleFile?.invoke() },
+            onLoadSubtitleFile = { loadSubtitleFile() },
+            trackOptions = sheetTrackOptions,
             darkTheme = darkTheme
         )
     }
@@ -1577,7 +2272,8 @@ fun VideoViewerScreen(
             state = settings,
             onStateChange = onSettingsChange,
             onDismiss = { showSubtitles = false },
-            onLoadSubtitleFile = { onLoadSubtitleFile?.invoke() },
+            onLoadSubtitleFile = { loadSubtitleFile() },
+            trackOptions = sheetTrackOptions,
             darkTheme = darkTheme
         )
     }

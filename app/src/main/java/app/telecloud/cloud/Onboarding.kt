@@ -3,6 +3,8 @@ package app.telecloud.cloud
 import android.Manifest
 import android.content.Context
 import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -15,18 +17,21 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -67,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -115,7 +121,13 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
     var lastTapMs by remember { mutableLongStateOf(0L) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
+        Toast.makeText(
+            context,
+            if (results.values.any { it }) "Storage access allowed"
+            else "Access denied, you can allow it later in Settings",
+            Toast.LENGTH_SHORT
+        ).show()
         markOnboardingDone(context)
         onFinished()
     }
@@ -124,6 +136,10 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
         markOnboardingDone(context)
         onFinished()
     }
+
+    // Back walks to the previous onboarding page (primer back to the
+    // last page); on the first page it falls through to the system.
+    BackHandler(enabled = page > 0) { page -= 1 }
 
     fun goTo(next: Int) {
         val now = System.currentTimeMillis()
@@ -151,7 +167,16 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                         Modifier.height(36.dp)
                             .tcPressableGlass(
                                 CircleShape,
-                                { if (page < 4) goTo(4) else finish() },
+                                {
+                                    if (page < 4) goTo(4) else {
+                                        Toast.makeText(
+                                            context,
+                                            "Skipped, allow access anytime in Settings",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        finish()
+                                    }
+                                },
                                 strong = true, small = true, pressedScale = 0.94f
                             )
                             .padding(horizontal = 18.dp),
@@ -159,7 +184,7 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                     ) {
                         Text(
                             if (page < 4) "Skip" else "Not now",
-                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp,
                             color = if (palette.dark) palette.muted else Color(0xFF333E4B)
                         )
                     }
@@ -222,8 +247,8 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                     )
                 }
             } else {
-                TcActionPill(
-                    text = "Allow access",
+                PrimerAllowPill(
+                    animationsEnabled = animationsEnabled,
                     onClick = {
                         val permissions = mutableListOf<String>()
                         if (Build.VERSION.SDK_INT >= 33) {
@@ -380,7 +405,7 @@ private fun MockRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            Modifier.size(36.dp)
+            Modifier.size(40.dp)
                 .tcGlassSurface(
                     RoundedCornerShape(12.dp), small = true,
                     fillColors = if (skeleton) {
@@ -392,7 +417,7 @@ private fun MockRow(
             contentAlignment = Alignment.Center
         ) {
             if (!skeleton) {
-                Icon(icon, null, tint = tileFg, modifier = Modifier.size(18.dp))
+                Icon(icon, null, tint = tileFg, modifier = Modifier.size(20.dp))
             }
         }
         Spacer(Modifier.width(11.dp))
@@ -469,7 +494,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(contentAlignment = Alignment.Center) {
                 Box(
-                    Modifier.size(134.dp)
+                    Modifier.size(158.dp)
                         .tcGlassSurface(
                             CircleShape,
                             strong = complete,
@@ -489,16 +514,16 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         }
                     )
                 }
-                Canvas(Modifier.size(140.dp)) {
+                Canvas(Modifier.size(164.dp)) {
                     if (ringProgress > 0f) {
                         drawArc(
                             color = palette.ink.copy(alpha = ringAlpha),
                             startAngle = -90f,
                             sweepAngle = 360f * ringProgress,
                             useCenter = false,
-                            topLeft = Offset(3.dp.toPx(), 3.dp.toPx()),
+                            topLeft = Offset(4.dp.toPx(), 4.dp.toPx()),
                             size = androidx.compose.ui.geometry.Size(
-                                size.width - 6.dp.toPx(), size.height - 6.dp.toPx()
+                                size.width - 8.dp.toPx(), size.height - 8.dp.toPx()
                             ),
                             style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                         )
@@ -534,7 +559,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         )
                     )
                     Box(
-                        Modifier.offset(y = (86 + chipY).dp)
+                        Modifier.offset(y = (98 + chipY).dp)
                             .size(30.dp)
                             .graphicsLayer {
                                 alpha = chipAlpha
@@ -553,9 +578,16 @@ private fun BackupPage(animationsEnabled: Boolean) {
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
         Box(
-            Modifier.fillMaxWidth().graphicsLayer { alpha = mockAlpha },
+            Modifier.fillMaxWidth()
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    val overlap = 38.dp.roundToPx()
+                    layout(placeable.width, (placeable.height - overlap).coerceAtLeast(0)) {
+                        placeable.placeRelative(0, -overlap)
+                    }
+                }
+                .graphicsLayer { alpha = mockAlpha },
             contentAlignment = Alignment.Center
         ) {
             MockCard {
@@ -584,13 +616,13 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         MockRow(icon, tile.first, tile.second, name, size) {
                             when {
                                 isDone -> Box(
-                                    Modifier.size(23.dp).clip(CircleShape)
+                                    Modifier.size(27.dp).clip(CircleShape)
                                         .background(TcGreen),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         Icons.Default.Check, null, tint = Color.White,
-                                        modifier = Modifier.size(13.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                                 isActive -> Text(
@@ -605,7 +637,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         }
                         if (isActive) {
                             Box(
-                                Modifier.padding(start = 47.dp, bottom = 4.dp)
+                                Modifier.padding(start = 51.dp, bottom = 4.dp)
                                     .fillMaxWidth(0.8f).height(4.dp)
                                     .clip(CircleShape).background(TcSegmentTrackNow)
                             ) {
@@ -633,6 +665,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
 
 @Composable
 private fun SearchPage(animationsEnabled: Boolean) {
+    val context = LocalContext.current
     val palette = tcCurrentPalette()
     val t = rememberLoopElapsed(animationsEnabled, periodMs = 5600, endValue = 4200)
     // 0 skeleton+placeholder, 1 typing, 2 results (All), 3 matched (Photos)
@@ -692,7 +725,14 @@ private fun SearchPage(animationsEnabled: Boolean) {
             TcEqualPillGroup(
                 labels = listOf("All", "Photos", "Docs", "Videos"),
                 selectedIndex = manualChip ?: if (effectivePhase == 3) 1 else 0,
-                onSelect = { manualChip = it },
+                onSelect = {
+                    manualChip = it
+                    Toast.makeText(
+                        context,
+                        listOf("All", "Photos", "Docs", "Videos")[it],
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
                 modifier = Modifier.fillMaxWidth(),
                 height = 36.dp, gap = 6.dp, fontSize = 13,
                 enabled = chipsVisible
@@ -807,7 +847,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
                             } else 1f
                             if (drawProgress > 0f) {
                                 drawLine(
-                                    color = palette.faint.copy(alpha = fade),
+                                    color = (if (palette.dark) palette.faint else Color(0xFF93A2B1)).copy(alpha = fade),
                                     start = centre,
                                     end = Offset(
                                         centre.x + (end.x - centre.x) * drawProgress,
@@ -1011,13 +1051,13 @@ private fun PrivatePage(animationsEnabled: Boolean) {
             "Nothing kept on our servers"
         )
         Column(
-            Modifier.width(IntrinsicSize.Max),
+            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             benefits.forEachIndexed { index, text ->
                 val progress = progressBetween(elapsed, 620 + index * 160, 1070 + index * 160)
                 Row(
-                    Modifier.fillMaxWidth().height(40.dp)
+                    Modifier.height(40.dp)
                         .graphicsLayer {
                             alpha = progress
                             translationY = (1f - progress) * 12f
@@ -1037,7 +1077,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     }
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
                         color = palette.ink, maxLines = 1
                     )
                 }
@@ -1093,9 +1133,23 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(bottom = 104.dp)
     ) {
-        Spacer(Modifier.height(40.dp))
+        Spacer(Modifier.height(52.dp))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(width = 252.dp, height = 212.dp)) {
+            Box(
+                Modifier.size(width = 252.dp, height = 212.dp)
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        val shrink = 25.dp.roundToPx()
+                        layout(placeable.width, (placeable.height - shrink).coerceAtLeast(0)) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
+                    .graphicsLayer {
+                        scaleX = 0.88f; scaleY = 0.88f
+                        transformOrigin =
+                            androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+                    }
+            ) {
                 // Folder back and tab.
                 Box(
                     Modifier.offset(x = 2.dp, y = 34.dp).size(width = 92.dp, height = 30.dp)
@@ -1200,7 +1254,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                             .graphicsLayer { alpha = labelAlpha }
                     ) {
                         Text(
-                            "Your files", fontSize = 16.sp,
+                            "Your files", fontSize = 16.5.sp,
                             fontWeight = FontWeight.Bold, color = Color(0xFF5C4303)
                         )
                         Text(
@@ -1234,7 +1288,75 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                 "TeleCloud needs access to your storage. You can change " +
                 "this anytime in Settings.",
             animationsEnabled = animationsEnabled,
-            headingTop = 56
+            headingTop = 48
         )
+    }
+}
+
+/**
+ * Primer Allow pill per the UI file: full width, about 58dp high
+ * (9dp padding around a 40dp white badge), text and badge centred as
+ * one group with an 18dp gap, press scale .975 with the badge
+ * nudging right, fadeup entrance at .26s.
+ */
+@Composable
+private fun PrimerAllowPill(
+    animationsEnabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = tcCurrentPalette()
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    var entered by remember { mutableStateOf(!animationsEnabled) }
+    LaunchedEffect(Unit) { entered = true }
+    val entrance by animateFloatAsState(
+        if (entered) 1f else 0f,
+        tween(if (animationsEnabled) 380 else 0, delayMillis = 260, easing = TcEase),
+        label = "primerAllowEntrance"
+    )
+    val scale by animateFloatAsState(
+        if (pressed && animationsEnabled) 0.975f else 1f,
+        tween(if (animationsEnabled) 160 else 0, easing = TcEase),
+        label = "primerAllowScale"
+    )
+    val badgeShift by androidx.compose.animation.core.animateDpAsState(
+        if (pressed && animationsEnabled) 3.dp else 0.dp,
+        tween(if (animationsEnabled) 180 else 0, easing = TcEase),
+        label = "primerAllowBadge"
+    )
+    Box(
+        modifier.heightIn(min = 58.dp)
+            .tcGlassSurface(CircleShape, pressed = pressed, darkSurface = true, small = true)
+            .graphicsLayer {
+                alpha = entrance
+                translationY = (1f - entrance) * 14f
+                scaleX = scale; scaleY = scale
+            }
+            .clickable(interactionSource = interaction, indication = null) { onClick() }
+            .padding(9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                "Allow access",
+                color = palette.selectedFg, fontSize = 16.5.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1
+            )
+            Spacer(Modifier.width(18.dp))
+            Box(
+                Modifier.offset(x = badgeShift).size(40.dp).clip(CircleShape)
+                    .background(palette.selectedBadge),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.ArrowForward, null,
+                    tint = palette.selectedBadgeFg, modifier = Modifier.size(20.dp)
+                )
+            }
+        }
     }
 }

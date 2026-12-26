@@ -8,3 +8,8 @@ build/
 captures/
 .externalNativeBuild/
 .cxx/
+# Signing material: never commit keystores or signing secrets
+*.jks
+*.keystore
+signing-secrets.txt
+keystore.properties

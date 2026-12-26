@@ -74,8 +74,14 @@ data class Song(
     val albumId: Long, val durationMs: Long, val folder: String, val uri: Uri
 )
 
-/** Hoisted player state: survives tab switches inside the activity. */
-class MusicController(private val appContext: Context) {
+/**
+ * Hoisted player state: survives tab switches inside the activity.
+ * Also the [PlaybackClient] for background playback: while a song is
+ * loaded it registers with [PlaybackHub], so the media notification,
+ * lock screen and headset controls work and playback continues when
+ * the app is in the background.
+ */
+class MusicController(private val appContext: Context) : PlaybackClient {
     private var player: MediaPlayer? = null
     var queue by mutableStateOf<List<Song>>(emptyList())
     var index by mutableIntStateOf(-1)
@@ -83,12 +89,45 @@ class MusicController(private val appContext: Context) {
     var positionMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(0L)
     var shuffle by mutableStateOf(false)
-    var repeat by mutableStateOf(false)
+    /** Repeat cycle from the UI file: 0 off, 1 repeat queue, 2 repeat song. */
+    var repeatMode by mutableIntStateOf(0)
+    val repeat: Boolean get() = repeatMode != 0
     var speed by mutableFloatStateOf(1f)
     var sleepMinutes by mutableIntStateOf(0)
     var error by mutableStateOf<String?>(null)
+    var autoPlayNext by mutableStateOf(true)
+    var abPointAMs: Long? = null
+    var abPointBMs: Long? = null
+    private var muted = false
+    private var ducked = false
     private val handler = Handler(Looper.getMainLooper())
     private var sleepRunnable: Runnable? = null
+    private val positionTicker = object : Runnable {
+        override fun run() {
+            refreshPosition()
+            PlaybackHub.refresh()
+            if (isPlaying) handler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun startTicker() {
+        handler.removeCallbacks(positionTicker)
+        handler.postDelayed(positionTicker, 1000L)
+    }
+
+    private fun applyVolume() {
+        val volume = when {
+            muted -> 0f
+            ducked -> 0.2f
+            else -> 1f
+        }
+        runCatching { player?.setVolume(volume, volume) }
+    }
+
+    fun setMuted(value: Boolean) {
+        muted = value
+        applyVolume()
+    }
 
     val current: Song? get() = queue.getOrNull(index)
 
@@ -114,18 +153,30 @@ class MusicController(private val appContext: Context) {
                 setOnPreparedListener {
                     durationMs = it.duration.toLong().coerceAtLeast(song.durationMs)
                     if (speed != 1f) runCatching { it.playbackParams = it.playbackParams.setSpeed(speed) }
+                    applyVolume()
                     it.start(); this@MusicController.isPlaying = true
+                    startTicker()
+                    PlaybackHub.refresh()
                 }
                 setOnCompletionListener {
-                    if (repeat) { it.seekTo(0); it.start() } else next()
+                    when {
+                        repeatMode == 2 -> { it.seekTo(0); it.start() }
+                        autoPlayNext || repeatMode == 1 -> next()
+                        else -> {
+                            this@MusicController.isPlaying = false
+                            PlaybackHub.refresh()
+                        }
+                    }
                 }
                 setOnErrorListener { _, _, _ ->
-                    error = "Could not play this track."; this@MusicController.isPlaying = false; true
+                    error = "Could not play this track."; this@MusicController.isPlaying = false
+                    PlaybackHub.refresh(); true
                 }
                 prepareAsync()
             }
             positionMs = 0L
             durationMs = song.durationMs
+            PlaybackHub.register(appContext, this)
         } catch (e: Exception) {
             error = "Could not play this track: ${e.message ?: "unknown error"}"
             isPlaying = false
@@ -150,11 +201,40 @@ class MusicController(private val appContext: Context) {
     }
 
     fun toggle() {
-        val p = player ?: return
+        val p = player
+        if (p == null) {
+            // Player was released by the notification stop button; reload
+            // the current song so play in the app still works.
+            if (index in queue.indices) playAt(index)
+            return
+        }
         try {
-            if (p.isPlaying) { p.pause(); isPlaying = false }
-            else { p.start(); isPlaying = true }
+            if (p.isPlaying) {
+                p.pause(); isPlaying = false
+                handler.removeCallbacks(positionTicker)
+            } else {
+                PlaybackHub.register(appContext, this)
+                p.start(); isPlaying = true
+                startTicker()
+            }
         } catch (_: Exception) { }
+        PlaybackHub.refresh()
+    }
+
+    fun play() {
+        if (!isPlaying) toggle()
+    }
+
+    fun pause() {
+        if (isPlaying) toggle()
+    }
+
+    /** Pause and drop the background notification, keeping the queue. */
+    fun stopPlayback() {
+        handler.removeCallbacks(positionTicker)
+        runCatching { if (player?.isPlaying == true) player?.pause() }
+        isPlaying = false
+        PlaybackHub.unregister(appContext, this)
     }
 
     fun next() {
@@ -162,7 +242,15 @@ class MusicController(private val appContext: Context) {
         val n = if (shuffle && queue.size > 1) {
             var r = Random.nextInt(queue.size); if (r == index) r = (r + 1) % queue.size; r
         } else index + 1
-        if (n > queue.lastIndex) { isPlaying = false; player?.pause() } else playAt(n)
+        if (n > queue.lastIndex) {
+            if (repeatMode == 1) {
+                playAt(0)
+            } else {
+                isPlaying = false; player?.pause()
+                handler.removeCallbacks(positionTicker)
+                PlaybackHub.refresh()
+            }
+        } else playAt(n)
     }
 
     fun previous() {
@@ -173,6 +261,7 @@ class MusicController(private val appContext: Context) {
         val target = ms.coerceIn(0L, durationMs.coerceAtLeast(0L))
         runCatching { player?.seekTo(target.toInt()) }
         positionMs = target
+        PlaybackHub.refresh()
     }
 
     fun seekBy(deltaMs: Long) = seekTo(positionMs + deltaMs)
@@ -188,6 +277,8 @@ class MusicController(private val appContext: Context) {
         if (minutes > 0) {
             val r = Runnable {
                 player?.pause(); isPlaying = false; sleepMinutes = 0
+                handler.removeCallbacks(positionTicker)
+                PlaybackHub.refresh()
                 Toast.makeText(appContext, "Sleep timer: playback paused", Toast.LENGTH_SHORT).show()
             }
             sleepRunnable = r
@@ -205,11 +296,36 @@ class MusicController(private val appContext: Context) {
                 isPlaying = p.isPlaying
             }
         }
+        val a = abPointAMs
+        val b = abPointBMs
+        if (a != null && b != null && positionMs >= b) seekTo(a)
     }
 
     fun release() {
         sleepRunnable?.let { handler.removeCallbacks(it) }
+        handler.removeCallbacks(positionTicker)
+        PlaybackHub.unregister(appContext, this)
         player?.release(); player = null; isPlaying = false
+    }
+
+    // ---- PlaybackClient: notification, lock screen, headset controls ----
+
+    override val playbackTitle: String get() = current?.title ?: "TeleCloud"
+    override val playbackSubtitle: String get() = current?.artist ?: ""
+    override val playbackIsPlaying: Boolean get() = isPlaying
+    override val playbackPositionMs: Long get() = positionMs
+    override val playbackDurationMs: Long get() = durationMs
+    override val playbackHasNext: Boolean get() = queue.size > 1
+    override val playbackHasPrevious: Boolean get() = queue.size > 1
+    override fun playbackPlay() = play()
+    override fun playbackPause() = pause()
+    override fun playbackNext() = next()
+    override fun playbackPrevious() = previous()
+    override fun playbackSeekTo(positionMs: Long) = seekTo(positionMs)
+    override fun playbackStop() = stopPlayback()
+    override fun playbackSetDucked(ducked: Boolean) {
+        this.ducked = ducked
+        applyVolume()
     }
 }
 
@@ -302,6 +418,10 @@ fun AlbumArt(albumId: Long, size: Int, corner: Int = 12, fill: Boolean = false) 
     }
 }
 
+private fun formatSpeed(speed: Float): String =
+    if (speed == speed.toInt().toFloat()) speed.toInt().toString()
+    else speed.toString().trimEnd('0').trimEnd('.')
+
 private fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000).coerceAtLeast(0)
     return String.format(java.util.Locale.US, "%d:%02d", totalSec / 60, totalSec % 60)
@@ -330,8 +450,8 @@ private class MusicPrefs(context: Context) {
     }
 }
 
-/** Music tabs from the UI file: every chip the same 104x40 pill,
- *  selected is the dark glass pill, the rest light glass. */
+/** Music tabs from the UI file chips override: natural-width pills,
+ *  padding 8x16, font 14.5, selected ink on white text, rest light glass. */
 @Composable
 private fun MusicChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val bg by animateColorAsState(
@@ -341,13 +461,14 @@ private fun MusicChip(label: String, selected: Boolean, onClick: () -> Unit) {
         if (selected) TcSelectedFgNow else TcInkNow, tween(200), label = "musicChipFg"
     )
     Box(
-        Modifier.width(104.dp).height(40.dp).clip(CircleShape).background(bg)
+        Modifier.clip(CircleShape).background(bg)
             .border(
                 1.dp,
                 if (selected) Color.Transparent else Color.White.copy(alpha = 0.85f),
                 CircleShape
             )
-            .pressScaleClick(onClick = onClick),
+            .pressScaleClick(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(label, color = fg, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -398,6 +519,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     var songs by remember { mutableStateOf<List<Song>?>(null) }
     var chip by remember { mutableStateOf("Songs") }
     var groupKey by remember { mutableStateOf<String?>(null) }
+    TcOverlayBack(enabled = groupKey != null) { groupKey = null }
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var sortBy by remember { mutableStateOf("Title") }
@@ -899,44 +1021,45 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     var favourites by remember { mutableStateOf(prefs.favourites()) }
     var playlists by remember { mutableStateOf(prefs.playlists()) }
     var showQueue by remember { mutableStateOf(false) }
-    var showSpeed by remember { mutableStateOf(false) }
     var showSleep by remember { mutableStateOf(false) }
     var showAddPlaylist by remember { mutableStateOf(false) }
     var showEqualizer by remember { mutableStateOf(false) }
     var showAudioMore by remember { mutableStateOf(false) }
     var playerSettings by remember { mutableStateOf(PlayerSettingsState()) }
-    var equalizerState by remember { mutableStateOf(EqualizerState()) }
+    // One equalizer state shared with the video player (SharedEqualizer).
     val equalizerController = remember { EqualizerController() }
     fun applyPlayerSettings(next: PlayerSettingsState) {
         playerSettings = next
         controller.applySpeed(next.speed)
         controller.setSleepTimer(sleepTimerMinutes(next.sleepTimerLabel))
+        controller.autoPlayNext = next.autoPlayNext
+        controller.abPointAMs = next.abPointAMs
+        controller.abPointBMs = next.abPointBMs
+        controller.setMuted(next.audioTrack == "Off")
     }
     val song = controller.current
     LaunchedEffect(controller.index, controller.isPlaying) {
         val session = controller.audioSessionId()
-        if (session != 0) equalizerController.bind(session, equalizerState)
+        if (session != 0) equalizerController.bind(session, SharedEqualizer.state)
     }
 
     LaunchedEffect(controller.isPlaying, controller.index) {
         while (true) { controller.refreshPosition(); delay(400) }
     }
 
-    // Now Playing follows the theme like the UI file: light surface in
-    // light mode, navy gradient in dark mode. Sheets follow the same flag.
-    val darkTheme = LocalTcDarkTheme.current
-    val npInk = if (darkTheme) Color.White else TcInkNow
-    val npMuted = if (darkTheme) Color(0xFF93A5BC) else Color(0xFF4E5A68)
-    val npGlass = if (darkTheme) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.65f)
-    val npGlassBorder = if (darkTheme) Color.White.copy(alpha = 0.20f) else TcInkNow.copy(alpha = 0.12f)
-    val npBackground = if (darkTheme) {
-        Brush.verticalGradient(listOf(Color(0xFF0D1830), Color(0xFF081020)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0xFFEEF1F4), Color(0xFFD7DEE5)))
-    }
+    // Now Playing is navy in the UI file in both themes, with plain
+    // (non-glass) 46dp buttons. Its sheets use the dark player sheet.
+    val darkTheme = true
+    val npInk = Color.White
+    val npMuted = Color(0xFF93A5BC)
+    val npGlass = Color.Transparent
+    val npGlassBorder = Color.Transparent
+    val npBackground = Brush.verticalGradient(
+        listOf(Color(0xFF101D38), Color(0xFF0A1428))
+    )
     Column(
         Modifier.fillMaxSize().background(npBackground)
-            .padding(horizontal = 24.dp).padding(top = 18.dp, bottom = 28.dp),
+            .padding(horizontal = 16.dp).padding(top = 18.dp, bottom = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -954,7 +1077,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             Text("Nothing is playing yet.", color = npMuted)
             return@Column
         }
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(34.dp))
         BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val artSize = minOf((maxWidth.value * 0.78f).toInt(), 272)
             Box(
@@ -976,7 +1099,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             NpGlassButton(
                 icon = if (song.id in favourites) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                 description = "Favourite",
-                tint = if (song.id in favourites) Color(0xFFEC5F9E) else npInk,
+                tint = if (song.id in favourites) Color(0xFFEC5F9E) else Color(0xFFDBE4F0),
                 glass = npGlass, border = npGlassBorder
             ) {
                 favourites = if (song.id in favourites) favourites - song.id else favourites + song.id
@@ -984,15 +1107,15 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             }
             NpGlassButton(
                 icon = Icons.Default.PlaylistAdd, description = "Add to playlist",
-                tint = npInk, glass = npGlass, border = npGlassBorder
+                tint = Color(0xFFDBE4F0), glass = npGlass, border = npGlassBorder
             ) { showAddPlaylist = true }
         }
         if (controller.queue.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "${controller.index + 1} of ${controller.queue.size}",
-                color = if (darkTheme) Color(0xFF71839C) else Color(0xFF5B6672),
-                fontSize = 14.sp
+                color = Color(0xFF71839C),
+                fontSize = 14.5.sp
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -1007,17 +1130,15 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 scrubbing = null
             },
             colors = SliderDefaults.colors(
-                thumbColor = if (darkTheme) Color.White else TcInkNow,
-                activeTrackColor = if (darkTheme) Color.White else TcBlue,
-                inactiveTrackColor = if (darkTheme) {
-                    Color.White.copy(alpha = 0.22f)
-                } else TcInkNow.copy(alpha = 0.18f)
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.22f)
             )
         )
         Row(Modifier.fillMaxWidth()) {
-            Text(formatDuration(controller.positionMs), color = npMuted, fontSize = 13.sp)
+            Text(formatDuration(controller.positionMs), color = npMuted, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
-            Text(formatDuration(controller.durationMs), color = npMuted, fontSize = 13.sp)
+            Text(formatDuration(controller.durationMs), color = npMuted, fontSize = 14.sp)
         }
         Spacer(Modifier.height(12.dp))
         Row(
@@ -1026,25 +1147,33 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         ) {
             NpGlassButton(
                 Icons.Default.Shuffle, "Shuffle",
-                tint = if (controller.shuffle) TcBlue else npInk,
+                tint = if (controller.shuffle) TcBlue else Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder
-            ) { controller.shuffle = !controller.shuffle }
+            ) {
+                controller.shuffle = !controller.shuffle
+                Toast.makeText(
+                    context,
+                    if (controller.shuffle) "Shuffle on" else "Shuffle off",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             NpGlassButton(
-                Icons.Default.SkipPrevious, "Previous", tint = npInk,
+                Icons.Default.SkipPrevious, "Previous", tint = Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder, iconSize = 29
             ) { controller.previous() }
             NpGlassButton(
-                Icons.Default.Replay10, "Back 10 seconds", tint = npInk,
+                Icons.Default.Replay10, "Back 10 seconds", tint = Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder, iconSize = 28
             ) { controller.seekBy(-10_000) }
             Box(
-                Modifier.size(68.dp).clip(CircleShape)
+                Modifier.size(76.dp)
+                    .shadow(16.dp, CircleShape, clip = false)
+                    .clip(CircleShape)
                     .background(
                         Brush.linearGradient(
-                            listOf(Color(0xFF8CB4FF), Color(0xFF5A8DFF))
+                            listOf(Color(0xFF7AA7FF), Color(0xFF5A8DFF))
                         )
                     )
-                    .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
                     .pressScaleClick(onClick = { controller.toggle() }),
                 contentAlignment = Alignment.Center
             ) {
@@ -1055,18 +1184,31 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 )
             }
             NpGlassButton(
-                Icons.Default.Forward10, "Forward 10 seconds", tint = npInk,
+                Icons.Default.Forward10, "Forward 10 seconds", tint = Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder, iconSize = 28
             ) { controller.seekBy(10_000) }
             NpGlassButton(
-                Icons.Default.SkipNext, "Next", tint = npInk,
+                Icons.Default.SkipNext, "Next", tint = Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder, iconSize = 29
             ) { controller.next() }
             NpGlassButton(
-                Icons.Default.Repeat, "Repeat",
-                tint = if (controller.repeat) TcBlue else npInk,
+                if (controller.repeatMode == 2) Icons.Default.RepeatOne
+                else Icons.Default.Repeat,
+                "Repeat",
+                tint = if (controller.repeat) TcBlue else Color(0xFFE6EDF7),
                 glass = npGlass, border = npGlassBorder
-            ) { controller.repeat = !controller.repeat }
+            ) {
+                controller.repeatMode = (controller.repeatMode + 1) % 3
+                Toast.makeText(
+                    context,
+                    when (controller.repeatMode) {
+                        1 -> "Repeat queue"
+                        2 -> "Repeat this song"
+                        else -> "Repeat off"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
         Spacer(Modifier.weight(1f))
         Row(
@@ -1076,42 +1218,43 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         ) {
             Box(
                 Modifier.size(46.dp).clip(CircleShape)
-                    .background(if (darkTheme) Color.White.copy(alpha = 0.16f) else TcInkNow.copy(alpha = 0.08f))
-                    .border(1.dp, npGlassBorder, CircleShape)
-                    .pressScaleClick(onClick = { showSpeed = true }),
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .pressScaleClick(onClick = {
+                        // UI file: tap cycles 0.75 / 1 / 1.25 / 1.5 / 2.
+                        // The full speed sheet stays in More.
+                        val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+                        val next = speeds[(speeds.indexOf(controller.speed) + 1) % speeds.size]
+                        controller.applySpeed(next)
+                        playerSettings = playerSettings.copy(speed = next)
+                        Toast.makeText(
+                            context, "Playback speed ${formatSpeed(next)}×",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "${controller.speed}×", color = npInk,
+                    "${formatSpeed(controller.speed)}×", color = Color.White,
                     fontWeight = FontWeight.Bold, fontSize = 14.sp
                 )
             }
             NpGlassButton(
-                Icons.Default.GraphicEq, "Equalizer", tint = npInk,
+                Icons.Default.GraphicEq, "Equalizer", tint = Color(0xFFA9BCD4),
                 glass = npGlass, border = npGlassBorder
             ) { showEqualizer = true }
             NpGlassButton(
                 Icons.Default.Bedtime, "Sleep timer",
-                tint = if (controller.sleepMinutes > 0) TcBlue else npInk,
+                tint = if (controller.sleepMinutes > 0) TcBlue else Color(0xFFA9BCD4),
                 glass = npGlass, border = npGlassBorder
             ) { showSleep = true }
             NpGlassButton(
-                Icons.Default.QueueMusic, "Queue", tint = npInk,
+                Icons.Default.QueueMusic, "Queue", tint = Color(0xFFA9BCD4),
                 glass = npGlass, border = npGlassBorder
             ) { showQueue = true }
-            var menu by remember { mutableStateOf(false) }
-            Box {
-                NpGlassButton(
-                    Icons.Default.MoreVert, "More", tint = npInk,
-                    glass = npGlass, border = npGlassBorder
-                ) { menu = true }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Add to playlist") }, onClick = { menu = false; showAddPlaylist = true })
-                    DropdownMenuItem(text = { Text("Sleep timer") }, onClick = { menu = false; showSleep = true })
-                    DropdownMenuItem(text = { Text("Playback speed") }, onClick = { menu = false; showSpeed = true })
-                    DropdownMenuItem(text = { Text("More options") }, onClick = { menu = false; showAudioMore = true })
-                }
-            }
+            NpGlassButton(
+                Icons.Default.MoreVert, "More", tint = Color(0xFFA9BCD4),
+                glass = npGlass, border = npGlassBorder
+            ) { showAudioMore = true }
         }
     }
 
@@ -1144,14 +1287,6 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             confirmButton = { TextButton(onClick = { showQueue = false }) { Text("Close") } }
         )
     }
-    if (showSpeed) {
-        PlaybackSpeedSheet(
-            state = playerSettings,
-            onStateChange = { applyPlayerSettings(it) },
-            onDismiss = { showSpeed = false },
-            darkTheme = darkTheme
-        )
-    }
     if (showSleep) {
         SleepTimerSheet(
             state = playerSettings,
@@ -1163,8 +1298,8 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     }
     if (showEqualizer) {
         EqualizerSheet(
-            state = equalizerState,
-            onStateChange = { equalizerState = it },
+            state = SharedEqualizer.state,
+            onStateChange = { SharedEqualizer.state = it },
             onDismiss = { showEqualizer = false },
             audioSessionId = controller.audioSessionId(),
             effectController = equalizerController,
@@ -1183,10 +1318,15 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 location = song?.folder.orEmpty(),
                 audioText = song?.artist.orEmpty()
             ),
-            equalizerState = equalizerState,
-            onEqualizerStateChange = { equalizerState = it },
+            equalizerState = SharedEqualizer.state,
+            onEqualizerStateChange = { SharedEqualizer.state = it },
             audioSessionId = controller.audioSessionId(),
             equalizerController = equalizerController,
+            trackOptions = PlayerTrackOptions(
+                audioTrackOptions = listOf("Off", "Auto"),
+                audioTrackNote = "This song has one audio track, so there is " +
+                    "no other track to switch to. Off mutes the song."
+            ),
             darkTheme = darkTheme
         )
     }

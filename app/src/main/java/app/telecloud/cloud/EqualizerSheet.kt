@@ -3,6 +3,7 @@ package app.telecloud.cloud
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -71,6 +73,15 @@ data class EqualizerState(
     val bassBoostPercent: Int = 0,
     val volumeBoostDb: Float = 0f
 )
+
+/**
+ * The one equalizer state shared by the video and audio players, like the
+ * UI file eqState/eqSync: a change in either player is the same state in
+ * the other. Players read and write [state] instead of holding their own.
+ */
+object SharedEqualizer {
+    var state by mutableStateOf(EqualizerState())
+}
 
 val TcEqualizerBandLabels: List<String> = listOf("60 Hz", "230 Hz", "910 Hz", "3k Hz", "14k Hz")
 
@@ -484,14 +495,15 @@ internal fun PlayerSheetChoiceRow(
 /**
  * Equalizer and boost sheet shared by the video and audio players.
  *
- * State is hoisted: keep one [EqualizerState] per player (or one shared
- * state for both) and pass every change back through [onStateChange].
+ * State is hoisted: both players pass [SharedEqualizer.state] and write
+ * every change back through [onStateChange], so video and audio share
+ * one equalizer state.
  * Effects are applied through [effectController] when the coordinator
  * hoists one, which keeps the effect alive after the sheet closes. Without
  * a hoisted controller a temporary one is created for [audioSessionId] and
  * released when the sheet leaves composition, so the effect then only lasts
  * while the sheet is open. When no session is available yet the controls
- * still edit state and an honest note is shown.
+ * still edit state; feedback is toast only, with no inline helper copy.
  */
 @Composable
 fun EqualizerSheet(
@@ -525,18 +537,18 @@ internal fun EqualizerSheetContent(
     val ownController = remember(audioSessionId, effectController) {
         if (effectController == null) EqualizerController(audioSessionId) else null
     }
+    val context = LocalContext.current
     val controller = effectController ?: ownController
-    var effectsAvailable by remember { mutableStateOf(false) }
 
     LaunchedEffect(controller, audioSessionId, state) {
-        effectsAvailable = if (controller == null) {
-            false
-        } else if (effectController != null && audioSessionId > 0 &&
-            controller.audioSessionId != audioSessionId
-        ) {
-            controller.bind(audioSessionId, state)
-        } else {
-            controller.apply(state)
+        if (controller != null) {
+            if (effectController != null && audioSessionId > 0 &&
+                controller.audioSessionId != audioSessionId
+            ) {
+                controller.bind(audioSessionId, state)
+            } else {
+                controller.apply(state)
+            }
         }
     }
     DisposableEffect(ownController) {
@@ -549,18 +561,13 @@ internal fun EqualizerSheetContent(
         subtitle = "",
         checked = state.enabled,
         colors = colors,
-        onCheckedChange = { onStateChange(state.copy(enabled = it)) }
+        onCheckedChange = {
+            onStateChange(state.copy(enabled = it))
+            Toast.makeText(
+                context, if (it) "Equalizer on" else "Equalizer off", Toast.LENGTH_SHORT
+            ).show()
+        }
     )
-    if (!effectsAvailable) {
-        Text(
-            "Equalizer is not available for this playback session yet. " +
-                "Settings are kept and apply when playback provides one.",
-            color = colors.subText,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-            modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
-        )
-    }
 
     PlayerSheetSectionLabel("Presets", colors)
     FlowRow(
@@ -572,20 +579,19 @@ internal fun EqualizerSheetContent(
                 label = name,
                 selected = state.enabled && state.preset == name,
                 colors = colors,
-                enabled = state.enabled,
-                onClick = { onStateChange(state.copy(preset = name, bandsDb = bands)) }
+                modifier = Modifier.alpha(if (state.enabled) 1f else 0.45f),
+                onClick = {
+                    if (!state.enabled) {
+                        Toast.makeText(
+                            context, "Turn on Equalizer first", Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        onStateChange(state.copy(preset = name, bandsDb = bands))
+                    }
+                }
             )
         }
     }
-    if (!state.enabled) {
-        Text(
-            "Turn on Equalizer first to use presets and sliders.",
-            color = colors.subText,
-            fontSize = 13.sp,
-            modifier = Modifier.padding(top = 8.dp)
-        )
-    }
-
     PlayerSheetSectionLabel("Bands", colors)
     TcEqualizerBandLabels.forEachIndexed { index, label ->
         val bandValue = state.bandsDb.getOrElse(index) { 0f }
@@ -641,7 +647,10 @@ internal fun EqualizerSheetContent(
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .padding(top = 10.dp)
-            .clickable { onStateChange(EqualizerState()) }
+            .clickable {
+                onStateChange(EqualizerState())
+                Toast.makeText(context, "Equalizer reset", Toast.LENGTH_SHORT).show()
+            }
             .padding(vertical = 10.dp)
     )
 }

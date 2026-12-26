@@ -66,10 +66,10 @@ private fun httpGetText(url: String): String {
     }
 }
 
-private fun parseVersionParts(name: String): List<Int> =
+internal fun parseVersionParts(name: String): List<Int> =
     name.trim().removePrefix("v").split(".").map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
 
-private fun isNewer(remoteName: String, remoteCode: Long, localName: String, localCode: Long): Boolean {
+internal fun isNewer(remoteName: String, remoteCode: Long, localName: String, localCode: Long): Boolean {
     if (remoteCode > 0 && localCode > 0) return remoteCode > localCode
     val r = parseVersionParts(remoteName)
     val l = parseVersionParts(localName)

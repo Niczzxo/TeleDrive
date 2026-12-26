@@ -5,6 +5,22 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+// Stable release signing (Sector E): when KEYSTORE_PATH / KEYSTORE_PASSWORD /
+// KEY_ALIAS / KEY_PASSWORD are present in the environment (CI secrets, decoded
+// by the workflow), both build types are signed with that one keystore so
+// updates install over previous versions. When they are absent (local dev,
+// CI before secrets are added) nothing changes: the default debug signing
+// is used. Never commit a keystore or passwords; see .gitignore.
+val signingKeystorePath = providers.environmentVariable("KEYSTORE_PATH").orNull
+val signingKeystorePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
+val signingKeyAlias = providers.environmentVariable("KEY_ALIAS").orNull
+val signingKeyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
+val hasStableSigning = !signingKeystorePath.isNullOrBlank() &&
+    !signingKeystorePassword.isNullOrBlank() &&
+    !signingKeyAlias.isNullOrBlank() &&
+    !signingKeyPassword.isNullOrBlank() &&
+    file(signingKeystorePath ?: "").isFile
+
 android {
     namespace = "app.telecloud.cloud"
     compileSdk = 36
@@ -12,14 +28,35 @@ android {
         applicationId = "app.telecloud.cloud"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.4.2"
+        versionCode = 9
+        versionName = "0.4.3"
         ndk { abiFilters += listOf("arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TELEGRAM_API_ID", "\"${providers.environmentVariable("TELEGRAM_API_ID").orElse("0").get()}\"")
         buildConfigField("String", "TELEGRAM_API_HASH", "\"${providers.environmentVariable("TELEGRAM_API_HASH").orElse("").get()}\"")
     }
-    buildTypes { release { isMinifyEnabled = false; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
+    signingConfigs {
+        if (hasStableSigning) {
+            create("stable") {
+                storeFile = file(signingKeystorePath!!)
+                storePassword = signingKeystorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasStableSigning) signingConfig = signingConfigs.getByName("stable")
+        }
+        // CI currently ships the debug build type; sign it with the stable
+        // key too when present so its updates install over previous builds.
+        debug {
+            if (hasStableSigning) signingConfig = signingConfigs.getByName("stable")
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }

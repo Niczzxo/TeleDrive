@@ -9,7 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -32,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
@@ -44,8 +48,10 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -59,43 +65,113 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
- * Google Photos-style auto-backup of ALL photos AND ALL videos to the
- * user's own Telegram account. Target is the TeleCloud All Backup room
- * once TelegramStorage setup has run; before that it honestly falls back
- * to Saved Messages (status text says so). Setup is never triggered from
- * the background worker, so no groups appear without the user asking.
- * Media is uploaded as original documents (no recompression); nothing is
- * uploaded twice thanks to a stored set of namespaced MediaStore ids
- * ("i:<id>" for images, "v:<id>" for videos, because the two collections
- * number their rows independently) plus SHA-256 content hashes.
+ * Always-on auto-backup of ALL photos AND ALL videos to the All Backup
+ * topic in the user's TeleCloud All Backup group, uploaded as original
+ * documents (no recompression). Backup is ON by default after Telegram
+ * login and media permission; the toggle in the backup card is the only
+ * on/off control, it persists across restarts, and nothing turns it off
+ * silently. Errors, missing permission, missing login or an invalid
+ * All Backup room (for example an old channel instead of a forum group)
+ * only change the status text; pending files are kept and the toggle
+ * state is unchanged. There is no Saved Messages fallback: if the All
+ * Backup group or its topic is not ready, status says storage setup is
+ * needed and nothing is uploaded to the wrong place.
  *
- * Files over Telegram's 2 GB document limit are marked too-large with
- * their name and size, shown in the card, and never retried silently;
- * the user can explicitly retry them.
+ * Exactly three backup options exist (see [BackupMode]); the default is
+ * Wi-Fi + mobile data so backup actually runs. Sync now forces one run
+ * ignoring the option. Nothing is uploaded twice thanks to a stored set
+ * of namespaced MediaStore ids ("i:<id>" / "v:<id>") plus SHA-256
+ * content hashes. Files over Telegram's 2 GB document limit are marked
+ * too-large with name and size, shown in the card, and only retried
+ * when the user taps retry.
  */
+/** The only three backup options. No separate Wi-Fi/charging toggles. */
+enum class BackupMode(val label: String) {
+    WIFI_ONLY("Wi-Fi only"),
+    WIFI_AND_MOBILE("Wi-Fi + mobile data"),
+    CHARGING_ONLY("Charging only")
+}
+
 class AutoSyncStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences("telecloud_autosync", Context.MODE_PRIVATE)
 
+    init {
+        // One-time always-on migration. An explicit stored OFF is
+        // respected; a never-touched toggle becomes ON. The old
+        // only-new baseline is cleared so ALL existing photos back up
+        // too (dedupe stops repeats), the legacy separate pause is
+        // cleared because the toggle is the pause control now, and the
+        // three-option mode is derived from any stored Wi-Fi/charging
+        // choice. With no stored choice the mode is Wi-Fi + mobile
+        // data: the old Wi-Fi-only default silently blocked backup on
+        // mobile data, which is exactly the bug being fixed.
+        if (!prefs.contains(KEY_ALWAYS_ON_V1)) {
+            val mode = when {
+                prefs.getBoolean("charging_only", false) -> BackupMode.CHARGING_ONLY
+                prefs.contains("wifi_only") &&
+                    prefs.getBoolean("wifi_only", false) -> BackupMode.WIFI_ONLY
+                else -> BackupMode.WIFI_AND_MOBILE
+            }
+            val editor = prefs.edit()
+                .putBoolean("paused", false)
+                .putLong("baseline_sec", 0L)
+                .putBoolean(KEY_ALWAYS_ON_V1, true)
+            if (!prefs.contains("enabled")) editor.putBoolean("enabled", true)
+            if (!prefs.contains("backup_mode")) {
+                editor.putString("backup_mode", mode.name)
+                    .putBoolean("wifi_only", mode == BackupMode.WIFI_ONLY)
+                    .putBoolean("charging_only", mode == BackupMode.CHARGING_ONLY)
+            }
+            editor.commit()
+        }
+    }
+
+    /** The backup toggle. Default ON; committed so it survives restarts. */
     var enabled: Boolean
-        get() = prefs.getBoolean("enabled", false)
-        set(value) = prefs.edit().putBoolean("enabled", value).apply()
+        get() = prefs.getBoolean("enabled", true)
+        set(value) { prefs.edit().putBoolean("enabled", value).commit() }
     var paused: Boolean
         get() = prefs.getBoolean("paused", false)
-        set(value) = prefs.edit().putBoolean("paused", value).apply()
+        set(value) { prefs.edit().putBoolean("paused", value).commit() }
+
+    /** The selected one of the three backup options, persisted. */
+    var mode: BackupMode
+        get() = try {
+            BackupMode.valueOf(
+                prefs.getString("backup_mode", BackupMode.WIFI_AND_MOBILE.name)
+                    ?: BackupMode.WIFI_AND_MOBILE.name
+            )
+        } catch (_: Exception) { BackupMode.WIFI_AND_MOBILE }
+        set(value) {
+            prefs.edit()
+                .putString("backup_mode", value.name)
+                // Legacy keys kept in sync for downgrade safety only.
+                .putBoolean("wifi_only", value == BackupMode.WIFI_ONLY)
+                .putBoolean("charging_only", value == BackupMode.CHARGING_ONLY)
+                .commit()
+        }
+
+    /** Derived from [mode]; kept for older callers, not a separate toggle. */
     var wifiOnly: Boolean
-        get() = prefs.getBoolean("wifi_only", true)
-        set(value) = prefs.edit().putBoolean("wifi_only", value).apply()
+        get() = mode == BackupMode.WIFI_ONLY
+        set(value) { mode = if (value) BackupMode.WIFI_ONLY else BackupMode.WIFI_AND_MOBILE }
     var chargingOnly: Boolean
-        get() = prefs.getBoolean("charging_only", false)
-        set(value) = prefs.edit().putBoolean("charging_only", value).apply()
-    /** Only media added after this epoch-second is synced (0 = all). Applies to photos and videos. */
+        get() = mode == BackupMode.CHARGING_ONLY
+        set(value) { mode = if (value) BackupMode.CHARGING_ONLY else BackupMode.WIFI_AND_MOBILE }
+
+    /**
+     * Only photos added after this epoch-second are synced (0 = all
+     * photos, the always-on default). Videos always sync in full.
+     * Persisted with commit so the baseline survives restarts.
+     */
     var baselineSec: Long
-        get() = prefs.getLong("baseline_sec", -1L)
-        set(value) = prefs.edit().putLong("baseline_sec", value).apply()
+        get() = prefs.getLong("baseline_sec", 0L)
+        set(value) { prefs.edit().putLong("baseline_sec", value).commit() }
     var lastSyncMs: Long
         get() = prefs.getLong("last_sync_ms", 0L)
         set(value) = prefs.edit().putLong("last_sync_ms", value).apply()
@@ -210,6 +286,10 @@ class AutoSyncStore(context: Context) {
     }
 
     fun clearTooLarge() = saveTooLarge(emptySet(), emptyList())
+
+    private companion object {
+        const val KEY_ALWAYS_ON_V1 = "always_on_v1"
+    }
 }
 
 enum class MediaKind(val keyPrefix: String, val singular: String, val plural: String) {
@@ -219,27 +299,32 @@ enum class MediaKind(val keyPrefix: String, val singular: String, val plural: St
 
 object AutoSyncScheduler {
     // Same unique-work names as the photo-only era, so upgrading never
-    // leaves a second periodic job running beside the new one. The
-    // Wi-Fi-only / charging-only constraints cover photos and videos.
+    // leaves a second periodic job running beside the new one.
     private const val PERIODIC_NAME = "telecloud_photo_autosync"
     private const val ONETIME_NAME = "telecloud_photo_autosync_now"
 
     private fun constraints(store: AutoSyncStore, force: Boolean): Constraints {
         val builder = Constraints.Builder()
         if (force) {
+            // Sync now / toggle-on run: ignore the backup option once.
             builder.setRequiredNetworkType(NetworkType.CONNECTED)
-        } else {
-            builder.setRequiredNetworkType(
-                if (store.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
-            )
-            if (store.chargingOnly) builder.setRequiresCharging(true)
+        } else when (store.mode) {
+            BackupMode.WIFI_ONLY ->
+                builder.setRequiredNetworkType(NetworkType.UNMETERED)
+            BackupMode.WIFI_AND_MOBILE ->
+                builder.setRequiredNetworkType(NetworkType.CONNECTED)
+            BackupMode.CHARGING_ONLY -> {
+                builder.setRequiredNetworkType(NetworkType.CONNECTED)
+                builder.setRequiresCharging(true)
+            }
         }
         return builder.build()
     }
 
+    /** (Re)enqueues the hourly check with the current backup option. */
     fun schedule(context: Context) {
         val store = AutoSyncStore(context)
-        if (!store.enabled) { cancel(context); return }
+        if (!store.enabled) { cancelPeriodic(context); return }
         val request = PeriodicWorkRequestBuilder<AutoSyncWorker>(1, TimeUnit.HOURS)
             .setConstraints(constraints(store, force = false))
             .build()
@@ -248,20 +333,199 @@ object AutoSyncScheduler {
         )
     }
 
-    fun syncNow(context: Context, force: Boolean = true) {
+    /**
+     * Enqueues one backup run right away and returns true when queued.
+     * A queued-but-blocked run (for example waiting for Wi-Fi under the
+     * old option) is REPLACED, never appended behind: appending behind
+     * constraint-blocked work was why Sync now appeared to do nothing.
+     * A run that is actively uploading is not cancelled mid-file; the
+     * new run is appended after it and catches up whatever is left.
+     */
+    fun syncNow(context: Context, force: Boolean = true): Boolean {
         val store = AutoSyncStore(context)
-        if (!store.enabled || store.paused) return
+        if (!store.enabled || store.paused) return false
         val request = OneTimeWorkRequestBuilder<AutoSyncWorker>()
             .setConstraints(constraints(store, force))
+            .setInputData(workDataOf(KEY_FORCE to force))
             .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            ONETIME_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request
-        )
+        val workManager = WorkManager.getInstance(context)
+        try {
+            val infosFuture = workManager.getWorkInfosForUniqueWork(ONETIME_NAME)
+            infosFuture.addListener({
+                val running = try {
+                    infosFuture.get().any { it.state == WorkInfo.State.RUNNING }
+                } catch (_: Exception) { false }
+                workManager.enqueueUniqueWork(
+                    ONETIME_NAME,
+                    if (running) ExistingWorkPolicy.APPEND_OR_REPLACE
+                    else ExistingWorkPolicy.REPLACE,
+                    request
+                )
+            }, ContextCompat.getMainExecutor(context))
+        } catch (_: Exception) {
+            workManager.enqueueUniqueWork(
+                ONETIME_NAME, ExistingWorkPolicy.REPLACE, request
+            )
+        }
+        return true
+    }
+
+    fun cancelPeriodic(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_NAME)
     }
 
     fun cancel(context: Context) {
-        WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_NAME)
+        cancelPeriodic(context)
         WorkManager.getInstance(context).cancelUniqueWork(ONETIME_NAME)
+    }
+
+    const val KEY_FORCE = "force"
+}
+
+/**
+ * The one on/off control for backup, for the Settings card and any
+ * Home backup card. Turning ON persists the toggle, clears the legacy
+ * pause, resets the baseline so all photos are included, schedules the
+ * hourly check and immediately enqueues a forced catch-up run.
+ * Turning OFF persists the toggle and stops future runs; a file that
+ * is already uploading finishes, then backup stays off with pending
+ * files kept. Returns true when an ON run was queued.
+ */
+fun setAutoBackupEnabled(context: Context, enabled: Boolean): Boolean {
+    val store = AutoSyncStore(context)
+    store.enabled = enabled
+    if (enabled) {
+        store.paused = false
+        if (store.baselineSec != 0L) store.baselineSec = 0L
+        AutoSyncScheduler.schedule(context)
+        return AutoSyncScheduler.syncNow(context, force = true)
+    }
+    store.lastStatus =
+        "Backup is off. Pending photos and videos are kept and will " +
+            "upload when you turn backup on."
+    store.clearCurrent()
+    AutoSyncScheduler.cancelPeriodic(context)
+    return false
+}
+
+/**
+ * Schedules the hourly check and enqueues a catch-up run under the
+ * selected backup option. Call after Telegram login and on app start
+ * so always-on backup runs without the user opening Settings.
+ */
+fun ensureAutoSyncRunning(context: Context) {
+    AutoSyncScheduler.schedule(context)
+    AutoSyncScheduler.syncNow(context, force = false)
+}
+
+/**
+ * True only when the All Backup room is a verified forum group (not an
+ * old channel) with its All Backup topic recorded. Anything else is
+ * storage-setup-needed and must be surfaced, never uploaded into.
+ */
+fun autoSyncAllBackupReady(context: Context): Boolean {
+    val layout = TelegramStorage.get(context).layout()
+    return layout.allBackupChatId != 0L &&
+        layout.isVerifiedGroup(layout.allBackupChatId) &&
+        layout.defaultTopicId(StorageRouting.ALL_BACKUP_KEY) != null
+}
+
+private fun isOnUnmeteredNetwork(context: Context): Boolean {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+        ?: return false
+    val network = manager.activeNetwork ?: return false
+    val capabilities = manager.getNetworkCapabilities(network) ?: return false
+    return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+}
+
+private fun hasInternetNetwork(context: Context): Boolean {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+        ?: return false
+    val network = manager.activeNetwork ?: return false
+    val capabilities = manager.getNetworkCapabilities(network) ?: return false
+    return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}
+
+private fun isChargingNow(context: Context): Boolean {
+    val manager = context.getSystemService(BatteryManager::class.java)
+        ?: return false
+    return try { manager.isCharging } catch (_: Exception) { false }
+}
+
+/**
+ * The exact reason backup is waiting, in plain words, or null when it
+ * can run now. The toggle state is never changed by any of these.
+ */
+fun autoSyncWaitingReason(context: Context, telegramConnected: Boolean): String? {
+    val store = AutoSyncStore(context)
+    if (!store.enabled) {
+        return "Backup is off. Pending photos and videos are kept and " +
+            "will upload when you turn backup on."
+    }
+    if (store.paused) {
+        return "Backup is paused. Pending photos and videos are kept. " +
+            "Tap Resume or Sync now to continue."
+    }
+    if (!telegramConnected) {
+        return "Telegram login needed. Backup stays on and will start " +
+            "after you sign in."
+    }
+    val access = mediaAccess(context)
+    if (!access.photoAccess && !access.videoAccess) {
+        return "Permission needed: allow photos and videos so backup " +
+            "can see them. Backup stays on."
+    }
+    if (!access.photoFull || !access.videoFull) {
+        return if (access.partial) {
+            "Permission needed: only selected photos and videos can " +
+                "back up. Allow full access to back up everything. " +
+                "Backup stays on."
+        } else {
+            "Permission needed: " +
+                (if (!access.photoFull) "photos" else "videos") +
+                " access is not allowed, so those files are not " +
+                "backed up. Backup stays on."
+        }
+    }
+    val layout = TelegramStorage.get(context).layout()
+    if (layout.allBackupChatId == 0L) {
+        return "Storage setup needed: the All Backup group is not set " +
+            "up yet. Tap Set up storage. Pending files are kept."
+    }
+    if (!layout.isVerifiedGroup(layout.allBackupChatId) ||
+        layout.defaultTopicId(StorageRouting.ALL_BACKUP_KEY) == null
+    ) {
+        return "Storage setup needed: All Backup is not a verified " +
+            "forum group with its All Backup topic yet, so uploads " +
+            "cannot go there. Tap Set up storage to fix it. " +
+            "Pending files are kept."
+    }
+    return when (store.mode) {
+        BackupMode.WIFI_ONLY -> when {
+            !hasInternetNetwork(context) ->
+                "Waiting for Wi-Fi. Backup option: Wi-Fi only. " +
+                    "Tap Sync now to upload once on this connection."
+            !isOnUnmeteredNetwork(context) ->
+                "Waiting for Wi-Fi, you are on mobile data. " +
+                    "Backup option: Wi-Fi only. Tap Sync now to " +
+                    "upload once on mobile data, or choose " +
+                    "Wi-Fi + mobile data."
+            else -> null
+        }
+        BackupMode.CHARGING_ONLY ->
+            if (!isChargingNow(context)) {
+                "Waiting for charging. Backup option: Charging only. " +
+                    "Tap Sync now to upload once without charging."
+            } else if (!hasInternetNetwork(context)) {
+                "Waiting for internet connection. Backup option: " +
+                    "Charging only."
+            } else null
+        BackupMode.WIFI_AND_MOBILE ->
+            if (!hasInternetNetwork(context)) {
+                "Waiting for internet connection. Backup option: " +
+                    "Wi-Fi + mobile data."
+            } else null
     }
 }
 
@@ -337,9 +601,9 @@ private fun queryPending(
     )
     val clauses = mutableListOf<String>()
     val args = mutableListOf<String>()
-    // Rafsan: backup on means ALL phone videos auto-upload, so the
-    // baseline (only-new choice) applies to photos only; videos are
-    // deduped by id+hash instead of date.
+    // Backup on means ALL photos and ALL videos auto-upload: the
+    // baseline is 0 by default and only a legacy stored baseline
+    // filters photos. Videos are deduped by id+hash, never by date.
     if (kind == MediaKind.PHOTO && store.baselineSec > 0) {
         clauses.add("${MediaStore.MediaColumns.DATE_ADDED} > ?")
         args.add(store.baselineSec.toString())
@@ -477,32 +741,110 @@ private fun countLabel(count: Int, kind: MediaKind): String =
 
 class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
-    private enum class UploadOutcome { SUCCESS, FAILED, TIMED_OUT }
+    private sealed class UploadOutcome {
+        object Success : UploadOutcome()
+        data class Failed(val reason: String) : UploadOutcome()
+        object TimedOut : UploadOutcome()
+    }
 
     private class TooLargeException(val actualSize: Long) : Exception()
 
     override suspend fun doWork(): Result {
+        // Periodic and one-time work have different unique names and
+        // could otherwise run at the same time and upload the same
+        // file twice. One run at a time; the other retries later.
+        if (!RUNNING.compareAndSet(false, true)) return Result.retry()
+        try {
+            return doWorkLocked()
+        } finally {
+            RUNNING.set(false)
+        }
+    }
+
+    private suspend fun doWorkLocked(): Result {
         val store = AutoSyncStore(applicationContext)
         store.clearCurrent()
-        if (!store.enabled || store.paused) return Result.success()
+        if (!store.enabled) {
+            store.lastStatus =
+                "Backup is off. Pending photos and videos are kept and " +
+                    "will upload when you turn backup on."
+            return Result.success()
+        }
+        if (store.paused) {
+            store.lastStatus =
+                "Backup is paused. Pending photos and videos are kept. " +
+                    "Tap Resume or Sync now to continue."
+            return Result.success()
+        }
         val access = mediaAccess(applicationContext)
         if (!access.anyAccess) {
-            store.lastStatus = "Waiting for photo and video permission"
+            // Toggle stays ON; only the status changes.
+            store.lastStatus =
+                "Permission needed: allow photos and videos so backup " +
+                    "can see them. Backup stays on and pending files " +
+                    "are kept."
             return Result.success()
         }
 
         val manager = TelegramClientHub.get(applicationContext)
         manager.initialize(BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH)
-        // Wait for the shared TDLib client to report a signed-in account.
+        if (!manager.isAuthorized) {
+            // Older logins stored API credentials on device; a worker
+            // started after process death must use those too, or it
+            // would wait for login forever while the app is signed in.
+            val stored = TelegramApiCredentialsStore(applicationContext)
+            if (stored.hasCredentials()) {
+                manager.initialize(stored.apiId(), stored.apiHash())
+            }
+        }
+        // Wait for the shared TDLib client to report a signed-in
+        // account. Saved Messages readiness is not required: backup
+        // goes to All Backup, and gating on Saved Messages stalled
+        // backup even when Telegram was authorized.
         var waitedMs = 0L
-        while ((!manager.isAuthorized || !manager.isSavedMessagesReady) && waitedMs < 45_000L) {
+        while (!manager.isAuthorized && waitedMs < 45_000L) {
+            if (!store.enabled || store.paused) break
             delay(1000)
             waitedMs += 1000
         }
-        if (!manager.isAuthorized || !manager.isSavedMessagesReady) {
-            store.lastStatus = "Waiting for Telegram login"
+        if (!store.enabled || store.paused) {
+            store.lastStatus =
+                if (!store.enabled) {
+                    "Backup is off. Pending photos and videos are kept."
+                } else {
+                    "Backup is paused. Pending photos and videos are kept."
+                }
+            return Result.success()
+        }
+        if (!manager.isAuthorized) {
+            store.lastStatus =
+                "Telegram login needed. Backup stays on and will start " +
+                    "after you sign in. Pending files are kept."
             return if (runAttemptCount < 3) Result.retry() else Result.success()
         }
+
+        // All Backup must be a verified forum group with its topic.
+        // An old channel, a missing group or a missing topic is
+        // surfaced as storage setup needed; nothing is uploaded to
+        // the wrong place and there is no Saved Messages fallback.
+        val storage = TelegramStorage.get(applicationContext)
+        if (!autoSyncAllBackupReady(applicationContext)) {
+            val layout = storage.layout()
+            store.lastStatus = if (layout.allBackupChatId == 0L) {
+                "Storage setup needed: the All Backup group is not " +
+                    "set up yet. Open Backup settings and tap Set up " +
+                    "storage. Pending files are kept."
+            } else {
+                "Storage setup needed: All Backup is not a verified " +
+                    "forum group with its All Backup topic yet, so " +
+                    "uploads cannot go there. Open Backup settings " +
+                    "and tap Set up storage to fix it. Pending " +
+                    "files are kept."
+            }
+            return Result.success()
+        }
+        val targetLabel = "All Backup"
+        val missingNote = missingPermissionNote(access)
 
         // Sane batch: many photos, few videos (each can be gigabytes and
         // is stream-copied to cache before upload). Leftovers chain into
@@ -521,14 +863,6 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
             .sortedWith(compareBy({ it.dateAddedSec }, { it.kind.ordinal }, { it.id }))
         val hasMore = pendingPhotos.size >= PHOTO_BATCH || pendingVideos.size >= VIDEO_BATCH
 
-        // All Backup group (its "All Backup" topic) when that group exists.
-        // Saved Messages is only the fallback while storage setup has not
-        // created it yet, and the status text says so plainly.
-        val storage = TelegramStorage.get(applicationContext)
-        val useAllBackup = storage.layout().allBackupChatId != 0L
-        val targetLabel = if (useAllBackup) "All Backup" else "Saved Messages"
-        val missingNote = missingPermissionNote(access)
-
         if (pending.isEmpty()) {
             store.lastSyncMs = System.currentTimeMillis()
             store.failedCount = 0
@@ -541,10 +875,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         "for Telegram's 2 GB limit, not retried")
                 }
                 if (missingNote.isNotBlank()) append("; $missingNote")
-                if (!useAllBackup) {
-                    append(". New photos and videos will go to Saved Messages " +
-                        "until TeleCloud storage setup is finished")
-                }
+                append(". Backup option: ${store.mode.label}")
             }
             return Result.success()
         }
@@ -600,7 +931,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     store.setCurrent(media.name, media.kind.singular, "Uploading", media.size, -1)
                     handedOff = true
                     val outcome = uploadOne(
-                        media, file, storage, manager, useAllBackup
+                        media, file, storage
                     ) { percent ->
                         store.setCurrent(
                             media.name, media.kind.singular, "Uploading", media.size, percent
@@ -608,16 +939,19 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         notifyProgress(media, index + 1, pending.size, percent)
                     }
                     when (outcome) {
-                        UploadOutcome.SUCCESS -> {
+                        UploadOutcome.Success -> {
                             uploadedKeys.add(media.key)
                             uploadedHashes.add(hash)
                             if (media.kind == MediaKind.PHOTO) uploadedPhotos++ else uploadedVideos++
                         }
-                        UploadOutcome.FAILED -> {
+                        is UploadOutcome.Failed -> {
                             failed++
-                            failures.add("${media.name}: upload failed, will retry")
+                            failures.add(
+                                "${media.name}: ${outcome.reason}, will retry. " +
+                                    "Tap Retry to try again now."
+                            )
                         }
-                        UploadOutcome.TIMED_OUT -> {
+                        UploadOutcome.TimedOut -> {
                             failed++
                             failures.add(
                                 "${media.name}: upload did not finish in time; " +
@@ -667,19 +1001,22 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 append("; $tooLargeThisRun too large for Telegram's 2 GB limit, not retried")
             }
             if (failed > 0) append("; $failed failed, will retry")
-            if (stoppedEarly) append("; paused before finishing")
-            if (missingNote.isNotBlank()) append("; $missingNote")
-            if (!useAllBackup && uploaded > 0) {
-                append(". Sent to Saved Messages because TeleCloud storage " +
-                    "setup is not finished. Open Settings and tap " +
-                    "\"Set up TeleCloud storage\", then new photos and " +
-                    "videos go to the All Backup group instead")
+            if (stoppedEarly) {
+                append("; stopped before finishing because backup " +
+                    "was turned off or paused, pending files are kept")
             }
+            if (missingNote.isNotBlank()) append("; $missingNote")
+            append(". Backup option: ${store.mode.label}")
         }
         notifyFinished(uploadedPhotos, uploadedVideos, failed + tooLargeThisRun, targetLabel)
-        // More may be waiting beyond this batch.
+        // More may be waiting beyond this batch. A forced Sync now
+        // run keeps forcing its chained batches, so a large backlog
+        // is not stranded by the backup option halfway through.
         if (hasMore && failed == 0 && !stoppedEarly) {
-            AutoSyncScheduler.syncNow(applicationContext, force = false)
+            AutoSyncScheduler.syncNow(
+                applicationContext,
+                force = inputData.getBoolean(AutoSyncScheduler.KEY_FORCE, false)
+            )
         }
         return if (failed > 0 && runAttemptCount < 3) Result.retry() else Result.success()
     }
@@ -695,60 +1032,53 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
     }
 
     /**
-     * Uploads one prepared file as an original-quality document.
-     * Photos keep the old contract (success once Telegram accepts the
-     * message, TDLib finishes in the background, temp copy deleted on
-     * upload completion). Videos wait for TDLib to report the upload
+     * Uploads one prepared file to the All Backup topic as an
+     * original-quality document, with the real failure reason kept
+     * per file. Photos succeed once Telegram accepts the message
+     * (TDLib finishes in the background, temp copy deleted on upload
+     * completion). Videos wait for TDLib to report the upload
      * complete, so a large video is only marked backed up when its
      * bytes are really there and its percent can be shown meanwhile.
-     * The Saved Messages fallback has no progress callback, so percent
-     * stays unknown there and the UI says "Uploading" without a number.
      */
     private suspend fun uploadOne(
         media: PendingMedia,
         file: File,
         storage: TelegramStorage,
-        manager: TelegramClientManager,
-        useAllBackup: Boolean,
         onPercent: (Int) -> Unit
     ): UploadOutcome {
-        val upload: suspend () -> Boolean = {
-            suspendCancellableCoroutine<Boolean> { continuation ->
-                if (useAllBackup) {
-                    storage.uploadToAllBackup(
-                        listOf(UploadItem(file.absolutePath, media.name, media.mimeType)),
-                        deleteSourcesAfterUpload = true,
-                        waitForUploadComplete = media.kind == MediaKind.VIDEO,
-                        onProgress = { progress ->
-                            if (progress.percent in 0..100) onPercent(progress.percent)
-                        }
-                    ) { uploadedFiles, _ ->
-                        if (continuation.isActive) {
-                            continuation.resume(uploadedFiles.isNotEmpty())
-                        }
+        val upload: suspend () -> UploadOutcome = {
+            suspendCancellableCoroutine<UploadOutcome> { continuation ->
+                storage.uploadToAllBackup(
+                    listOf(UploadItem(file.absolutePath, media.name, media.mimeType)),
+                    deleteSourcesAfterUpload = true,
+                    waitForUploadComplete = media.kind == MediaKind.VIDEO,
+                    onProgress = { progress ->
+                        if (progress.percent in 0..100) onPercent(progress.percent)
                     }
-                } else {
-                    manager.uploadFiles(
-                        listOf(file.absolutePath to media.name),
-                        toSavedMessages = true
-                    ) { uploadedNames, _ ->
-                        if (continuation.isActive) {
-                            continuation.resume(uploadedNames.isNotEmpty())
-                        }
+                ) { uploadedFiles, failedFiles ->
+                    if (continuation.isActive) {
+                        continuation.resume(
+                            if (uploadedFiles.isNotEmpty()) {
+                                UploadOutcome.Success
+                            } else {
+                                UploadOutcome.Failed(
+                                    failedFiles.firstOrNull()?.second
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "upload failed"
+                                )
+                            }
+                        )
                     }
                 }
             }
         }
-        return if (media.kind == MediaKind.VIDEO && useAllBackup) {
+        return if (media.kind == MediaKind.VIDEO) {
             // A stuck upload must not hold the worker forever. On timeout
             // the message may still complete inside TDLib, so the failure
             // text warns about a possible duplicate on retry.
-            when (withTimeoutOrNull(VIDEO_UPLOAD_TIMEOUT_MS) { upload() }) {
-                true -> UploadOutcome.SUCCESS
-                false -> UploadOutcome.FAILED
-                null -> UploadOutcome.TIMED_OUT
-            }
-        } else if (upload()) UploadOutcome.SUCCESS else UploadOutcome.FAILED
+            withTimeoutOrNull(VIDEO_UPLOAD_TIMEOUT_MS) { upload() }
+                ?: UploadOutcome.TimedOut
+        } else upload()
     }
 
     /**
@@ -908,6 +1238,7 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
     }
 
     companion object {
+        private val RUNNING = AtomicBoolean(false)
         private const val CHANNEL_ID = "telecloud_autosync"
         private const val NOTIFICATION_ID = 4201
         private const val PHOTO_BATCH = 50
@@ -920,15 +1251,23 @@ class AutoSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
     }
 }
 
+/**
+ * Backup card used in Settings (and reusable on Home). The toggle is
+ * the only on/off control and defaults ON. Status always says exactly
+ * one of: uploading file with percent, pending counts, up to date, or
+ * the plain waiting reason with its one-tap fix. Exactly three backup
+ * options are offered as equal pills; there are no separate Wi-Fi or
+ * charging toggles.
+ */
 @Composable
 fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember { AutoSyncStore(context) }
+    val telegramConnectedState = rememberUpdatedState(telegramConnected)
     var enabled by remember { mutableStateOf(store.enabled) }
     var paused by remember { mutableStateOf(store.paused) }
-    var wifiOnly by remember { mutableStateOf(store.wifiOnly) }
-    var chargingOnly by remember { mutableStateOf(store.chargingOnly) }
+    var mode by remember { mutableStateOf(store.mode) }
     var lastSyncMs by remember { mutableLongStateOf(store.lastSyncMs) }
     var failedCount by remember { mutableIntStateOf(store.failedCount) }
     var lastStatus by remember { mutableStateOf(store.lastStatus) }
@@ -937,10 +1276,14 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
     var counts by remember { mutableStateOf<AutoSyncCounts?>(null) }
     var access by remember { mutableStateOf(mediaAccess(context)) }
     var currentLine by remember { mutableStateOf("") }
-    var allBackupReady by remember {
-        mutableStateOf(TelegramStorage.get(context).layout().allBackupChatId != 0L)
+    var allBackupReady by remember { mutableStateOf(autoSyncAllBackupReady(context)) }
+    var waitingReason by remember {
+        mutableStateOf(autoSyncWaitingReason(context, telegramConnected))
     }
     var permissionDenied by remember { mutableStateOf(false) }
+    var setupRunning by remember { mutableStateOf(false) }
+    var setupMessage by remember { mutableStateOf("") }
+    var lastAutoEnqueueMs by remember { mutableLongStateOf(0L) }
 
     val mediaLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -948,7 +1291,10 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
         access = mediaAccess(context)
         permissionDenied = results.values.any { !it } &&
             !(access.photoFull && access.videoFull)
-        if (access.anyAccess && enabled) {
+        // Permission granted with backup on: start right away. If
+        // permission is still missing the toggle stays ON and the
+        // status below says permission needed.
+        if (access.anyAccess && store.enabled) {
             AutoSyncScheduler.schedule(context)
             AutoSyncScheduler.syncNow(context, force = false)
         }
@@ -958,7 +1304,11 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
     ) { /* Progress notifications are optional; sync continues without them. */ }
 
     fun refreshStatus() {
-        allBackupReady = TelegramStorage.get(context).layout().allBackupChatId != 0L
+        enabled = store.enabled
+        paused = store.paused
+        mode = store.mode
+        allBackupReady = autoSyncAllBackupReady(context)
+        waitingReason = autoSyncWaitingReason(context, telegramConnectedState.value)
         lastSyncMs = store.lastSyncMs
         failedCount = store.failedCount
         lastStatus = store.lastStatus
@@ -976,10 +1326,98 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
                 if (store.currentProgress in 0..100) append(": ${store.currentProgress}%")
             }
         } else ""
-        if (store.enabled) {
-            scope.launch {
-                counts = withContext(Dispatchers.IO) { autoSyncCounts(context) }
+        // Pending counts stay visible even when backup is off, so the
+        // kept backlog is never hidden.
+        scope.launch {
+            counts = withContext(Dispatchers.IO) { autoSyncCounts(context) }
+        }
+        // Self-heal while the card is open: on, able to run, files
+        // pending and nothing uploading means a run should be queued.
+        val pendingTotal = counts?.let {
+            (it.photoPending ?: 0) + (it.videoPending ?: 0)
+        } ?: 0
+        val now = System.currentTimeMillis()
+        if (store.enabled && !store.paused && waitingReason == null &&
+            currentLine.isBlank() && pendingTotal > 0 &&
+            now - lastAutoEnqueueMs > 60_000L
+        ) {
+            lastAutoEnqueueMs = now
+            AutoSyncScheduler.syncNow(context, force = false)
+        }
+    }
+
+    fun syncNowAction() {
+        if (!store.enabled) {
+            Toast.makeText(
+                context,
+                "Turn backup on first. Pending files are kept.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val hardBlock = when {
+            !telegramConnectedState.value ->
+                "Telegram login needed. Backup stays on."
+            !access.anyAccess ->
+                "Permission needed: allow photos and videos first. Backup stays on."
+            !allBackupReady ->
+                "Storage setup needed. Tap Set up storage first. Pending files are kept."
+            else -> null
+        }
+        if (hardBlock != null) {
+            Toast.makeText(context, hardBlock, Toast.LENGTH_LONG).show()
+            refreshStatus()
+            return
+        }
+        if (store.paused) {
+            store.paused = false
+            paused = false
+        }
+        // Forced: ignores Wi-Fi only / Charging only for this run.
+        AutoSyncScheduler.syncNow(context, force = true)
+        Toast.makeText(
+            context,
+            "Sync started. This run ignores the backup option once.",
+            Toast.LENGTH_SHORT
+        ).show()
+        refreshStatus()
+    }
+
+    fun runStorageSetup() {
+        if (setupRunning) return
+        if (!telegramConnectedState.value) {
+            onConnectTelegram()
+            return
+        }
+        setupRunning = true
+        setupMessage = "Setting up TeleCloud storage..."
+        TelegramStorage.get(context).ensureStorage { result ->
+            setupRunning = false
+            refreshStatus()
+            when (result) {
+                is StorageResult.Success -> {
+                    setupMessage =
+                        "Storage is ready. Backup is starting now."
+                    if (store.enabled) {
+                        AutoSyncScheduler.schedule(context)
+                        AutoSyncScheduler.syncNow(context, force = true)
+                    }
+                }
+                is StorageResult.Failure -> {
+                    if (autoSyncAllBackupReady(context)) {
+                        setupMessage =
+                            "All Backup is ready. Backup is starting now."
+                        if (store.enabled) {
+                            AutoSyncScheduler.syncNow(context, force = true)
+                        }
+                    } else {
+                        setupMessage = result.message +
+                            " Tap Set up storage to retry. " +
+                            "Pending files are kept and backup stays on."
+                    }
+                }
             }
+            refreshStatus()
         }
     }
 
@@ -990,306 +1428,431 @@ fun AutoSyncCard(telegramConnected: Boolean, onConnectTelegram: () -> Unit) {
             refreshStatus()
         }
     }
+    // Default always-on: as soon as Telegram is connected (and media
+    // permission exists) a catch-up run is queued, no toggle tap needed.
+    LaunchedEffect(telegramConnected) {
+        if (telegramConnected && store.enabled && mediaAccess(context).anyAccess) {
+            AutoSyncScheduler.schedule(context)
+            AutoSyncScheduler.syncNow(context, force = false)
+        }
+        refreshStatus()
+    }
+
+    val pendingTotal = counts?.let {
+        (it.photoPending ?: 0) + (it.videoPending ?: 0)
+    }
+    val statusLine = when {
+        currentLine.isNotBlank() && enabled && !paused -> currentLine
+        waitingReason != null -> waitingReason.orEmpty()
+        counts == null ->
+            "On. Checking pending photos and videos. " +
+                "Backup option: ${mode.label}."
+        (pendingTotal ?: 0) > 0 ->
+            "On. $pendingTotal file${if (pendingTotal == 1) "" else "s"} " +
+                "pending. Backup option: ${mode.label}."
+        else ->
+            "On. Up to date, no photos or videos pending. " +
+                "Backup option: ${mode.label}."
+    }
 
     WhiteCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(54.dp).clip(CircleShape).background(TcSegmentTrack),
+                    Modifier.size(54.dp).clip(CircleShape).background(TcSegmentTrackNow),
                     contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.CloudUpload, null, tint = TcInkNow, modifier = Modifier.size(27.dp)) }
+                ) {
+                    Icon(
+                        Icons.Default.CloudUpload, null, tint = TcInkNow,
+                        modifier = Modifier.size(27.dp)
+                    )
+                }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Auto-sync photos & videos", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(
-                        if (allBackupReady)
-                            "New photos and videos upload to the All Backup topic " +
-                                "in your TeleCloud All Backup group automatically, " +
+                        "Auto backup",
+                        fontWeight = FontWeight.SemiBold, fontSize = 16.sp
+                    )
+                    Text(
+                        if (allBackupReady) {
+                            "All photos and videos back up to the All Backup " +
+                                "topic in your TeleCloud All Backup group, " +
                                 "in original quality"
-                        else
-                            "TeleCloud storage is not set up yet, so new photos " +
-                                "and videos upload to Saved Messages. Set up " +
-                                "TeleCloud storage above and they will go to the " +
-                                "All Backup group instead.",
+                        } else {
+                            "All photos and videos back up to the All Backup " +
+                                "topic in original quality. Storage setup " +
+                                "is needed before uploads can go there."
+                        },
                         color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp
                     )
                 }
-                Switch(checked = enabled, onCheckedChange = { turnOn ->
-                    enabled = turnOn
-                    store.enabled = turnOn
-                    if (turnOn) {
-                        if (store.baselineSec < 0) {
-                            store.baselineSec = System.currentTimeMillis() / 1000
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Switch(checked = enabled, onCheckedChange = { turnOn ->
+                        // Toggling ON immediately enqueues and starts a
+                        // forced catch-up. Toggling OFF pauses uploads
+                        // and keeps the pending count.
+                        setAutoBackupEnabled(context, turnOn)
+                        enabled = turnOn
+                        paused = store.paused
+                        if (turnOn) {
+                            val missing = missingPermissionNames(context)
+                            if (missing.isNotEmpty()) {
+                                mediaLauncher.launch(missing.toTypedArray())
+                            }
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                notificationsLauncher.launch(
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                )
+                            }
+                            Toast.makeText(
+                                context,
+                                "Backup on. Checking pending photos and videos.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                "Backup off. Pending files are kept.",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
-                        store.paused = false; paused = false
-                        val missing = missingPermissionNames(context)
-                        if (missing.isNotEmpty()) {
-                            mediaLauncher.launch(missing.toTypedArray())
-                        }
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        AutoSyncScheduler.schedule(context)
-                        AutoSyncScheduler.syncNow(context, force = false)
-                    } else {
-                        AutoSyncScheduler.cancel(context)
-                    }
-                    refreshStatus()
-                })
+                        refreshStatus()
+                    })
+                    Text(
+                        if (enabled) "On" else "Off",
+                        color = TcMutedNow, fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
-            if (enabled) {
-                Spacer(Modifier.height(12.dp))
-                if (!telegramConnected) {
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                            .background(TcBlue.copy(alpha = 0.16f))
-                            .pressScaleClick(onClick = onConnectTelegram).padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Send, null, tint = TcBlue)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Connect Telegram to start syncing", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text("Nothing syncs until you sign in. After sign in, TeleCloud creates your storage groups and topics.", color = TcMutedNow, fontSize = 12.sp)
-                        }
-                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
-                if (!(access.photoFull && access.videoFull)) {
-                    if (access.partial) {
-                        Text(
-                            "Limited access: TeleCloud can only see the photos " +
-                                "and videos you selected, so only those are " +
-                                "backed up. Allow full access to back up " +
-                                "everything automatically.",
-                            color = Color(0xFFB3261E), fontSize = 13.sp
-                        )
-                        Spacer(Modifier.height(8.dp))
-                    } else if (permissionDenied) {
-                        Text(
-                            "Permission was denied, so the media without " +
-                                "access below will not be backed up.",
-                            color = Color(0xFFB3261E), fontSize = 13.sp
-                        )
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    PermissionRow(
-                        label = "Photos",
-                        state = when {
-                            access.photoFull -> "Allowed"
-                            access.partial -> "Selected only"
-                            else -> "Not allowed"
-                        },
-                        showAllow = !access.photoFull,
-                        onAllow = {
-                            mediaLauncher.launch(
-                                arrayOf(permissionNameFor(MediaKind.PHOTO))
-                            )
-                        }
-                    )
-                    PermissionRow(
-                        label = "Videos",
-                        state = when {
-                            access.videoFull -> "Allowed"
-                            access.partial -> "Selected only"
-                            else -> "Not allowed"
-                        },
-                        showAllow = !access.videoFull,
-                        onAllow = {
-                            mediaLauncher.launch(
-                                arrayOf(permissionNameFor(MediaKind.VIDEO))
-                            )
-                        }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    OutlinedButton(
-                        onClick = {
-                            try {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${context.packageName}")
-                                    )
-                                )
-                            } catch (_: Exception) { }
-                        },
-                        shape = CircleShape
-                    ) { Text("Open settings", color = TcInkNow, fontSize = 13.sp) }
-                    Spacer(Modifier.height(10.dp))
-                }
-
-                val dateFormat = remember { SimpleDateFormat("d MMM, h:mm a", Locale.US) }
-                val cappedMark = if (counts?.pendingCapped == true) "+" else ""
+            Spacer(Modifier.height(12.dp))
+            Text(statusLine, fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 20.sp)
+            if (currentLine.isNotBlank() && (!enabled || paused)) {
                 Text(
-                    buildString {
-                        append(if (paused) "Paused" else "On")
-                        append(" · ")
-                        append(
-                            when (val pending = counts?.photoPending) {
-                                null -> "photos pending unknown (no permission)"
-                                0 -> "no photos pending"
-                                else -> "$pending$cappedMark ${if (pending == 1) "photo" else "photos"} pending"
-                            }
-                        )
-                        append(" · ")
-                        append(
-                            when (val pending = counts?.videoPending) {
-                                null -> "videos pending unknown (no permission)"
-                                0 -> "no videos pending"
-                                else -> "$pending$cappedMark ${if (pending == 1) "video" else "videos"} pending"
-                            }
-                        )
-                        if (failedCount > 0) append(" · $failedCount failed")
-                    },
-                    fontWeight = FontWeight.Medium, fontSize = 14.sp
+                    "Current file: $currentLine. It will finish, then " +
+                        "backup stays ${if (!enabled) "off" else "paused"}.",
+                    color = TcMutedNow, fontSize = 12.sp
                 )
-                counts?.let {
-                    Text(
-                        "Backed up: ${countLabel(it.photoBackedUp, MediaKind.PHOTO)} · " +
-                            countLabel(it.videoBackedUp, MediaKind.VIDEO),
-                        color = TcMutedNow, fontSize = 13.sp
-                    )
-                }
-                if (currentLine.isNotBlank()) {
-                    Text(currentLine, color = TcBlue, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    if (paused) {
+            }
+
+            if (enabled && !telegramConnected) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                        .background(TcBlue.copy(alpha = 0.16f))
+                        .pressScaleClick(onClick = onConnectTelegram).padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Send, null, tint = TcBlue)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            "Pause takes effect after the current file finishes.",
+                            "Connect Telegram to start backup",
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+                        )
+                        Text(
+                            "Backup stays on. Nothing uploads until you sign in, then it starts by itself.",
                             color = TcMutedNow, fontSize = 12.sp
                         )
                     }
+                    Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                 }
-                Text(
-                    when {
-                        lastStatus.isNotBlank() && lastSyncMs > 0 ->
-                            "$lastStatus · last sync ${dateFormat.format(Date(lastSyncMs))}"
-                        lastSyncMs > 0 -> "Last sync ${dateFormat.format(Date(lastSyncMs))}"
-                        store.baselineSec > 0 ->
-                            "Not synced yet. Only photos and videos added from now on are synced."
-                        else ->
-                            "Not synced yet. Existing photos and videos will sync in batches."
+            }
+
+            if (enabled && !(access.photoFull && access.videoFull)) {
+                Spacer(Modifier.height(10.dp))
+                if (access.partial) {
+                    Text(
+                        "Limited access: only the photos and videos you " +
+                            "selected are backed up. Allow full access " +
+                            "to back up everything.",
+                        color = Color(0xFFB3261E), fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                } else if (permissionDenied) {
+                    Text(
+                        "Permission was denied, so the media without " +
+                            "access below will not be backed up. " +
+                            "Backup stays on.",
+                        color = Color(0xFFB3261E), fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                PermissionRow(
+                    label = "Photos",
+                    state = when {
+                        access.photoFull -> "Allowed"
+                        access.partial -> "Selected only"
+                        else -> "Not allowed"
                     },
+                    showAllow = !access.photoFull,
+                    onAllow = {
+                        mediaLauncher.launch(
+                            arrayOf(permissionNameFor(MediaKind.PHOTO))
+                        )
+                    }
+                )
+                PermissionRow(
+                    label = "Videos",
+                    state = when {
+                        access.videoFull -> "Allowed"
+                        access.partial -> "Selected only"
+                        else -> "Not allowed"
+                    },
+                    showAllow = !access.videoFull,
+                    onAllow = {
+                        mediaLauncher.launch(
+                            arrayOf(permissionNameFor(MediaKind.VIDEO))
+                        )
+                    }
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        } catch (_: Exception) { }
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier.height(44.dp)
+                ) { Text("Open settings", color = TcInkNow, fontSize = 13.sp) }
+            }
+
+            if (enabled && telegramConnected && !allBackupReady) {
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { runStorageSetup() },
+                    enabled = !setupRunning,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcSelectedNow
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Folder, null, tint = TcSelectedFgNow,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (setupRunning) "Setting up storage..." else "Set up storage",
+                        color = TcSelectedFgNow, fontSize = 13.sp
+                    )
+                }
+            }
+            if (setupMessage.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(setupMessage, color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp)
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text("Backup using", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BackupMode.entries.forEach { option ->
+                    val selected = mode == option
+                    Box(
+                        Modifier.weight(1f).height(52.dp).clip(CircleShape)
+                            .background(
+                                if (selected) TcSelectedNow else TcSegmentTrackNow
+                            )
+                            .pressScaleClick(onClick = {
+                                if (mode != option) {
+                                    mode = option
+                                    store.mode = option
+                                    // Apply to WorkManager immediately:
+                                    // hourly job updated and any queued
+                                    // run replaced under the new option.
+                                    AutoSyncScheduler.schedule(context)
+                                    if (store.enabled && !store.paused) {
+                                        AutoSyncScheduler.syncNow(
+                                            context, force = false
+                                        )
+                                    }
+                                    refreshStatus()
+                                }
+                            })
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            option.label,
+                            color = if (selected) TcSelectedFgNow else TcInkNow,
+                            fontSize = 12.sp,
+                            lineHeight = 15.sp,
+                            fontWeight = if (selected) {
+                                FontWeight.SemiBold
+                            } else FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Sync now ignores this option once.",
+                color = TcMutedNow, fontSize = 12.sp
+            )
+
+            Spacer(Modifier.height(12.dp))
+            val cappedMark = if (counts?.pendingCapped == true) "+" else ""
+            Text(
+                buildString {
+                    append(
+                        when (val pending = counts?.photoPending) {
+                            null -> "Photos pending unknown (no permission)"
+                            0 -> "No photos pending"
+                            else -> "$pending$cappedMark " +
+                                "${if (pending == 1) "photo" else "photos"} pending"
+                        }
+                    )
+                    append(" · ")
+                    append(
+                        when (val pending = counts?.videoPending) {
+                            null -> "videos pending unknown (no permission)"
+                            0 -> "no videos pending"
+                            else -> "$pending$cappedMark " +
+                                "${if (pending == 1) "video" else "videos"} pending"
+                        }
+                    )
+                    if (failedCount > 0) append(" · $failedCount failed")
+                },
+                fontWeight = FontWeight.Medium, fontSize = 14.sp
+            )
+            counts?.let {
+                Text(
+                    "Backed up: ${countLabel(it.photoBackedUp, MediaKind.PHOTO)} · " +
+                        countLabel(it.videoBackedUp, MediaKind.VIDEO),
                     color = TcMutedNow, fontSize = 13.sp
                 )
-                if (lastFailures.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("Failed last sync:", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                    lastFailures.take(5).forEach {
-                        Text("• $it", color = Color(0xFFB3261E), fontSize = 12.sp)
-                    }
-                    if (lastFailures.size > 5) {
-                        Text(
-                            "• and ${lastFailures.size - 5} more",
-                            color = Color(0xFFB3261E), fontSize = 12.sp
-                        )
-                    }
+            }
+            val dateFormat = remember { SimpleDateFormat("d MMM, h:mm a", Locale.US) }
+            Text(
+                when {
+                    waitingReason == null && lastStatus.isNotBlank() && lastSyncMs > 0 ->
+                        "$lastStatus · last sync ${dateFormat.format(Date(lastSyncMs))}"
+                    lastSyncMs > 0 ->
+                        "Last sync ${dateFormat.format(Date(lastSyncMs))}"
+                    else -> "Not synced yet. All existing photos and videos " +
+                        "will sync in batches, duplicates are skipped."
+                },
+                color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp
+            )
+            if (lastFailures.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("Failed last sync:", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                lastFailures.take(5).forEach {
+                    Text("• $it", color = Color(0xFFB3261E), fontSize = 12.sp)
                 }
-                if (tooLargeDetails.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
+                if (lastFailures.size > 5) {
                     Text(
-                        "Too large for Telegram's 2 GB limit, not retried:",
-                        fontWeight = FontWeight.Medium, fontSize = 13.sp
+                        "• and ${lastFailures.size - 5} more",
+                        color = Color(0xFFB3261E), fontSize = 12.sp
                     )
-                    tooLargeDetails.take(5).forEach {
-                        Text("• $it", color = Color(0xFFB3261E), fontSize = 12.sp)
-                    }
-                    if (tooLargeDetails.size > 5) {
-                        Text(
-                            "• and ${tooLargeDetails.size - 5} more",
-                            color = Color(0xFFB3261E), fontSize = 12.sp
-                        )
-                    }
-                    TextButton(onClick = {
-                        store.clearTooLarge()
-                        AutoSyncScheduler.syncNow(context, force = false)
-                        Toast.makeText(
-                            context,
-                            "Too-large files will be tried again.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        refreshStatus()
-                    }) {
-                        Text("Retry too-large files", fontSize = 13.sp)
-                    }
                 }
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            }
+            if (tooLargeDetails.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Too large for Telegram's 2 GB limit, not retried:",
+                    fontWeight = FontWeight.Medium, fontSize = 13.sp
+                )
+                tooLargeDetails.take(5).forEach {
+                    Text("• $it", color = Color(0xFFB3261E), fontSize = 12.sp)
+                }
+                if (tooLargeDetails.size > 5) {
+                    Text(
+                        "• and ${tooLargeDetails.size - 5} more",
+                        color = Color(0xFFB3261E), fontSize = 12.sp
+                    )
+                }
+                TextButton(onClick = {
+                    store.clearTooLarge()
+                    if (store.enabled) {
+                        AutoSyncScheduler.syncNow(context, force = true)
+                    }
+                    Toast.makeText(
+                        context,
+                        "Too-large files will be tried again.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshStatus()
+                }) {
+                    Text("Retry too-large files", fontSize = 13.sp)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = { syncNowAction() },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcSelectedNow
+                    ),
+                    modifier = Modifier.weight(1f).height(48.dp)
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Wi-Fi only", fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text("Wait for an unmetered connection, videos included", color = TcMutedNow, fontSize = 12.sp)
-                    }
-                    Switch(checked = wifiOnly, onCheckedChange = {
-                        wifiOnly = it; store.wifiOnly = it
-                        AutoSyncScheduler.schedule(context)
-                    })
+                    Icon(
+                        Icons.Default.Sync, null, tint = TcSelectedFgNow,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sync now", color = TcSelectedFgNow, fontSize = 13.sp)
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Charging only", fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text("Sync in the background only while charging", color = TcMutedNow, fontSize = 12.sp)
-                    }
-                    Switch(checked = chargingOnly, onCheckedChange = {
-                        chargingOnly = it; store.chargingOnly = it
-                        AutoSyncScheduler.schedule(context)
-                    })
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = {
-                            if (paused) {
-                                Toast.makeText(context, "Resume auto-sync first", Toast.LENGTH_SHORT).show()
-                            } else {
-                                AutoSyncScheduler.syncNow(context, force = true)
-                                Toast.makeText(context, "Sync started", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                    ) {
-                        Icon(Icons.Default.Sync, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Sync now", color = Color.White, fontSize = 13.sp)
-                    }
+                if (paused && enabled) {
                     OutlinedButton(
-                        onClick = {
-                            paused = !paused
-                            store.paused = paused
-                            if (!paused) AutoSyncScheduler.syncNow(context, force = false)
-                            refreshStatus()
-                        },
-                        shape = CircleShape
+                        onClick = { syncNowAction() },
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f).height(48.dp)
                     ) {
                         Icon(
-                            if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                            null, tint = TcInkNow, modifier = Modifier.size(18.dp)
+                            Icons.Default.PlayArrow, null, tint = TcInkNow,
+                            modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text(if (paused) "Resume" else "Pause", color = TcInkNow, fontSize = 13.sp)
+                        Text("Resume", color = TcInkNow, fontSize = 13.sp)
+                    }
+                } else if (lastFailures.isNotEmpty() && enabled) {
+                    OutlinedButton(
+                        onClick = { syncNowAction() },
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh, null, tint = TcInkNow,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry", color = TcInkNow, fontSize = 13.sp)
                     }
                 }
-                if (store.baselineSec > 0) {
-                    TextButton(onClick = {
-                        store.baselineSec = 0
-                        AutoSyncScheduler.syncNow(context, force = false)
-                        Toast.makeText(
-                            context,
-                            "Existing photos and videos will sync too, in " +
-                                "batches. Duplicates are skipped.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        refreshStatus()
-                    }) {
-                        Text("Upload existing photos & videos too", fontSize = 13.sp)
+            }
+            if (store.baselineSec > 0) {
+                TextButton(onClick = {
+                    store.baselineSec = 0
+                    if (store.enabled) {
+                        AutoSyncScheduler.syncNow(context, force = true)
                     }
+                    Toast.makeText(
+                        context,
+                        "Existing photos and videos will sync too, in " +
+                            "batches. Duplicates are skipped.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshStatus()
+                }) {
+                    Text("Upload existing photos & videos too", fontSize = 13.sp)
                 }
             }
         }
@@ -1313,7 +1876,10 @@ private fun PermissionRow(
             modifier = Modifier.weight(1f)
         )
         if (showAllow) {
-            OutlinedButton(onClick = onAllow, shape = CircleShape) {
+            OutlinedButton(
+                onClick = onAllow, shape = CircleShape,
+                modifier = Modifier.height(44.dp)
+            ) {
                 Text("Allow $label", color = TcInkNow, fontSize = 13.sp)
             }
         }

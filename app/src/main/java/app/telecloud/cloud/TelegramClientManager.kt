@@ -519,20 +519,84 @@ class TelegramClientManager(
         publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "File status updated.", cloudFiles = list))
     }
 
+    /**
+     * Creates a private folder as a forum GROUP, never a channel and
+     * never a topic-less group: folder groups need topics, so the
+     * request is built from ForumGroupCreation args (isChannel = false,
+     * isForum = true, the same single source of truth storage rooms
+     * use). The created chat is verified with Telegram (supergroup,
+     * isChannel = false, isForum = true) before it is shown as a
+     * folder; a channel or non-forum result is reported exactly and
+     * not labelled as a group.
+     */
     fun createFolder(titleInput: String) {
         val title = titleInput.trim().take(80)
         if (title.isBlank()) { publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Enter a folder name.")); return }
         val activeClient = client
         if (activeClient == null) { publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Connect Telegram before creating a folder.")); return }
-        publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Creating private Telegram group…", cloudFiles = latestCloudFiles, cloudLoading = true))
-        activeClient.send(TdApi.CreateNewSupergroupChat(title, false, false, "Private file storage created by TeleCloud", null, 0, false)) { result ->
-            if (result is TdApi.Chat) {
-                val folder = TelegramCloudFolder(result.id, title, "Private folder")
-                knownFolders = (knownFolders.filterNot { it.chatId == result.id } + folder).sortedBy { it.title.lowercase() }
-                persistFolders(); activeFolderId = result.id; latestCloudFiles = emptyList(); loadSavedMessages(result.id)
-                publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Private folder created in your Telegram account.", cloudFiles = emptyList()))
-            } else if (result is TdApi.Error) {
-                publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Could not create Telegram group: " + result.message, cloudFiles = latestCloudFiles))
+        publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Creating private Telegram forum group...", cloudFiles = latestCloudFiles, cloudLoading = true))
+        val args = ForumGroupCreation.args(title, "Private file storage created by TeleCloud")
+        val create = TdApi.CreateNewSupergroupChat(
+            args.title, args.isChannel, args.isForum, args.description, null, 0, false
+        )
+        activeClient.send(create) { result ->
+            when (result) {
+                is TdApi.Error -> publish(TelegramAuthUiState(
+                    TelegramAuthUiState.Stage.AUTHORIZED,
+                    "Could not create Telegram group: " + result.message,
+                    cloudFiles = latestCloudFiles
+                ))
+                is TdApi.Chat -> {
+                    val type = result.type as? TdApi.ChatTypeSupergroup
+                    when {
+                        type == null -> publish(TelegramAuthUiState(
+                            TelegramAuthUiState.Stage.AUTHORIZED,
+                            "Telegram created \"$title\" but it is not a supergroup group, so it was not added as a folder.",
+                            cloudFiles = latestCloudFiles
+                        ))
+                        type.isChannel -> publish(TelegramAuthUiState(
+                            TelegramAuthUiState.Stage.AUTHORIZED,
+                            "Telegram created \"$title\" as a channel, not a group, so it was not added as a folder. Delete that channel in Telegram and try again.",
+                            cloudFiles = latestCloudFiles
+                        ))
+                        else -> {
+                            val get = TdApi.GetSupergroup().apply {
+                                supergroupId = type.supergroupId
+                            }
+                            activeClient.send(get) { sgResult ->
+                                val supergroup = sgResult as? TdApi.Supergroup
+                                when {
+                                    supergroup == null -> publish(TelegramAuthUiState(
+                                        TelegramAuthUiState.Stage.AUTHORIZED,
+                                        "The \"$title\" group was created but could not be verified as a forum group. It was not added as a folder yet; sync groups and try opening it.",
+                                        cloudFiles = latestCloudFiles
+                                    ))
+                                    supergroup.isChannel -> publish(TelegramAuthUiState(
+                                        TelegramAuthUiState.Stage.AUTHORIZED,
+                                        "Telegram reports \"$title\" as a channel, not a group, so it was not added as a folder.",
+                                        cloudFiles = latestCloudFiles
+                                    ))
+                                    !supergroup.isForum -> publish(TelegramAuthUiState(
+                                        TelegramAuthUiState.Stage.AUTHORIZED,
+                                        "The \"$title\" group was created without topics, so it was not added as a folder. Delete it in Telegram and try again.",
+                                        cloudFiles = latestCloudFiles
+                                    ))
+                                    else -> {
+                                        val folder = TelegramCloudFolder(result.id, title, "Private folder")
+                                        knownFolders = (knownFolders.filterNot { it.chatId == result.id } + folder).sortedBy { it.title.lowercase() }
+                                        persistFolders(); activeFolderId = result.id; latestCloudFiles = emptyList(); loadSavedMessages(result.id)
+                                        publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Private forum group created in your Telegram account.", cloudFiles = emptyList()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> publish(TelegramAuthUiState(
+                    TelegramAuthUiState.Stage.AUTHORIZED,
+                    "Telegram did not return the new group.",
+                    cloudFiles = latestCloudFiles
+                ))
             }
         }
     }

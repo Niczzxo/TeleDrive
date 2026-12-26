@@ -29,10 +29,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -57,12 +59,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -118,18 +124,20 @@ import kotlin.math.min
  * Blur: only floating layers blur, like the UI file (repeated rows and
  * cards keep the translucent fill only, for scroll performance). Dialogs
  * and bottom sheets live in their own window, so [TcWindowBackdropBlur]
- * uses the platform blur-behind (API 31+) for a true backdrop blur. The
- * floating bottom nav is in the main window, so [TcFrostedBackdropLayer]
- * blurs an aligned copy of the glow background plus the glass fill on a
- * background-only layer; nav text and icons sit above it, unblurred.
- * Below API 31 both fall back to the translucent glass fill.
+ * uses the platform blur-behind (API 31+, UI file glass-strong 28px).
+ * The floating bottom nav is in the main window, so it uses the true
+ * backdrop blur in BackdropBlur.kt: the recorded screen content under
+ * the nav, blurred 26px with saturate 1.85 on a background-only layer;
+ * nav text and icons sit above it, unblurred. Below API 31, or before
+ * the coordinator wires the backdrop source, both fall back to the
+ * near-opaque glass fill from the UI file no-blur fallback.
  */
 
 // ---------------------------------------------------------------- tokens
 
 val TcInk = Color(0xFF12171B)            // black pill / selected chip / icon circle
-val TcMuted = Color(0xFF3F4A57)          // secondary text (light, contrast pass)
-val TcFaint = Color(0xFF4E5A68)          // placeholder / faint text (light)
+val TcMuted = Color(0xFF4C5966)          // secondary text (UI file --muted)
+val TcFaint = Color(0xFF667585)          // placeholder / faint text (UI file --faint)
 val TcBlue = Color(0xFF5A8DFF)           // single accent blue everywhere
 val TcSky = Color(0xFF2F9BE8)
 val TcGreen = Color(0xFF1F9D55)          // checks / connected dot
@@ -177,6 +185,78 @@ val LocalTcAnimationsEnabled = compositionLocalOf { true }
 /** Dark theme flag. Provide at the app root (coordinator) once a dark
  *  setting exists; every component here reads it. Default light. */
 val LocalTcDarkTheme = compositionLocalOf { false }
+
+/**
+ * Opener-section back stack. The UI file rule: opening an item never
+ * switches bottom-nav section, and Back pops exactly one level back to
+ * the screen/folder/scroll spot that opened it; Home is reached only
+ * from the root of the Home tab. Screens that keep their own internal
+ * sub-state (Tools sub-pages such as Downloads, gallery/person/cloud
+ * viewers, vault/PIN stages, cloud folder, music groups) register that
+ * state here with [TcOverlayBack]; MainActivity's single BackHandler
+ * asks this stack first, before any tab/overlay history, so system
+ * Back and the back gesture close the innermost open level only.
+ * [navHiddenCount] counts open NO_NAV levels (viewer/docviewer/PIN/
+ * vault/OTP in the UI file) so the bottom nav hides while they show.
+ */
+class TcBackStack {
+    private val handlers = mutableStateListOf<Pair<Any, () -> Unit>>()
+    var navHiddenCount by mutableIntStateOf(0)
+        private set
+    val hasHandlers: Boolean get() = handlers.isNotEmpty()
+
+    internal fun push(key: Any, handler: () -> Unit) {
+        handlers.removeAll { it.first === key }
+        handlers.add(key to handler)
+    }
+
+    internal fun remove(key: Any) {
+        handlers.removeAll { it.first === key }
+    }
+
+    internal fun setNavHidden(hidden: Boolean) {
+        navHiddenCount = (navHiddenCount + if (hidden) 1 else -1).coerceAtLeast(0)
+    }
+
+    /** Pops the innermost registered level. True when one was open. */
+    fun pop(): Boolean {
+        val last = handlers.lastOrNull() ?: return false
+        handlers.removeAt(handlers.lastIndex)
+        last.second()
+        return true
+    }
+}
+
+val LocalTcBackStack = compositionLocalOf<TcBackStack?> { null }
+
+/**
+ * Registers one internal screen level for system Back. While [enabled]
+ * (the level is open), Back calls [onBack] once instead of leaving the
+ * section: for example a Tools sub-page registers
+ * `TcOverlayBack(enabled = page != null) { page = null }` so Back from
+ * Downloads returns to the Tools list, and a photo viewer registers
+ * with `hideNav = true` so Back closes the viewer onto the exact list
+ * and scroll position that opened it. Dialogs and bottom sheets do
+ * not need this; their window already consumes Back.
+ */
+@Composable
+fun TcOverlayBack(enabled: Boolean = true, hideNav: Boolean = false, onBack: () -> Unit) {
+    val stack = LocalTcBackStack.current ?: return
+    val current by rememberUpdatedState(onBack)
+    val key = remember { Any() }
+    DisposableEffect(stack, enabled, hideNav) {
+        if (!enabled) {
+            onDispose { }
+        } else {
+            stack.push(key) { current() }
+            if (hideNav) stack.setNavHidden(true)
+            onDispose {
+                stack.remove(key)
+                if (hideNav) stack.setNavHidden(false)
+            }
+        }
+    }
+}
 
 /**
  * Manrope, the UI file typeface, bundled from Google Fonts (v23 static
@@ -277,7 +357,7 @@ fun tcPalette(dark: Boolean): TcPalette = if (!dark) TcPalette(
     selectedFg = Color.White,
     selectedBadge = Color.White,
     selectedBadgeFg = TcInk,
-    navGlass = listOf(Color.White.copy(alpha = 0.96f), Color.White.copy(alpha = 0.88f)),
+    navGlass = listOf(Color(0xFFFCFEFB).copy(alpha = 0.88f), Color(0xFFFCFEFB).copy(alpha = 0.88f)),
     navUnselected = Color(0xFF333E4B),
     dot = Color(0xFF667585),
     dotOn = Color(0xFF2B333D),
@@ -301,7 +381,7 @@ fun tcPalette(dark: Boolean): TcPalette = if (!dark) TcPalette(
     selectedFg = TcInk,
     selectedBadge = TcInk,
     selectedBadgeFg = Color.White,
-    navGlass = listOf(Color(0xFF344256).copy(alpha = 0.78f), Color(0xFF141C2A).copy(alpha = 0.84f)),
+    navGlass = listOf(Color(0xFF344256).copy(alpha = 0.72f), Color(0xFF141C2A).copy(alpha = 0.78f)),
     navUnselected = Color(0xFFC6D3E4),
     dot = Color.White.copy(alpha = 0.35f),
     dotOn = Color.White,
@@ -379,21 +459,29 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTcGlowBackdrop(
 /**
  * True backdrop blur for a dialog or bottom sheet. Call it inside the
  * dialog/sheet content: on API 31+ it sets the platform blur-behind on
- * that window (UI file glass-strong is blur 18px), so everything behind
+ * that window (UI file glass-strong is blur 28px), so everything behind
  * the window is blurred by the system and shows through a translucent
- * container such as [TcSheetNow]. Below API 31, or when the device has
- * cross-window blur disabled, it is a no-op and the translucent
- * container over the scrim is the fallback. Content itself is never
- * blurred.
+ * container such as [TcSheetNow]. The platform blur-behind has no
+ * saturation control, so the UI file saturate 1.8 cannot be matched
+ * here. Below API 31, or when the device has cross-window blur
+ * disabled (for example battery saver), it is a no-op and the
+ * translucent container over the scrim is the fallback. With
+ * animations off the radius is halved as a performance guard.
+ * Content itself is never blurred.
  */
 @Composable
-fun TcWindowBackdropBlur(blurRadius: Dp = 18.dp) {
+fun TcWindowBackdropBlur(blurRadius: Dp = 28.dp) {
     val view = LocalView.current
     val density = LocalDensity.current
-    DisposableEffect(view, blurRadius) {
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val effectiveRadius = if (animationsEnabled) blurRadius else blurRadius / 2
+    DisposableEffect(view, effectiveRadius) {
         val window = (view.parent as? DialogWindowProvider)?.window
-        if (window != null && Build.VERSION.SDK_INT >= 31) {
-            val radiusPx = with(density) { blurRadius.roundToPx() }
+        val blurSupported = Build.VERSION.SDK_INT >= 31 &&
+            (view.context.getSystemService(android.view.WindowManager::class.java)
+                ?.isCrossWindowBlurEnabled ?: false)
+        if (window != null && blurSupported) {
+            val radiusPx = with(density) { effectiveRadius.roundToPx() }
             val attrs = window.attributes
             attrs.flags = attrs.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
             attrs.blurBehindRadius = radiusPx
@@ -411,16 +499,15 @@ fun TcWindowBackdropBlur(blurRadius: Dp = 18.dp) {
 }
 
 /**
- * Background-only frosted layer for floating in-window surfaces (the
- * bottom nav). It draws an aligned copy of the glow background plus the
- * glass [fillColors], clipped to [shape], and blurs only that layer via
- * a RenderEffect blur on API 31+ (UI file nav is blur 18px). Put it as
- * the first child of the surface box, sized with matchParentSize, and
- * draw text/icons as later siblings so they stay sharp. Below API 31
- * the same translucent fill is drawn unblurred. Scrolling content that
- * passes under the surface is covered by the glass fill, as in the UI
- * file where the nav fill is near-opaque; the glow behind it is what
- * blurs and shows through.
+ * Fallback frosted layer for floating in-window surfaces when the true
+ * backdrop blur in BackdropBlur.kt is unavailable. It draws an aligned
+ * copy of the glow background plus the glass [fillColors], clipped to
+ * [shape], and blurs only that layer via a RenderEffect blur on
+ * API 31+. Put it as the first child of the surface box, sized with
+ * matchParentSize, and draw text/icons as later siblings so they stay
+ * sharp. Below API 31 the same fill is drawn unblurred. Callers pass a
+ * near-opaque fill here, matching the UI file no-blur fallback, so
+ * scrolling content under the surface stays covered and readable.
  */
 @Composable
 fun TcFrostedBackdropLayer(
@@ -742,9 +829,10 @@ fun Modifier.tcShimmer(): Modifier {
 @Composable
 fun TeleCloudLogo(
     modifier: Modifier = Modifier.size(48.dp),
-    bitmap: ImageBitmap? = null
+    bitmap: ImageBitmap? = null,
+    cornerPercent: Int = 24
 ) {
-    val shape = RoundedCornerShape(percent = 24)
+    val shape = RoundedCornerShape(percent = cornerPercent)
     if (bitmap != null) {
         Image(
             bitmap = bitmap, contentDescription = "TeleCloud logo",
@@ -849,8 +937,15 @@ fun TcSplashScreen(
         TeleCloudLogo(
             modifier = Modifier.size(80.dp).graphicsLayer {
                 scaleX = logoScale; scaleY = logoScale; alpha = logoAlpha
-            },
-            bitmap = logoBitmap
+            }.shadow(
+                // UI file splash: drop-shadow(0 14px 30px rgba(47,155,232,.32)),
+                // radius 22px on the 80px logo.
+                elevation = 18.dp, shape = RoundedCornerShape(22.dp),
+                ambientColor = TcSky.copy(alpha = 0.32f),
+                spotColor = TcSky.copy(alpha = 0.32f)
+            ),
+            bitmap = logoBitmap,
+            cornerPercent = 28
         )
     }
 }
@@ -871,9 +966,9 @@ fun HandHeading(text: String, modifier: Modifier = Modifier, size: Int = 30) {
 fun SectionLabel(text: String) {
     val palette = tcCurrentPalette()
     Text(
-        text.uppercase(), color = palette.faint, fontSize = 12.sp,
-        fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp,
-        modifier = Modifier.padding(start = 8.dp, top = 22.dp, bottom = 10.dp)
+        text, color = palette.ink, fontSize = 18.sp,
+        fontWeight = FontWeight.ExtraBold,
+        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 10.dp)
     )
 }
 
@@ -923,8 +1018,11 @@ fun TcDarkGlassCard(
 }
 
 @Composable
-fun WhiteCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    TcGlassCard(modifier = modifier, onClick = onClick, content = content)
+fun WhiteCard(
+    modifier: Modifier = Modifier, onClick: (() -> Unit)? = null,
+    radius: Dp = TcCardRadius, content: @Composable () -> Unit
+) {
+    TcGlassCard(modifier = modifier, radius = radius, onClick = onClick, content = content)
 }
 
 @Composable
@@ -946,17 +1044,17 @@ fun LoadingState(label: String) {
 fun EmptyState(icon: ImageVector, title: String, subtitle: String) {
     val palette = tcCurrentPalette()
     Column(
-        Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp),
+        Modifier.fillMaxWidth().padding(vertical = 42.dp, horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
-            Modifier.size(84.dp).tcGlassSurface(CircleShape, strong = true),
+            Modifier.size(80.dp).tcGlassSurface(CircleShape, strong = true),
             contentAlignment = Alignment.Center
-        ) { Icon(icon, null, tint = palette.muted, modifier = Modifier.size(42.dp)) }
-        Spacer(Modifier.height(18.dp))
-        HandHeading(title, size = 24)
+        ) { Icon(icon, null, tint = palette.muted, modifier = Modifier.size(38.dp)) }
+        Spacer(Modifier.height(16.dp))
+        HandHeading(title, size = 20)
         Spacer(Modifier.height(6.dp))
-        Text(subtitle, color = palette.muted, fontSize = 14.sp, textAlign = TextAlign.Center)
+        Text(subtitle, color = palette.muted, fontSize = 15.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
     }
 }
 
@@ -1008,10 +1106,13 @@ fun TcWhiteCircleButton(
 }
 
 /**
- * Primary action pill with arrow badge: exactly 52dp high, 36dp badge
- * circle, 18dp arrow. This is the Connect Telegram / Allow access pill.
- * Black with white badge in light theme, white with black badge in dark
- * theme. Badge nudges right while pressed.
+ * Primary action pill with arrow badge. The UI file centres the
+ * text+badge group (gap 16) instead of pushing the badge to the edge:
+ * the Telegram landing pill is about 56dp high with a 40dp badge and
+ * 21dp icon at 16.5px; the home Connect pill is the 52dp / 36dp /
+ * 18dp / 15px variant (see [TcConnectPill]). Black with white badge
+ * in light theme, white with black badge in dark theme. Badge nudges
+ * right while pressed; press scale 0.965.
  */
 @Composable
 fun TcActionPill(
@@ -1021,14 +1122,17 @@ fun TcActionPill(
     enabled: Boolean = true,
     badgeIcon: ImageVector = Icons.Default.ArrowForward,
     showBadge: Boolean = true,
-    fontSize: Int = 16
+    fontSize: Float = 16.5f,
+    height: Dp = 56.dp,
+    badgeSize: Dp = 40.dp,
+    badgeIconSize: Dp = 21.dp
 ) {
     val palette = tcCurrentPalette()
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val scale by animateFloatAsState(
-        if (pressed && animationsEnabled && enabled) 0.975f else 1f,
+        if (pressed && animationsEnabled && enabled) 0.965f else 1f,
         tween(if (animationsEnabled) 160 else 0, easing = TcEase), label = "actionPillScale"
     )
     val badgeShift by animateDpAsState(
@@ -1036,7 +1140,7 @@ fun TcActionPill(
         tween(if (animationsEnabled) 180 else 0, easing = TcEase), label = "actionBadgeShift"
     )
     Box(
-        modifier.height(52.dp)
+        modifier.height(height)
             .then(
                 if (enabled) Modifier.tcGlassSurface(
                     CircleShape, pressed = pressed, darkSurface = true, small = true
@@ -1054,28 +1158,30 @@ fun TcActionPill(
             .clickable(
                 interactionSource = interaction, indication = null, enabled = enabled
             ) { onClick() }
-            .padding(start = 20.dp, end = 8.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
             Text(
                 text,
                 color = if (enabled) palette.selectedFg else palette.faint,
                 fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             if (showBadge) {
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(16.dp))
                 Box(
-                    Modifier.offset(x = badgeShift).size(36.dp).clip(CircleShape)
+                    Modifier.offset(x = badgeShift).size(badgeSize).clip(CircleShape)
                         .background(if (enabled) palette.selectedBadge else Color.White.copy(alpha = 0.6f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         badgeIcon, null,
                         tint = if (enabled) palette.selectedBadgeFg else palette.faint,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(badgeIconSize)
                     )
                 }
             }
@@ -1090,10 +1196,15 @@ fun TcConnectPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true
-) = TcActionPill(text, onClick, modifier, enabled, fontSize = 15)
+) = TcActionPill(
+    text, onClick, modifier, enabled, fontSize = 15f,
+    height = 52.dp, badgeSize = 36.dp, badgeIconSize = 18.dp
+)
 
-/** Plain primary pill (no badge), 52dp high. [white] is the glass-white
- *  variant used on dark cards. */
+/** Plain primary pill (no badge), UI file .blackpill 18px, press
+ *  scale 0.97. [white] is the glass-white variant used on dark cards.
+ *  [cornerRadius] 18dp + height 56dp + fontSize 16.5f is the phone
+ *  Send code button, whose disabled fill is #ccd4de / #7c8794. */
 @Composable
 fun TcBlackPill(
     text: String,
@@ -1101,22 +1212,34 @@ fun TcBlackPill(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     white: Boolean = false,
-    fontSize: Int = 16
+    fontSize: Float = 18f,
+    height: Dp = 52.dp,
+    cornerRadius: Dp = 999.dp
 ) {
     val palette = tcCurrentPalette()
+    val shape = RoundedCornerShape(cornerRadius)
     Box(
-        modifier.height(52.dp)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .tcPressableGlass(
-                CircleShape, onClick, enabled = enabled,
-                darkSurface = !white, strong = white, small = true, pressedScale = 0.965f
+        modifier.height(height)
+            .then(
+                if (enabled) Modifier.tcPressableGlass(
+                    shape, onClick, enabled = true,
+                    darkSurface = !white, strong = white, small = true, pressedScale = 0.97f
+                ) else Modifier.tcGlassSurface(
+                    shape, small = true, shadowScale = 0f,
+                    fillColors = listOf(Color(0xFFCCD4DE), Color(0xFFCCD4DE)),
+                    borderColor = Color.Transparent
+                )
             )
             .padding(horizontal = 22.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text,
-            color = if (white) palette.ink else palette.selectedFg,
+            color = when {
+                !enabled -> Color(0xFF7C8794)
+                white -> palette.ink
+                else -> palette.selectedFg
+            },
             fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
@@ -1133,7 +1256,7 @@ fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
         tween(if (animationsEnabled) 200 else 0), label = "chipFg"
     )
     Box(
-        Modifier.height(40.dp)
+        Modifier.height(37.dp)
             .tcPressableGlass(
                 CircleShape, onClick, darkSurface = selected, small = true,
                 pressedScale = 0.94f
@@ -1141,7 +1264,7 @@ fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 15.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = fg, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
@@ -1246,13 +1369,13 @@ fun TcSearchPill(
     ) {
         Icon(
             Icons.Default.Search, null,
-            tint = if (palette.dark) palette.muted else Color(0xFF2C3642),
-            modifier = Modifier.size(22.dp)
+            tint = palette.ink,
+            modifier = Modifier.size(21.dp)
         )
         Spacer(Modifier.width(10.dp))
         Text(
             text,
-            color = if (placeholder) palette.faint else palette.ink,
+            color = if (placeholder) palette.muted else palette.ink,
             fontSize = 15.sp, fontWeight = FontWeight.Medium,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
@@ -1265,17 +1388,20 @@ fun TcSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    width: Dp = 50.dp,
+    height: Dp = 30.dp,
+    knobSize: Dp = 24.dp
 ) {
     val palette = tcCurrentPalette()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val knobX by animateDpAsState(
-        if (checked) 23.dp else 3.dp,
+        if (checked) width - knobSize - 3.dp else 3.dp,
         tween(if (animationsEnabled) 300 else 0, easing = TcSpringEasing),
         label = "switchKnob"
     )
     Box(
-        modifier.size(width = 50.dp, height = 30.dp)
+        modifier.size(width = width, height = height)
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
             .then(
                 if (checked) Modifier.tcGlassSurface(
@@ -1293,7 +1419,7 @@ fun TcSwitch(
             }
     ) {
         Box(
-            Modifier.offset(x = knobX, y = 3.dp).size(24.dp).clip(CircleShape)
+            Modifier.offset(x = knobX, y = (height - knobSize) / 2).size(knobSize).clip(CircleShape)
                 .background(
                     if (checked && palette.dark) TcInk else Color.White
                 )
@@ -1312,111 +1438,162 @@ data class TcNavItem(
 )
 
 /**
- * Floating glass bottom navigation: 64dp white-glass pill (dark glass in
- * dark theme), equal slots, one black pill (white in dark theme) that
- * slides between tabs revealing icon + label; the centre tab stays a
- * circle with icon only and an optional green connected dot. Place it
- * with 12dp side/bottom margins over the content.
+ * Floating glass bottom navigation, UI file #bottomNav: 74dp high,
+ * padding 8, gap 3, frosted rgba(252,254,251,.88) blur 20 saturate
+ * 1.5, border rgba(255,255,255,.65). Buttons flex 1, selected flex
+ * 1.85 with the ink pill and its 15.5px label revealed by an animated
+ * max-width/opacity; flex and label run 420ms on the UI file spring
+ * cubic-bezier(.34,1.45,.4,1). Icon 25dp; the centre plane never has
+ * a label, its selected state is a 58dp ink circle with a 29dp icon,
+ * and it carries the 11dp green connected dot. Press scale 0.93.
+ * [iconsOnly] is the UI file tg-icons mode on the telegram/phone
+ * screens: no label ever expands. Place with 14dp side/bottom
+ * margins over the content; hide it on NO_NAV screens (onboarding,
+ * primer, code, twofa, nowplaying, viewer, docviewer) at the call
+ * site, see [TcOverlayBack].
  */
 @Composable
 fun TcFloatingBottomNav(
     items: List<TcNavItem>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconsOnly: Boolean = false
 ) {
     val palette = tcCurrentPalette()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val weights = items.mapIndexed { index, item ->
-        val target = if (index == selectedIndex && !item.isCentre) 1.75f else 1f
+        val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) 1.85f else 1f
         val animated by animateFloatAsState(
             target,
-            tween(
-                if (animationsEnabled) 460 else 0,
-                easing = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1.05f)
-            ),
+            tween(if (animationsEnabled) 420 else 0, easing = TcSpringEasing),
             label = "navWeight"
+        )
+        animated
+    }
+    val labelProgress = items.mapIndexed { index, item ->
+        val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) 1f else 0f
+        val animated by animateFloatAsState(
+            target,
+            tween(if (animationsEnabled) 420 else 0, easing = TcSpringEasing),
+            label = "navLabel"
         )
         animated
     }
     val navBorder = if (palette.dark) {
         Color.White.copy(alpha = 0.22f)
-    } else Color.White.copy(alpha = 0.90f)
+    } else Color.White.copy(alpha = 0.65f)
     Box(
-        modifier.fillMaxWidth().height(64.dp)
+        modifier.fillMaxWidth().height(74.dp)
             .tcGlassSurface(
                 CircleShape,
                 fillColors = listOf(Color.Transparent, Color.Transparent),
                 borderColor = navBorder
             )
     ) {
-        // Blurred glow backdrop + glass fill, background layer only.
-        TcFrostedBackdropLayer(
+        // True backdrop blur of the content scrolling underneath plus
+        // the glass fill, background layer only. Falls back to the
+        // near-opaque fill below API 31 or before the backdrop source
+        // is wired in MainActivity.
+        TcBackdropBlurLayer(
             shape = CircleShape,
             fillColors = palette.navGlass,
-            modifier = Modifier.matchParentSize()
+            fallbackFillColors = if (palette.dark) {
+                listOf(
+                    Color(0xFF344256).copy(alpha = 0.92f),
+                    Color(0xFF141C2A).copy(alpha = 0.96f)
+                )
+            } else {
+                listOf(
+                    Color(0xFFFCFEFB).copy(alpha = 0.94f),
+                    Color(0xFFFCFEFB).copy(alpha = 0.94f)
+                )
+            },
+            modifier = Modifier.matchParentSize(),
+            blurRadius = 20.dp,
+            saturation = 1.5f
         )
         Box(Modifier.matchParentSize().border(1.dp, navBorder, CircleShape))
-        BoxWithConstraints(Modifier.fillMaxSize().padding(6.dp)) {
-        val innerWidth = maxWidth
-        val totalWeight = weights.sum().coerceAtLeast(0.01f)
-        var pillX = 0.dp
-        var pillWidth = 52.dp
-        items.forEachIndexed { index, _ ->
-            val slot = innerWidth * (weights[index] / totalWeight)
-            if (index == selectedIndex) pillWidth = slot
-            if (index < selectedIndex) pillX += slot
-        }
-        Box(
-            Modifier.offset(x = pillX).width(pillWidth).height(52.dp)
-                .tcGlassSurface(CircleShape, darkSurface = true, small = true)
-        )
-        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+        BoxWithConstraints(Modifier.fillMaxSize().padding(8.dp)) {
+            val gap = 3.dp
+            val slotsWidth = maxWidth - gap * (items.size - 1).coerceAtLeast(0)
+            val totalWeight = weights.sum().coerceAtLeast(0.01f)
+            var pillX = 0.dp
+            var pillWidth = 58.dp
             items.forEachIndexed { index, item ->
-                val selected = index == selectedIndex
-                Box(
-                    Modifier.weight(weights[index]).fillMaxHeight()
-                        .pressScaleClick(pressedScale = 0.94f) { onSelect(index) }
-                        .semantics {
-                            contentDescription = item.label; role = Role.Tab
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                val slot = slotsWidth * (weights[index] / totalWeight)
+                if (index == selectedIndex) {
+                    if (item.isCentre) {
+                        pillWidth = 58.dp
+                        pillX += (slot - pillWidth) / 2
+                    } else {
+                        pillWidth = slot
+                    }
+                }
+                if (index < selectedIndex) pillX += slot + gap
+            }
+            Box(
+                Modifier.offset(x = pillX).width(pillWidth).height(58.dp)
+                    .tcGlassSurface(CircleShape, darkSurface = true, small = true)
+            )
+            Row(
+                Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items.forEachIndexed { index, item ->
+                    val selected = index == selectedIndex
+                    Box(
+                        Modifier.weight(weights[index]).fillMaxHeight()
+                            .pressScaleClick(pressedScale = 0.93f) { onSelect(index) }
+                            .semantics {
+                                contentDescription = item.label; role = Role.Tab
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.TopEnd) {
-                            Icon(
-                                item.icon, null,
-                                tint = if (selected) palette.selectedFg else palette.navUnselected,
-                                modifier = Modifier.size(if (item.isCentre) 25.dp else 22.dp)
-                            )
-                            if (item.showDot) {
-                                Box(
-                                    Modifier.offset(x = 4.dp, y = (-3).dp)
-                                        .size(9.dp).clip(CircleShape)
-                                        .background(TcGreen)
-                                        .border(
-                                            2.dp,
-                                            if (selected) Color.Transparent else if (palette.dark) Color(0xFF141C2A) else Color.White,
-                                            CircleShape
-                                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Box(contentAlignment = Alignment.TopEnd) {
+                                Icon(
+                                    item.icon, null,
+                                    tint = if (selected) palette.selectedFg else palette.navUnselected,
+                                    modifier = Modifier.size(
+                                        if (item.isCentre && selected) 29.dp else 25.dp
+                                    )
                                 )
+                                if (item.showDot) {
+                                    Box(
+                                        Modifier.offset(x = 5.dp, y = (-4).dp)
+                                            .size(11.dp).clip(CircleShape)
+                                            .background(TcGreen)
+                                            .border(
+                                                2.dp,
+                                                if (palette.dark) Color(0xFF141C2A) else Color.White,
+                                                CircleShape
+                                            )
+                                    )
+                                }
                             }
-                        }
-                        if (selected && !item.isCentre) {
-                            Spacer(Modifier.width(7.dp))
-                            Text(
-                                item.label, color = palette.selectedFg,
-                                fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
+                            if (!item.isCentre && labelProgress[index] > 0.01f) {
+                                Spacer(Modifier.width((7f * labelProgress[index]).dp))
+                                Box(
+                                    Modifier.widthIn(max = (92f * labelProgress[index]).dp)
+                                        .clip(androidx.compose.ui.graphics.RectangleShape)
+                                        .graphicsLayer { alpha = labelProgress[index] }
+                                ) {
+                                    Text(
+                                        item.label, color = palette.selectedFg,
+                                        fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Clip
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
         }
     }
 }
@@ -1569,7 +1746,7 @@ fun fileKindColor(kind: FileKind): Color = when (kind) {
 }
 
 @Composable
-fun FileTypeBadge(name: String?, isDirectory: Boolean, size: Int = 52) {
+fun FileTypeBadge(name: String?, isDirectory: Boolean, size: Int = 42) {
     val kind = fileKindOf(name, isDirectory)
     val palette = tcCurrentPalette()
     Box(
@@ -1617,11 +1794,12 @@ fun ToolRowContent(icon: ImageVector, title: String, subtitle: String, trailing:
     val palette = tcCurrentPalette()
     val (tileBg, tileFg) = TcPastelTiles[(title.hashCode() and Int.MAX_VALUE) % TcPastelTiles.size]
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().heightIn(min = 62.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            Modifier.size(48.dp)
+            Modifier.size(42.dp)
                 .tcGlassSurface(
                     RoundedCornerShape(14.dp), small = true,
                     fillColors = listOf(
@@ -1637,13 +1815,13 @@ fun ToolRowContent(icon: ImageVector, title: String, subtitle: String, trailing:
             Icon(
                 icon, null,
                 tint = if (palette.dark) Color.White else tileFg,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(22.dp)
             )
         }
-        Spacer(Modifier.width(16.dp))
+        Spacer(Modifier.width(13.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-            Text(subtitle, fontSize = 13.sp, color = palette.muted, lineHeight = 18.sp)
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.ink)
+            Text(subtitle, fontSize = 12.5.sp, color = palette.muted, lineHeight = 16.sp)
         }
         trailing()
     }

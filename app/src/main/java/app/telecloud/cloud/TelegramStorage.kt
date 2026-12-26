@@ -62,6 +62,53 @@ enum class StorageCategory(val roomTitle: String, val topicIconColor: Int) {
     OTHERS("TeleCloud Others", 0xFF93B2)
 }
 
+/**
+ * The ONE place that decides how a TeleCloud supergroup is created.
+ *
+ * Regression guard for the v0.4.3 bug: createRoom passed
+ * CreateNewSupergroupChat(title, true, false, ...), which is
+ * isChannel = true, isForum = false, so Telegram made CHANNELS with no
+ * topics and setup then failed before the TeleCloud tab step. Every
+ * TeleCloud room and folder group must be a private forum GROUP:
+ * isChannel = false, isForum = true. Both creation sites
+ * (TelegramStorage.createRoom and TelegramClientManager.createFolder)
+ * build their request from [args], and the unit test
+ * TeleCloudGroupCreationTest pins these values so a channel can never
+ * ship again. Pure Kotlin (no TDLib/Android types) so it is JVM
+ * testable as-is.
+ */
+object ForumGroupCreation {
+    /** Never true: TeleCloud rooms are groups, never channels. */
+    const val IS_CHANNEL = false
+    /** Always true: topics must work from the start. */
+    const val IS_FORUM = true
+
+    data class Args(
+        val title: String,
+        val isChannel: Boolean,
+        val isForum: Boolean,
+        val description: String
+    )
+
+    fun args(title: String, description: String): Args {
+        check(!IS_CHANNEL && IS_FORUM) {
+            "TeleCloud rooms must be forum groups (isChannel=false, isForum=true)"
+        }
+        return Args(title, IS_CHANNEL, IS_FORUM, description)
+    }
+
+    /** Guard cases; returns descriptions of any that fail. */
+    fun selfCheck(): List<String> {
+        val failures = mutableListOf<String>()
+        val sample = args("TeleCloud Photos", "sample")
+        if (sample.isChannel) failures.add("forum group args must have isChannel=false")
+        if (!sample.isForum) failures.add("forum group args must have isForum=true")
+        if (IS_CHANNEL) failures.add("IS_CHANNEL must stay false")
+        if (!IS_FORUM) failures.add("IS_FORUM must stay true")
+        return failures
+    }
+}
+
 sealed class StorageResult<out T> {
     data class Success<T>(val value: T) : StorageResult<T>()
     /** [partial] carries whatever was really created/known before failing. */
@@ -87,12 +134,56 @@ data class StorageLayout(
     val chatFolderWarning: String = "",
     val topicCleanupStatus: String = "",
     val logoStatus: String = "",
-    val logoDoneChatIds: Set<Long> = emptySet()
+    val logoDoneChatIds: Set<Long> = emptySet(),
+    /**
+     * Honest result of the last old-channel check/migration ("" = not
+     * run yet). Names every old channel that was kept and why, so user
+     * files are never silently left in a channel.
+     */
+    val migrationStatus: String = "",
+    /**
+     * Room chat ids setup has verified with Telegram as forum groups
+     * (isChannel = false and isForum = true). A mapped room not in this
+     * set is not claimed as a verified group in the setup card; it may
+     * be an old channel from the v0.4.3 bug until setup re-checks it.
+     */
+    val verifiedGroupChatIds: Set<Long> = emptySet(),
+    /**
+     * Old channel (or other unusable) chat ids per room key whose files
+     * still need migrating into the proper forum group, or which were
+     * kept after migration. Persisted so a retry resumes the migration
+     * instead of forgetting the old channel.
+     */
+    val pendingChannelMigrations: Map<String, List<Long>> = emptyMap(),
+    /**
+     * Telegram account id this mapping belongs to (0 = legacy mapping
+     * written before account keying, adopted by the first account that
+     * verifies it). A mapping whose account id differs from the signed
+     * in account is never reused for that account; see
+     * TelegramStorage.swapAccountMapping.
+     */
+    val accountId: Long = 0L,
+    /**
+     * Per room key, how the group was obtained on the last setup run:
+     * "found" (existing group adopted or mapped group reused) or
+     * "created" (setup created it). Shown in the setup card so a
+     * re-login that reuses groups says so instead of looking like it
+     * made new ones.
+     */
+    val roomOrigins: Map<String, String> = emptyMap()
 ) {
     val isSetUp: Boolean
         get() = allBackupChatId != 0L &&
             StorageCategory.entries.all { (roomChatIds[it] ?: 0L) != 0L }
     val hasChatFolderTab: Boolean get() = chatFolderId != 0
+    /** All 6 room ids, in setup order (5 categories, then All Backup). */
+    val allRoomChatIds: List<Long>
+        get() = StorageCategory.entries.map { roomChatIds[it] ?: 0L } + allBackupChatId
+    /** True only when every room was verified as a forum group. */
+    val allGroupsVerified: Boolean
+        get() = isSetUp && allRoomChatIds.all { it in verifiedGroupChatIds }
+    fun isVerifiedGroup(chatId: Long): Boolean =
+        chatId != 0L && chatId in verifiedGroupChatIds
     /** True only when every group has its one default topic recorded. */
     val hasDefaultTopics: Boolean
         get() = StorageRouting.DEFAULT_TOPICS.all { (roomKey, topics) ->
@@ -282,9 +373,58 @@ object StorageRouting {
         }
         if (DEFAULT_TOPICS.size != 6)
             failures.add("there must be exactly 6 groups with a default topic")
+        // Regression guard: rooms are forum groups, never channels.
+        failures.addAll(ForumGroupCreation.selfCheck())
         return failures
     }
 }
+
+/**
+ * An old chat that must not be used as a room (a channel created by the
+ * v0.4.3 bug, or another unusable mapped chat) whose files still need
+ * migrating into the proper forum group for [roomKey]. [wasMapped] is
+ * true when this app's persisted layout pointed at it, which proves
+ * the app created/mapped it; an exact-title channel found by search
+ * needs creator + description proof before it may ever be deleted.
+ */
+data class ChannelMigrationSource(
+    val roomKey: String,
+    val category: StorageCategory?,
+    val title: String,
+    val oldChatId: Long,
+    val wasMapped: Boolean,
+    /**
+     * "channel" for an old channel from the isChannel bug, or
+     * "duplicateGroup" for an extra verified TeleCloud forum group
+     * with the same title (created by an earlier run that could not
+     * see the first one). Both are migrated into the kept group the
+     * same way; neither is ever deleted before its files are copied
+     * and app creation is proven.
+     */
+    val sourceKind: String = "channel"
+) {
+    /** Wording for status text: never calls a group a channel. */
+    val label: String
+        get() = if (sourceKind == "duplicateGroup") "duplicate group" else "old channel"
+}
+
+/** Result of ensuring one room: the verified forum group plus any old
+ * channels or duplicate groups found for that room that still need
+ * file migration. [origin] is "found" when an existing group was
+ * reused or adopted and "created" when setup created a new one. */
+data class RoomOutcome(
+    val groupChatId: Long,
+    val migrationSources: List<ChannelMigrationSource> = emptyList(),
+    /** Pending ids proven gone, or proven to be the group itself. */
+    val clearedMigrationIds: List<Long> = emptyList(),
+    val origin: String = ""
+)
+
+/** Aggregate result of one channel migration pass. [failed] is true
+ * only when files/messages could not be copied and remain solely in
+ * an old channel; a kept channel whose files are safely copied is
+ * reported in [status] without failing setup. */
+data class MigrationOutcome(val status: String, val failed: Boolean)
 
 /** A user folder mapped to a forum topic inside a category room. */
 data class FolderTopicMapping(
@@ -292,7 +432,9 @@ data class FolderTopicMapping(
     val folderName: String,
     val category: StorageCategory,
     val roomChatId: Long,
-    val topicId: Int
+    val topicId: Int,
+    /** Account this topic belongs to; 0 = legacy, not yet keyed. */
+    val accountId: Long = 0L
 )
 
 data class UploadItem(
@@ -362,6 +504,35 @@ class TelegramStorage(
         const val CHAT_FOLDER_NAME = "TeleCloud"
         const val ALL_BACKUP_TITLE = "TeleCloud All Backup"
 
+        /** Safety cap on messages scanned per old channel per run.
+         * Hitting it keeps the channel and says so; a retry continues. */
+        private const val MIGRATION_SCAN_CAP = 10_000
+
+        /** TDLib service-message content types, by class name. */
+        private val SERVICE_MESSAGE_TYPES = setOf(
+            "MessageChatAddMembers", "MessageChatDeleteMember",
+            "MessageChatChangeTitle", "MessageChatChangePhoto",
+            "MessageChatDeletePhoto", "MessageChatSetTheme",
+            "MessageChatSetBackground", "MessageChatJoinByLink",
+            "MessageChatJoinByRequest", "MessageChatUpgradeTo",
+            "MessageChatUpgradeFrom", "MessageSupergroupChatCreate",
+            "MessageBasicGroupChatCreate", "MessageForumTopicCreated",
+            "MessageForumTopicEdited", "MessageForumTopicIsClosedToggled",
+            "MessageForumTopicIsHiddenToggled", "MessagePinMessage",
+            "MessageScreenshotTaken", "MessageContactRegistered",
+            "MessageWebsiteConnected", "MessageCustomServiceAction",
+            "MessageGameScore", "MessagePaymentSuccessful",
+            "MessagePaymentSuccessfulBot", "MessageCall",
+            "MessageGroupCall", "MessageVideoChatStarted",
+            "MessageVideoChatEnded", "MessageVideoChatParticipantsInvited",
+            "MessageProximityAlertTriggered", "MessageSuggestProfilePhoto",
+            "MessageGiveawayCreated", "MessageGiveawayCompleted",
+            "MessageGiveawayWinners", "MessageBoostApply",
+            "MessageChatBoost", "MessageDirectMessagePriceChanged",
+            "MessagePaidMessagePriceChanged", "MessageChecklistTasksDone",
+            "MessageChecklistTasksAdded"
+        )
+
         @Volatile private var instance: TelegramStorage? = null
 
         fun get(context: Context): TelegramStorage =
@@ -380,6 +551,18 @@ class TelegramStorage(
     // ---------- persisted layout ----------
 
     fun layout(): StorageLayout {
+        // Account keying: a mapping recorded for a different Telegram
+        // account must never be reused (its chat ids belong to that
+        // account). Report an empty layout until ensureStorage swaps
+        // in this account's own mapping. Legacy mappings with no
+        // account id yet are still returned and get keyed on setup.
+        val mappedAccountId = prefs.getLong("account_id", 0L)
+        val signedInId = manager.currentUserIdOrZero
+        if (mappedAccountId != 0L && signedInId != 0L &&
+            mappedAccountId != signedInId
+        ) {
+            return StorageLayout(accountId = mappedAccountId)
+        }
         val rooms = mutableMapOf<StorageCategory, Long>()
         try {
             val raw = JSONObject(prefs.getString("rooms", "{}") ?: "{}")
@@ -396,6 +579,17 @@ class TelegramStorage(
                 if (id != 0) sectors[key] = id
             }
         } catch (_: Exception) { }
+        val pendingMigrations = mutableMapOf<String, List<Long>>()
+        try {
+            val raw = JSONObject(prefs.getString("pending_channel_migrations", "{}") ?: "{}")
+            raw.keys().forEach { key ->
+                val array = raw.optJSONArray(key)
+                val ids = if (array == null) emptyList() else
+                    (0 until array.length()).map { array.optLong(it, 0L) }
+                        .filter { it != 0L }.distinct()
+                if (ids.isNotEmpty()) pendingMigrations[key] = ids
+            }
+        } catch (_: Exception) { }
         return StorageLayout(
             chatFolderId = prefs.getInt("chat_folder_id", 0),
             roomChatIds = rooms,
@@ -405,7 +599,18 @@ class TelegramStorage(
             topicCleanupStatus = prefs.getString("topic_cleanup_status", "").orEmpty(),
             logoStatus = prefs.getString("logo_status", "").orEmpty(),
             logoDoneChatIds = prefs.getString("logo_done_chat_ids", "").orEmpty()
-                .split(",").mapNotNull { it.trim().toLongOrNull() }.toSet()
+                .split(",").mapNotNull { it.trim().toLongOrNull() }.toSet(),
+            migrationStatus = prefs.getString("migration_status", "").orEmpty(),
+            verifiedGroupChatIds = prefs.getString("verified_group_chat_ids", "").orEmpty()
+                .split(",").mapNotNull { it.trim().toLongOrNull() }.toSet(),
+            pendingChannelMigrations = pendingMigrations,
+            accountId = mappedAccountId,
+            roomOrigins = try {
+                val raw = JSONObject(prefs.getString("room_origins", "{}") ?: "{}")
+                raw.keys().asSequence()
+                    .map { key -> key to raw.optString(key, "") }
+                    .filter { it.second.isNotBlank() }.toMap()
+            } catch (_: Exception) { emptyMap() }
         )
     }
 
@@ -417,6 +622,10 @@ class TelegramStorage(
         layout.roomChatIds.forEach { (category, id) -> rooms.put(category.name, id) }
         val sectors = JSONObject()
         layout.sectorTopicIds.forEach { (key, id) -> sectors.put(key, id) }
+        val pendingMigrations = JSONObject()
+        layout.pendingChannelMigrations.forEach { (key, ids) ->
+            if (ids.isNotEmpty()) pendingMigrations.put(key, JSONArray(ids))
+        }
         prefs.edit()
             .putInt("chat_folder_id", layout.chatFolderId)
             .putString("rooms", rooms.toString())
@@ -426,7 +635,110 @@ class TelegramStorage(
             .putString("topic_cleanup_status", layout.topicCleanupStatus)
             .putString("logo_status", layout.logoStatus)
             .putString("logo_done_chat_ids", layout.logoDoneChatIds.joinToString(","))
+            .putString("migration_status", layout.migrationStatus)
+            .putString(
+                "verified_group_chat_ids",
+                layout.verifiedGroupChatIds.joinToString(",")
+            )
+            .putString("pending_channel_migrations", pendingMigrations.toString())
+            .putLong("account_id", layout.accountId)
+            .putString(
+                "room_origins",
+                JSONObject(layout.roomOrigins).toString()
+            )
             .commit()
+    }
+
+    /** Prefs keys that together are one account's storage mapping. */
+    private val mappingKeys = listOf(
+        "chat_folder_id", "rooms", "all_backup_chat_id", "sector_topics",
+        "chat_folder_warning", "topic_cleanup_status", "logo_status",
+        "logo_done_chat_ids", "migration_status",
+        "verified_group_chat_ids", "pending_channel_migrations",
+        "room_origins", "folder_topics", "migration_copied_message_ids"
+    )
+
+    /**
+     * Makes the persisted mapping belong to [accountId] before setup
+     * reads it. Same account (or a legacy mapping with no account id,
+     * which this account adopts after verification): nothing moves.
+     * Different account: the previous account's whole mapping (groups,
+     * topics, chat folder tab, folder topics, migration state) is
+     * archived under its own account id and this account's archived
+     * mapping, if any, is restored; otherwise setup starts from an
+     * empty mapping and adopts this account's existing TeleCloud
+     * groups by search. Another account's chat ids are never reused.
+     */
+    private fun swapAccountMapping(accountId: Long) {
+        if (accountId == 0L) return
+        val mappedAccountId = prefs.getLong("account_id", 0L)
+        if (mappedAccountId == accountId) return
+        if (mappedAccountId == 0L) {
+            // Legacy mapping: key it to this account. ensureRoom still
+            // verifies every mapped chat with Telegram before use, and
+            // a chat that is not this account's fails that check
+            // instead of being silently used.
+            prefs.edit().putLong("account_id", accountId).commit()
+            return
+        }
+        val editor = prefs.edit()
+        // Archive the outgoing account's mapping.
+        val outgoing = JSONObject()
+        mappingKeys.forEach { key ->
+            when (val value = prefs.all[key]) {
+                is String -> outgoing.put(key, value)
+                is Int -> outgoing.put(key, value)
+                is Long -> outgoing.put(key, value)
+                else -> Unit
+            }
+        }
+        editor.putString("account_mapping_$mappedAccountId", outgoing.toString())
+        // Clear, then restore this account's archived mapping if any.
+        mappingKeys.forEach { editor.remove(it) }
+        val incomingRaw = prefs.getString("account_mapping_$accountId", null)
+        if (incomingRaw != null) {
+            try {
+                val incoming = JSONObject(incomingRaw)
+                mappingKeys.forEach { key ->
+                    when (val value = incoming.opt(key)) {
+                        is String -> editor.putString(key, value)
+                        is Int -> editor.putInt(key, value)
+                        is Long -> editor.putLong(key, value)
+                        is Number -> {
+                            if (key == "chat_folder_id") {
+                                editor.putInt(key, value.toInt())
+                            } else {
+                                editor.putLong(key, value.toLong())
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        editor.putLong("account_id", accountId)
+        editor.commit()
+        chatIndex = null
+        chatIndexComplete = false
+        chatIndexAtMs = 0L
+    }
+
+    /**
+     * Signed-in account id, asking Telegram when the manager has not
+     * recorded it yet (login publishes AUTHORIZED before GetMe
+     * returns, so setup can start before the id is known). Callback
+     * gets 0 only when Telegram itself did not answer, in which case
+     * setup must not create anything blind.
+     */
+    private fun resolveAccountId(callback: (Long) -> Unit) {
+        val known = manager.currentUserIdOrZero
+        if (known != 0L) {
+            callback(known)
+            return
+        }
+        send(TdApi.GetMe()) { result, _ ->
+            callback((result as? TdApi.User)?.id ?: 0L)
+        }
     }
 
     fun folderMappings(): List<FolderTopicMapping> {
@@ -441,9 +753,17 @@ class TelegramStorage(
                 val key = item.optString("folderKey", "")
                 val roomChatId = item.optLong("roomChatId", 0L)
                 val topicId = item.optInt("topicId", 0)
+                val mappingAccountId = item.optLong("accountId", 0L)
+                val signedInId = manager.currentUserIdOrZero
                 if (key.isBlank() || roomChatId == 0L || topicId == 0) null
-                else FolderTopicMapping(
-                    key, item.optString("folderName", key), category, roomChatId, topicId
+                else if (mappingAccountId != 0L && signedInId != 0L &&
+                    mappingAccountId != signedInId
+                ) {
+                    // Another account's topic: never reuse it.
+                    null
+                } else FolderTopicMapping(
+                    key, item.optString("folderName", key), category,
+                    roomChatId, topicId, mappingAccountId
                 )
             }
         } catch (_: Exception) { emptyList() }
@@ -463,6 +783,7 @@ class TelegramStorage(
                     .put("category", item.category.name)
                     .put("roomChatId", item.roomChatId)
                     .put("topicId", item.topicId)
+                    .put("accountId", item.accountId)
             )
         }
         prefs.edit().putString("folder_topics", array.toString()).commit()
@@ -480,6 +801,7 @@ class TelegramStorage(
                     .put("category", item.category.name)
                     .put("roomChatId", item.roomChatId)
                     .put("topicId", item.topicId)
+                    .put("accountId", item.accountId)
             )
         }
         prefs.edit().putString("folder_topics", array.toString()).commit()
@@ -518,31 +840,51 @@ class TelegramStorage(
     // Existing chats indexed by exact title once per setup run, for adopting
     // groups created by an earlier install/run when the mapping was lost.
     private var chatIndex: List<TdApi.Chat>? = null
+    // True when the chat index provably covers the account (both chat
+    // lists fully loaded, or the server title search answered), so
+    // "no existing TeleCloud group" is a checked fact and creating
+    // one cannot duplicate a group the index simply had not loaded.
+    private var chatIndexComplete: Boolean = false
+    private var chatIndexAtMs: Long = 0L
 
     fun ensureStorage(callback: (StorageResult<StorageLayout>) -> Unit) =
         ensureStorage(onProgress = {}, callback = callback)
 
     /**
-     * Creates whatever is missing, step by step with visible progress:
-     * the 5 separate category groups (Photos, Videos, Audio, Documents,
-     * Others), the separate All Backup group, the one default topic
-     * inside each group, cleanup of the extra default topics an older
-     * version created, folder topics for folders whose group is already
-     * known, and the "TeleCloud" chat folder tab containing all six
-     * groups where Telegram allows it.
+     * Creates whatever is missing, in this order, with visible progress:
+     * 1. the 6 separate private forum GROUPS (Photos, Videos, Audio,
+     *    Documents, Others, All Backup), each verified with Telegram as
+     *    isChannel = false and isForum = true before it is used;
+     * 2. the one default topic inside each group;
+     * 3. one topic per existing user folder, in its matching group;
+     * 4. cleanup of extra default topics an older version created;
+     * 5. migration of files out of any old CHANNELS an earlier bug
+     *    created instead of groups (see [migrateChannelSources]);
+     * 6. the TeleCloud logo on each group;
+     * 7. the "TeleCloud" chat folder tab, verified via GetChatFolder to
+     *    really contain all 6 group ids.
      *
-     * Idempotent and resumable: every created group/topic is persisted
-     * immediately, existing groups are verified and reused, and when the
-     * local mapping was lost (reinstall, cleared data) existing chats are
-     * searched by exact title and adopted before anything new is created.
-     * A failure reports Telegram's real reason with the partial layout;
-     * retrying reuses everything already created, so no duplicates.
-     * The tab is the one optional piece: if Telegram refuses it (chat
-     * folder limit), setup still succeeds for groups/topics and the
-     * reason, with what to do about it, is kept in
-     * [StorageLayout.chatFolderWarning] for the UI. Cleanup of legacy
-     * extra topics is best-effort and never fails setup; its honest
-     * result is kept in [StorageLayout.topicCleanupStatus].
+     * Failure propagation: a failure in an earlier step never silently
+     * skips the tab step. Failures are collected, the remaining steps
+     * still run (everything is idempotent and resumable), the tab step
+     * always runs last, and only then is the collected failure
+     * reported with the partial layout and the real tab outcome. The
+     * tab itself is the one optional piece: if Telegram refuses it
+     * (for example the chat folder limit), groups/topics still succeed
+     * and the exact reason plus what to do is kept in
+     * [StorageLayout.chatFolderWarning]; setup never claims the tab
+     * holds the groups while that warning is set, and the tab can be
+     * retried on its own via [retryChatFolderTab].
+     *
+     * Old channels: a mapped or exact-title chat that Telegram reports
+     * as a channel (ChatTypeSupergroup.isChannel = true) is never used
+     * as a group. A proper forum group is adopted or created instead,
+     * its topics, logo and tab membership are recreated by the steps
+     * above, and the channel's files are copied into the matching
+     * group topics. The old channel is deleted only when every file
+     * was copied and it is proven app-created; otherwise it is kept
+     * and named exactly in [StorageLayout.migrationStatus]. User files
+     * are never silently deleted.
      */
     fun ensureStorage(
         onProgress: (SetupProgress) -> Unit,
@@ -560,8 +902,39 @@ class TelegramStorage(
             finishSetup(StorageResult.Failure(notReadyMessage(), layout()), onProgress, callback)
             return
         }
-        chatIndex = null
+        // Account first: the mapping is keyed by account id, and a
+        // different account's mapping is swapped out before anything
+        // is read, verified, adopted or created. Without a known
+        // account id nothing is created blind.
+        resolveAccountId { accountId ->
+            if (accountId == 0L) {
+                finishSetup(
+                    StorageResult.Failure(
+                        "Telegram did not say which account is signed in, " +
+                            "so TeleCloud storage was not changed. " +
+                            "Tap Retry setup in a moment.",
+                        layout()
+                    ),
+                    onProgress, callback
+                )
+                return@resolveAccountId
+            }
+            swapAccountMapping(accountId)
+            proceedEnsureStorage(accountId, onProgress, callback)
+        }
+    }
+
+    private fun proceedEnsureStorage(
+        accountId: Long,
+        onProgress: (SetupProgress) -> Unit,
+        callback: (StorageResult<StorageLayout>) -> Unit
+    ) {
+        // The chat index is cached for a few minutes (see
+        // loadChatIndex) so repeat setup runs in one process do not
+        // reload every chat list; account swaps and setup failures
+        // clear it.
         val current = layout()
+        val roomOrigins = current.roomOrigins.toMutableMap()
         val rooms = current.roomChatIds.toMutableMap()
         var allBackupChatId = current.allBackupChatId
         val sectorTopicIds = current.sectorTopicIds.toMutableMap()
@@ -570,11 +943,23 @@ class TelegramStorage(
         var topicCleanupStatus = current.topicCleanupStatus
         var logoStatus = current.logoStatus
         val logoDoneChatIds = current.logoDoneChatIds.toMutableSet()
+        var migrationStatus = current.migrationStatus
+        val verifiedGroupChatIds = current.verifiedGroupChatIds.toMutableSet()
+        val pendingMigrations = current.pendingChannelMigrations
+            .mapValues { it.value.toMutableList() }.toMutableMap()
+        // Old channels found this run, plus every id the tab must drop.
+        val migrationSources = mutableListOf<ChannelMigrationSource>()
+        val tabRemoveChatIds = mutableSetOf<Long>()
+        pendingMigrations.values.forEach { tabRemoveChatIds.addAll(it) }
+        // Earlier-step failures: collected, reported after the tab step.
+        val failures = mutableListOf<String>()
 
         // Work list: each category group separately, All Backup last.
         val work = mutableListOf<Triple<String, StorageCategory?, String>>()
         StorageCategory.entries.forEach { work.add(Triple(it.name, it, it.roomTitle)) }
         work.add(Triple(StorageRouting.ALL_BACKUP_KEY, null, ALL_BACKUP_TITLE))
+        fun roomChatId(category: StorageCategory?): Long =
+            if (category != null) rooms[category] ?: 0L else allBackupChatId
 
         // Existing user folders get their topic backfilled during setup
         // only when their group is already known: a topic mapping exists
@@ -592,7 +977,8 @@ class TelegramStorage(
         val totalSteps = work.size * 2 +
             StorageRouting.DEFAULT_TOPICS.values.sumOf { it.size } +
             StorageRouting.LEGACY_EXTRA_TOPICS.values.sumOf { it.size } +
-            foldersToBackfill.size + 1
+            foldersToBackfill.size +
+            pendingMigrations.values.sumOf { it.size } + 1
         var completedSteps = 0
         fun progress(message: String, warning: Boolean = false) {
             val event = SetupProgress(message, completedSteps, totalSteps, warning)
@@ -602,21 +988,28 @@ class TelegramStorage(
                     .forEach { it(event) }
             }
         }
-        fun snapshot() = StorageLayout(
-            chatFolderId, rooms.toMap(), allBackupChatId,
-            sectorTopicIds.toMap(), chatFolderWarning, topicCleanupStatus,
-            logoStatus, logoDoneChatIds.toSet()
-        )
-        fun fail(message: String) {
-            persistLayout(snapshot())
-            progress(message, warning = true)
-            finishSetup(StorageResult.Failure(message, snapshot()), onProgress, callback)
+        fun snapshot(): StorageLayout {
+            val currentRoomIds = work.map { roomChatId(it.second) }
+                .filter { it != 0L }.toSet()
+            return StorageLayout(
+                chatFolderId, rooms.toMap(), allBackupChatId,
+                sectorTopicIds.toMap(), chatFolderWarning, topicCleanupStatus,
+                logoStatus, logoDoneChatIds.toSet(), migrationStatus,
+                verifiedGroupChatIds.intersect(currentRoomIds),
+                pendingMigrations.filterValues { it.isNotEmpty() }
+                    .mapValues { it.value.distinct() },
+                accountId = accountId,
+                roomOrigins = roomOrigins.toMap()
+            )
         }
 
-        // Phase 3: TeleCloud tab (optional piece, warning instead of failure).
+        // Last phase, always runs: TeleCloud tab, verified to hold all
+        // 6 groups. A tab failure is a warning with the exact Telegram
+        // error and what to do, never a fake success; collected earlier
+        // failures are reported only after this step has run.
         fun tabPhase() {
             progress("Putting the 6 groups into the \"$CHAT_FOLDER_NAME\" tab")
-            ensureChatFolderTab(snapshot()) { result ->
+            ensureChatFolderTab(snapshot(), tabRemoveChatIds) { result ->
                 when (result) {
                     is StorageResult.Success -> {
                         chatFolderId = result.value.chatFolderId
@@ -633,61 +1026,131 @@ class TelegramStorage(
                 }
                 completedSteps++
                 persistLayout(snapshot())
-                progress(
-                    if (chatFolderWarning.isBlank())
-                        "TeleCloud storage is ready: 6 groups, each with its " +
-                            "default topic, in the \"$CHAT_FOLDER_NAME\" tab."
-                    else
-                        "Groups and default topics are ready. $chatFolderWarning",
-                    warning = chatFolderWarning.isNotBlank()
-                )
-                finishSetup(StorageResult.Success(snapshot()), onProgress, callback)
+                val tabOutcome = if (chatFolderWarning.isBlank()) {
+                    "TeleCloud tab: created with all 6 groups inside it."
+                } else {
+                    "TeleCloud tab: not confirmed. $chatFolderWarning"
+                }
+                if (failures.isEmpty()) {
+                    progress(
+                        if (chatFolderWarning.isBlank())
+                            "TeleCloud storage is ready: 6 groups, each with its " +
+                                "default topic, in the \"$CHAT_FOLDER_NAME\" tab."
+                        else
+                            "Groups and default topics are ready. $tabOutcome",
+                        warning = chatFolderWarning.isNotBlank()
+                    )
+                    finishSetup(StorageResult.Success(snapshot()), onProgress, callback)
+                } else {
+                    val message = failures.joinToString(" ") + " " + tabOutcome +
+                        " Tap Retry setup to continue. Groups and topics " +
+                        "already created will be reused, not duplicated."
+                    progress(message, warning = true)
+                    finishSetup(
+                        StorageResult.Failure(message, snapshot()), onProgress, callback
+                    )
+                }
             }
         }
 
-        // Phase 2b: one separate topic per existing user folder, inside
-        // the matching category group. Idempotent: ensureFolderTopic
-        // verifies/adopts an existing topic before creating anything.
-        lateinit var folderStep: (Int) -> Unit
-        folderStep = { index ->
-            if (index >= foldersToBackfill.size) {
-                if (genericFoldersWaiting > 0) {
-                    progress(
-                        "$genericFoldersWaiting folder(s) have no topic yet. " +
-                            "Each gets its topic in the group matching the " +
-                            "first file uploaded into it."
-                    )
+        // Phase 6: TeleCloud logo as every group's profile photo.
+        // A logo failure is collected and reported, but never blocks
+        // the tab step. Idempotent: recorded groups are skipped.
+        lateinit var logoStep: (Int) -> Unit
+        logoStep = { index ->
+            if (index >= work.size) {
+                if (failures.none { it.startsWith("Group logo") }) {
+                    logoStatus = "Group logo: TeleCloud logo is set on all 6 groups."
                 }
+                persistLayout(snapshot())
                 tabPhase()
             } else {
-                val folder = foldersToBackfill[index]
-                val category = folderMapping(folder.id)?.category
-                    ?: StorageRouting.categoryForFolderContext(folder.category)
-                    ?: StorageCategory.OTHERS
-                progress(
-                    "Checking topic for folder \"${folder.name}\" in ${category.roomTitle}"
-                )
-                ensureFolderTopic(folder.id, folder.name, category) { result ->
-                    when (result) {
-                        is StorageResult.Success -> {
-                            completedSteps++
-                            progress(
-                                "Folder \"${folder.name}\" has its own topic in " +
-                                    category.roomTitle
-                            )
-                            folderStep(index + 1)
+                val (_, category, title) = work[index]
+                val chatId = roomChatId(category)
+                when {
+                    chatId == 0L -> {
+                        completedSteps++
+                        progress("TeleCloud logo skipped for $title: group is missing", true)
+                        logoStep(index + 1)
+                    }
+                    chatId in logoDoneChatIds -> {
+                        completedSteps++
+                        progress("TeleCloud logo already set on $title")
+                        logoStep(index + 1)
+                    }
+                    else -> {
+                        progress("Uploading the TeleCloud logo to $title")
+                        ensureGroupLogo(chatId, title) { result ->
+                            when (result) {
+                                is StorageResult.Success -> {
+                                    logoDoneChatIds.add(chatId)
+                                    completedSteps++
+                                    persistLayout(snapshot())
+                                    progress("TeleCloud logo set on $title")
+                                    mainHandler.postDelayed({ logoStep(index + 1) }, 300L)
+                                }
+                                is StorageResult.Failure -> {
+                                    val message = "Group logo failed for $title: " +
+                                        result.message
+                                    logoStatus = message +
+                                        " Tap Retry setup to try again."
+                                    failures.add(message)
+                                    completedSteps++
+                                    persistLayout(snapshot())
+                                    progress(message, warning = true)
+                                    logoStep(index + 1)
+                                }
+                            }
                         }
-                        is StorageResult.Failure -> fail(
-                            "Could not create the topic for folder " +
-                                "\"${folder.name}\" in ${category.roomTitle}: " +
-                                result.message
-                        )
                     }
                 }
             }
         }
 
-        // Phase 2c: best-effort cleanup of the extra default topics an
+        // Phase 5: move files out of old channels into the proper
+        // group topics. Runs after topics exist, before logo and tab,
+        // so tab membership is built from the groups only.
+        fun migrationPhase() {
+            if (migrationSources.isEmpty()) {
+                migrationStatus = "Duplicate check: no old TeleCloud channels " +
+                    "or duplicate groups were found. All rooms are groups."
+                persistLayout(snapshot())
+                progress(migrationStatus)
+                logoStep(0)
+                return
+            }
+            progress(
+                "Checking ${migrationSources.size} old channel or duplicate " +
+                    "group(s) and moving " +
+                    "their files into the proper groups"
+            )
+            migrateChannelSources(
+                migrationSources.distinctBy { it.oldChatId },
+                snapshot(),
+                sectorTopicIds,
+                onStatus = { progress(it) },
+                onSourceDone = { source, stillPending ->
+                    completedSteps++
+                    val pending = pendingMigrations.getOrPut(source.roomKey) {
+                        mutableListOf()
+                    }
+                    if (stillPending) {
+                        if (source.oldChatId !in pending) pending.add(source.oldChatId)
+                    } else {
+                        pending.remove(source.oldChatId)
+                    }
+                    persistLayout(snapshot())
+                }
+            ) { outcome ->
+                migrationStatus = outcome.status
+                if (outcome.failed) failures.add(outcome.status)
+                persistLayout(snapshot())
+                progress(outcome.status, warning = outcome.failed)
+                logoStep(0)
+            }
+        }
+
+        // Phase 4: best-effort cleanup of the extra default topics an
         // older version created. Never fails setup; the result is
         // persisted and shown in the setup card exactly as it happened.
         fun cleanupPhase() {
@@ -702,7 +1165,63 @@ class TelegramStorage(
                 topicCleanupStatus = status
                 persistLayout(snapshot())
                 progress(status)
-                folderStep(0)
+                migrationPhase()
+            }
+        }
+
+        // Phase 3: one separate topic per existing user folder, inside
+        // the matching category group. A folder whose mapping pointed
+        // at an old channel gets its topic recreated in the new group
+        // here; its files are moved by the migration phase.
+        lateinit var folderStep: (Int) -> Unit
+        folderStep = { index ->
+            if (index >= foldersToBackfill.size) {
+                if (genericFoldersWaiting > 0) {
+                    progress(
+                        "$genericFoldersWaiting folder(s) have no topic yet. " +
+                            "Each gets its topic in the group matching the " +
+                            "first file uploaded into it."
+                    )
+                }
+                cleanupPhase()
+            } else {
+                val folder = foldersToBackfill[index]
+                val category = folderMapping(folder.id)?.category
+                    ?: StorageRouting.categoryForFolderContext(folder.category)
+                    ?: StorageCategory.OTHERS
+                if (roomChatId(category) == 0L) {
+                    // Never call ensureFolderTopic here: it would try to
+                    // start setup again and deadlock this run. The group
+                    // failure is already recorded; tab still runs last.
+                    completedSteps++
+                    val message = "Topic for folder \"${folder.name}\" was " +
+                        "not created because the ${category.roomTitle} " +
+                        "group is missing."
+                    failures.add(message)
+                    progress(message, warning = true)
+                    folderStep(index + 1)
+                } else {
+                progress(
+                    "Checking topic for folder \"${folder.name}\" in ${category.roomTitle}"
+                )
+                ensureFolderTopic(folder.id, folder.name, category) { result ->
+                    completedSteps++
+                    when (result) {
+                        is StorageResult.Success -> progress(
+                            "Folder \"${folder.name}\" has its own topic in " +
+                                category.roomTitle
+                        )
+                        is StorageResult.Failure -> {
+                            val message = "Could not create the topic for folder " +
+                                "\"${folder.name}\" in ${category.roomTitle}: " +
+                                result.message
+                            failures.add(message)
+                            progress(message, warning = true)
+                        }
+                    }
+                    folderStep(index + 1)
+                }
+                }
             }
         }
 
@@ -710,58 +1229,31 @@ class TelegramStorage(
         lateinit var topicStep: (Int) -> Unit
         topicStep = { index ->
             if (index >= work.size) {
-                cleanupPhase()
+                folderStep(0)
             } else {
                 val (roomKey, category, title) = work[index]
-                val chatId = if (category != null) rooms[category] ?: 0L else allBackupChatId
+                val chatId = roomChatId(category)
                 val topics = StorageRouting.DEFAULT_TOPICS[roomKey].orEmpty()
-                progress("Checking the default topic in $title")
-                ensureSectorTopics(roomKey, title, chatId, topics, sectorTopicIds,
-                    onEachDone = { topic ->
-                        completedSteps++
-                        persistLayout(snapshot())
-                        progress("Default topic \"$topic\" is ready in $title")
-                    }
-                ) { result ->
-                    when (result) {
-                        is StorageResult.Success -> topicStep(index + 1)
-                        is StorageResult.Failure -> fail(result.message)
-                    }
-                }
-            }
-        }
-
-        // Phase 1b: TeleCloud logo as every group's profile photo.
-        // Rafsan: in the groups, must upload our logo. Idempotent:
-        // groups already recorded are skipped, adopted groups get it too.
-        lateinit var logoStep: (Int) -> Unit
-        logoStep = { index ->
-            if (index >= work.size) {
-                logoStatus = "Group logo: TeleCloud logo is set on all 6 groups."
-                persistLayout(snapshot())
-                topicStep(0)
-            } else {
-                val (_, category, title) = work[index]
-                val chatId = if (category != null) rooms[category] ?: 0L else allBackupChatId
-                if (chatId != 0L && chatId in logoDoneChatIds) {
-                    completedSteps++
-                    progress("TeleCloud logo already set on $title")
-                    logoStep(index + 1)
+                if (chatId == 0L) {
+                    completedSteps += topics.size
+                    progress("Default topic skipped for $title: group is missing", true)
+                    topicStep(index + 1)
                 } else {
-                    progress("Uploading the TeleCloud logo to $title")
-                    ensureGroupLogo(chatId, title) { result ->
+                    progress("Checking the default topic in $title")
+                    ensureSectorTopics(roomKey, title, chatId, topics, sectorTopicIds,
+                        onEachDone = { topic ->
+                            completedSteps++
+                            persistLayout(snapshot())
+                            progress("Default topic \"$topic\" is ready in $title")
+                        },
+                        onNote = { note -> progress(note) }
+                    ) { result ->
                         when (result) {
-                            is StorageResult.Success -> {
-                                logoDoneChatIds.add(chatId)
-                                completedSteps++
-                                persistLayout(snapshot())
-                                progress("TeleCloud logo set on $title")
-                                mainHandler.postDelayed({ logoStep(index + 1) }, 300L)
-                            }
+                            is StorageResult.Success -> topicStep(index + 1)
                             is StorageResult.Failure -> {
-                                logoStatus = "Group logo failed for $title: " +
-                                    result.message + " Tap Retry setup to try again."
-                                fail(logoStatus)
+                                failures.add(result.message)
+                                progress(result.message, warning = true)
+                                topicStep(index + 1)
                             }
                         }
                     }
@@ -769,34 +1261,203 @@ class TelegramStorage(
             }
         }
 
-        // Phase 1: the six separate groups.
+        // Phase 1: the six separate forum groups, each verified as a
+        // group (not a channel) with forum topics on. A mapped or
+        // exact-title channel is collected for migration and replaced
+        // by a proper group; it is never used as the room.
         lateinit var roomStep: (Int) -> Unit
         roomStep = { index ->
             if (index >= work.size) {
-                logoStep(0)
+                topicStep(0)
             } else {
-                val (_, category, title) = work[index]
-                val existingId = if (category != null) rooms[category] ?: 0L else allBackupChatId
+                val (roomKey, category, title) = work[index]
+                val existingId = roomChatId(category)
                 progress("Checking the $title group")
-                ensureRoom(title, existingId,
+                ensureRoom(
+                    roomKey, category, title, existingId,
+                    pendingMigrations[roomKey].orEmpty(),
                     onStatus = { progress(it) }
                 ) { result ->
+                    completedSteps++
                     when (result) {
                         is StorageResult.Success -> {
-                            if (category != null) rooms[category] = result.value
-                            else allBackupChatId = result.value
-                            completedSteps++
+                            val groupId = result.value.groupChatId
+                            if (category != null) rooms[category] = groupId
+                            else allBackupChatId = groupId
+                            verifiedGroupChatIds.add(groupId)
+                            // A pending id that turned out to be this
+                            // very group, or proven gone, is not a
+                            // migration source.
+                            pendingMigrations[roomKey]?.remove(groupId)
+                            result.value.clearedMigrationIds.forEach { clearedId ->
+                                pendingMigrations[roomKey]?.remove(clearedId)
+                            }
+                            if (existingId != 0L && existingId != groupId) {
+                                // Room moved from an old channel to a new
+                                // group: old topic ids and logo record
+                                // belong to the channel, not the group.
+                                sectorTopicIds.keys
+                                    .filter { it.startsWith("$roomKey|") }
+                                    .forEach { sectorTopicIds.remove(it) }
+                                logoDoneChatIds.remove(existingId)
+                                verifiedGroupChatIds.remove(existingId)
+                            }
+                            result.value.migrationSources.forEach { source ->
+                                if (migrationSources.none {
+                                        it.oldChatId == source.oldChatId
+                                    }
+                                ) {
+                                    migrationSources.add(source)
+                                }
+                                tabRemoveChatIds.add(source.oldChatId)
+                                val pending = pendingMigrations.getOrPut(roomKey) {
+                                    mutableListOf()
+                                }
+                                if (source.oldChatId !in pending) {
+                                    pending.add(source.oldChatId)
+                                }
+                            }
+                            if (result.value.origin.isNotBlank()) {
+                                roomOrigins[roomKey] = result.value.origin
+                            }
                             persistLayout(snapshot())
-                            progress("$title group is ready")
-                            roomStep(index + 1)
+                            progress(
+                                when (result.value.origin) {
+                                    "created" ->
+                                        "Created the $title group (verified forum group)"
+                                    "found" ->
+                                        "Found existing $title group, reusing it " +
+                                            "(verified forum group)"
+                                    else ->
+                                        "$title group is ready (verified forum group)"
+                                }
+                            )
                         }
-                        is StorageResult.Failure ->
-                            fail("Could not set up the \"$title\" group: ${result.message}")
+                        is StorageResult.Failure -> {
+                            // Old channels ensureRoom proved are not
+                            // usable as this room stay recorded as
+                            // pending migration sources, and a mapped
+                            // channel stops being claimed as the room.
+                            // A plain transient verification error has
+                            // no such proof, so the mapping is kept and
+                            // no duplicate group is created on retry.
+                            val provenSources =
+                                result.partial?.migrationSources.orEmpty()
+                            provenSources.forEach { source ->
+                                if (migrationSources.none {
+                                        it.oldChatId == source.oldChatId
+                                    }
+                                ) {
+                                    migrationSources.add(source)
+                                }
+                                tabRemoveChatIds.add(source.oldChatId)
+                                val pending = pendingMigrations.getOrPut(roomKey) {
+                                    mutableListOf()
+                                }
+                                if (source.oldChatId !in pending) {
+                                    pending.add(source.oldChatId)
+                                }
+                            }
+                            result.partial?.clearedMigrationIds?.forEach { clearedId ->
+                                pendingMigrations[roomKey]?.remove(clearedId)
+                            }
+                            if (existingId != 0L &&
+                                provenSources.any { it.oldChatId == existingId }
+                            ) {
+                                if (category != null) rooms.remove(category)
+                                else allBackupChatId = 0L
+                                verifiedGroupChatIds.remove(existingId)
+                            }
+                            val message = "Could not set up the \"$title\" " +
+                                "group: ${result.message}"
+                            failures.add(message)
+                            persistLayout(snapshot())
+                            progress(message, warning = true)
+                        }
                     }
+                    roomStep(index + 1)
                 }
             }
         }
         roomStep(0)
+    }
+
+    /**
+     * Retries only the TeleCloud tab step, without redoing groups,
+     * topics, migration or logo. Uses the persisted layout; the tab is
+     * claimed only after GetChatFolder confirms all 6 group ids are
+     * included and no old channel id remains in it.
+     */
+    fun retryChatFolderTab(
+        onProgress: (SetupProgress) -> Unit = {},
+        callback: (StorageResult<StorageLayout>) -> Unit
+    ) {
+        synchronized(setupLock) {
+            if (setupRunning) {
+                setupWaiters.add(callback)
+                setupProgressListeners.add(onProgress)
+                return
+            }
+            setupRunning = true
+        }
+        if (!manager.isAuthorized) {
+            finishSetup(StorageResult.Failure(notReadyMessage(), layout()), onProgress, callback)
+            return
+        }
+        // Same account keying as full setup: never edit a tab using
+        // another account's group ids.
+        resolveAccountId { accountId ->
+            if (accountId == 0L) {
+                finishSetup(
+                    StorageResult.Failure(
+                        "Telegram did not say which account is signed in, " +
+                            "so the TeleCloud tab was not changed.",
+                        layout()
+                    ),
+                    onProgress, callback
+                )
+                return@resolveAccountId
+            }
+            swapAccountMapping(accountId)
+            proceedRetryChatFolderTab(accountId, onProgress, callback)
+        }
+    }
+
+    private fun proceedRetryChatFolderTab(
+        accountId: Long,
+        onProgress: (SetupProgress) -> Unit,
+        callback: (StorageResult<StorageLayout>) -> Unit
+    ) {
+        val current = layout().copy(accountId = accountId)
+        val removeIds = current.pendingChannelMigrations.values.flatten().toSet()
+        mainHandler.post {
+            onProgress(SetupProgress("Putting the 6 groups into the \"$CHAT_FOLDER_NAME\" tab", 0, 1))
+        }
+        ensureChatFolderTab(current, removeIds) { result ->
+            val next = when (result) {
+                is StorageResult.Success ->
+                    current.copy(chatFolderId = result.value.chatFolderId, chatFolderWarning = "")
+                is StorageResult.Failure -> current.copy(
+                    chatFolderId = result.partial?.chatFolderId
+                        ?.takeIf { it != 0 } ?: current.chatFolderId,
+                    chatFolderWarning = result.message
+                )
+            }
+            persistLayout(next)
+            mainHandler.post {
+                onProgress(
+                    SetupProgress(
+                        if (next.chatFolderWarning.isBlank())
+                            "TeleCloud tab: created with all 6 groups inside it."
+                        else "TeleCloud tab: not confirmed. ${next.chatFolderWarning}",
+                        1, 1, next.chatFolderWarning.isNotBlank()
+                    )
+                )
+            }
+            // Same contract as full setup: tab refusal is a warning on
+            // a Success layout, with the exact reason persisted.
+            finishSetup(StorageResult.Success(next), onProgress, callback)
+        }
     }
 
     /** Sets the TeleCloud logo as a group's profile photo via TDLib. */
@@ -846,6 +1507,11 @@ class TelegramStorage(
         onProgress: (SetupProgress) -> Unit,
         callback: (StorageResult<StorageLayout>) -> Unit
     ) {
+        if (result is StorageResult.Failure) {
+            chatIndex = null
+            chatIndexComplete = false
+            chatIndexAtMs = 0L
+        }
         val waiters: List<(StorageResult<StorageLayout>) -> Unit>
         synchronized(setupLock) {
             setupRunning = false
@@ -872,33 +1538,65 @@ class TelegramStorage(
             error.contains("CHAT_NOT_FOUND", ignoreCase = true)
 
     /**
-     * Indexes existing chats once per setup run (main chat list, most
-     * recent first) so a lost mapping adopts the exact-title TeleCloud
-     * groups instead of creating duplicates. Chats that cannot be loaded
-     * are skipped; a failure to load the list itself is reported, because
-     * creating blind could duplicate groups.
+     * Indexes existing chats once per setup run so a lost mapping
+     * adopts the existing TeleCloud groups instead of creating
+     * duplicates on every login.
+     *
+     * Root cause of the duplicate groups: the old index read only
+     * GetChats(ChatListMain, 100). GetChats returns chats TDLib has
+     * already loaded, from the start of the main list only, so a
+     * TeleCloud group that was archived, beyond the first 100 chats,
+     * or simply not loaded yet after a fresh login was invisible and
+     * setup created a new one. Now both chat lists are fully loaded
+     * with LoadChats until Telegram answers 404 (all loaded), the
+     * ids are read back with a large limit, and a server title search
+     * for "TeleCloud" is merged in. [chatIndexComplete] records
+     * whether "no existing group" is actually proven; ensureRoom
+     * refuses to create blind when it is not.
      */
     private fun loadChatIndex(callback: (StorageResult<List<TdApi.Chat>>) -> Unit) {
-        chatIndex?.let { callback(StorageResult.Success(it)); return }
-        send(TdApi.GetChats(TdApi.ChatListMain(), 100)) { result, error ->
-            val chats = result as? TdApi.Chats
-            if (chats == null) {
-                callback(
-                    StorageResult.Failure(
-                        "Could not check your existing Telegram chats before " +
-                            "creating groups: " + friendlyError(error ?: "unknown Telegram error")
-                    )
-                )
-                return@send
-            }
+        val cached = chatIndex
+        if (cached != null &&
+            System.currentTimeMillis() - chatIndexAtMs < 10 * 60 * 1000L
+        ) {
+            callback(StorageResult.Success(cached))
+            return
+        }
+        val chatIds = linkedSetOf<Long>()
+        var listsFullyLoaded = 0
+        var searchAnswered = false
+        var firstError: String? = null
+
+        fun finishIndex() {
+            val ids = chatIds.toList()
             val found = mutableListOf<TdApi.Chat>()
-            val ids = chats.chatIds.toList()
             var index = 0
             lateinit var next: () -> Unit
             next = {
                 if (index >= ids.size) {
-                    chatIndex = found
-                    callback(StorageResult.Success(found))
+                    chatIndexComplete = listsFullyLoaded >= 2 || searchAnswered
+                    // Never cache an incomplete empty index: a retry
+                    // must rescan instead of trusting it.
+                    if (found.isNotEmpty() || chatIndexComplete) {
+                        chatIndex = found
+                        chatIndexAtMs = System.currentTimeMillis()
+                    } else {
+                        chatIndex = null
+                        chatIndexAtMs = 0L
+                    }
+                    if (found.isEmpty() && !chatIndexComplete) {
+                        callback(
+                            StorageResult.Failure(
+                                "Could not check your existing Telegram chats " +
+                                    "before creating groups: " +
+                                    friendlyError(firstError ?: "unknown Telegram error") +
+                                    ". Nothing was created, so no duplicate " +
+                                    "group can appear. Tap Retry setup."
+                            )
+                        )
+                    } else {
+                        callback(StorageResult.Success(found))
+                    }
                 } else {
                     val chatId = ids[index++]
                     send(TdApi.GetChat(chatId)) { chatResult, _ ->
@@ -909,91 +1607,626 @@ class TelegramStorage(
             }
             next()
         }
-    }
 
-    /** Finds an existing non-channel supergroup with this exact title. */
-    private fun findRoomByTitle(
-        title: String,
-        callback: (StorageResult<Long?>) -> Unit
-    ) {
-        loadChatIndex { result ->
-            when (result) {
-                is StorageResult.Failure -> callback(StorageResult.Failure(result.message))
-                is StorageResult.Success -> {
-                    val match = result.value.firstOrNull { chat ->
-                        val type = chat.type as? TdApi.ChatTypeSupergroup
-                        chat.title == title && type != null && !type.isChannel
-                    }
-                    callback(StorageResult.Success(match?.id))
+        // Server title search: finds TeleCloud chats even when the
+        // local chat lists have not loaded them yet.
+        fun searchOnServer() {
+            val search = TdApi.SearchChatsOnServer().apply {
+                query = "TeleCloud"
+                limit = 100
+            }
+            send(search) { result, error ->
+                val chats = result as? TdApi.Chats
+                if (chats != null) {
+                    searchAnswered = true
+                    chats.chatIds.forEach { chatIds.add(it) }
+                } else if (firstError == null) {
+                    firstError = error
                 }
+                finishIndex()
+            }
+        }
+
+        fun readList(chatList: TdApi.ChatList, done: () -> Unit) {
+            send(TdApi.GetChats(chatList, 1000)) { result, error ->
+                val chats = result as? TdApi.Chats
+                if (chats != null) {
+                    chats.chatIds.forEach { chatIds.add(it) }
+                } else if (firstError == null) {
+                    firstError = error
+                }
+                done()
+            }
+        }
+
+        // LoadChats pages chats in through updates; a 404 error means
+        // the whole list is loaded. The raw send is used here because
+        // the error code, not just its message, decides completion.
+        fun loadList(chatList: TdApi.ChatList, roundsLeft: Int, done: () -> Unit) {
+            if (roundsLeft <= 0) {
+                readList(chatList, done)
+                return
+            }
+            val load = TdApi.LoadChats().apply {
+                this.chatList = chatList
+                limit = 100
+            }
+            val sent = manager.sendRaw(load) { result ->
+                val error = result as? TdApi.Error
+                when {
+                    error == null -> loadList(chatList, roundsLeft - 1, done)
+                    error.code == 404 -> {
+                        listsFullyLoaded++
+                        readList(chatList, done)
+                    }
+                    else -> {
+                        if (firstError == null) firstError = error.message
+                        readList(chatList, done)
+                    }
+                }
+            }
+            if (!sent) {
+                if (firstError == null) firstError = notReadyMessage()
+                done()
+            }
+        }
+
+        loadList(TdApi.ChatListMain(), 30) {
+            loadList(TdApi.ChatListArchive(), 30) {
+                searchOnServer()
             }
         }
     }
 
     /**
-     * Verifies an existing group, adopts an exact-title group when the
-     * mapping is missing/lost, or creates a new private forum supergroup.
-     * A transient verification error (network, flood wait) is a Failure,
-     * never a reason to silently create a duplicate group.
+     * Verifies with Telegram that [chatId] really is a forum GROUP:
+     * ChatTypeSupergroup.isChannel must be false and
+     * Supergroup.isForum must be true. A group created without topics
+     * gets forum mode turned on and is then re-checked. Callback error
+     * is null only on verified success; [provedChannel] in the second
+     * value is true when Telegram proved the chat is a channel, so the
+     * caller records it as a migration source instead of using it.
      */
-    private fun ensureRoom(
+    private fun verifyForumGroup(
+        chatId: Long,
         title: String,
-        existingChatId: Long,
-        onStatus: (String) -> Unit = {},
-        callback: (StorageResult<Long>) -> Unit
+        callback: (error: String?, provedChannel: Boolean) -> Unit
     ) {
-        fun adoptOrCreate() {
-            onStatus("Looking for an existing \"$title\" group in your Telegram")
-            findRoomByTitle(title) { result ->
-                when (result) {
-                    is StorageResult.Failure -> callback(StorageResult.Failure(result.message))
-                    is StorageResult.Success -> {
-                        val foundId = result.value
-                        if (foundId == null) {
-                            onStatus("Creating the $title group")
-                            createRoom(title, callback)
-                        } else {
-                            onStatus("Found your existing $title group, using it")
-                            val type = chatIndex?.firstOrNull { it.id == foundId }
-                                ?.type as? TdApi.ChatTypeSupergroup
-                            if (type == null) callback(StorageResult.Success(foundId))
-                            else ensureForumMode(type.supergroupId) { forumError ->
-                                if (forumError == null) callback(StorageResult.Success(foundId))
-                                else callback(StorageResult.Failure(friendlyError(forumError)))
+        send(TdApi.GetChat(chatId)) { result, error ->
+            val chat = result as? TdApi.Chat
+            val type = chat?.type as? TdApi.ChatTypeSupergroup
+            when {
+                chat == null -> callback(
+                    friendlyError(error ?: "Could not verify the $title group."), false
+                )
+                type == null -> callback(
+                    "\"$title\" is not a supergroup group in Telegram, " +
+                        "so topics cannot work in it.", false
+                )
+                type.isChannel -> callback(
+                    "Telegram reports \"$title\" as a channel, not a group.", true
+                )
+                else -> {
+                    val get = TdApi.GetSupergroup().apply {
+                        supergroupId = type.supergroupId
+                    }
+                    send(get) { sgResult, sgError ->
+                        val supergroup = sgResult as? TdApi.Supergroup
+                        when {
+                            supergroup == null -> callback(
+                                friendlyError(
+                                    sgError ?: "Could not verify the $title group."
+                                ), false
+                            )
+                            supergroup.isChannel -> callback(
+                                "Telegram reports \"$title\" as a channel, " +
+                                    "not a group.", true
+                            )
+                            supergroup.isForum -> callback(null, false)
+                            else -> {
+                                // Older group without topics: turn forum
+                                // mode on, then verify again before use.
+                                val toggle = TdApi.ToggleSupergroupIsForum().apply {
+                                    supergroupId = type.supergroupId
+                                    isForum = true
+                                    hasForumTabs = false
+                                }
+                                send(toggle) { _, toggleError ->
+                                    if (toggleError != null) {
+                                        callback(friendlyError(toggleError), false)
+                                    } else {
+                                        val recheck = TdApi.GetSupergroup().apply {
+                                            supergroupId = type.supergroupId
+                                        }
+                                        send(recheck) { reResult, reError ->
+                                            val again = reResult as? TdApi.Supergroup
+                                            when {
+                                                again == null -> callback(
+                                                    friendlyError(
+                                                        reError ?: "Could not " +
+                                                            "verify the $title group."
+                                                    ), false
+                                                )
+                                                again.isChannel -> callback(
+                                                    "Telegram reports \"$title\" " +
+                                                        "as a channel, not a group.",
+                                                    true
+                                                )
+                                                again.isForum ->
+                                                    callback(null, false)
+                                                else -> callback(
+                                                    "\"$title\" is a group but " +
+                                                        "Telegram did not turn " +
+                                                        "topics on for it.", false
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if (existingChatId == 0L) { adoptOrCreate(); return }
-        send(TdApi.GetChat(existingChatId)) { result, error ->
-            val chat = result as? TdApi.Chat
-            val type = chat?.type as? TdApi.ChatTypeSupergroup
+    }
+
+    /**
+     * Proof a chat was created by TeleCloud, required before an
+     * unmapped exact-title chat may be adopted as a room, migrated,
+     * or deleted: exact title, the signed-in user is its creator,
+     * and its description carries the TeleCloud marker every room
+     * and folder group is created with. Callback true = proven,
+     * false = proven not ours (a chat the user made themselves with
+     * the same name is left completely alone), null = could not
+     * check, with Telegram's error; callers must not create or
+     * delete anything on a null.
+     */
+    private fun proveTeleCloudChat(
+        chat: TdApi.Chat,
+        title: String,
+        callback: (proven: Boolean?, error: String?) -> Unit
+    ) {
+        val type = chat.type as? TdApi.ChatTypeSupergroup
+        val userId = manager.currentUserIdOrZero
+        if (type == null || chat.title != title) {
+            callback(false, null)
+            return
+        }
+        if (userId == 0L) {
+            callback(null, "the signed-in account is not known yet")
+            return
+        }
+        send(
+            TdApi.GetChatMember(chat.id, TdApi.MessageSenderUser(userId))
+        ) { memberResult, memberError ->
+            val member = memberResult as? TdApi.ChatMember
             when {
-                chat != null && type != null && !type.isChannel ->
-                    ensureForumMode(type.supergroupId) { forumError ->
-                        if (forumError == null) callback(StorageResult.Success(existingChatId))
-                        else callback(StorageResult.Failure(friendlyError(forumError)))
-                    }
-                chat != null -> adoptOrCreate() // mapped chat is not a usable group
-                error != null && isNotFound(error) -> adoptOrCreate()
-                else -> callback(
-                    StorageResult.Failure(
-                        friendlyError(error ?: "Could not verify the $title group.")
-                    )
+                member == null -> callback(
+                    null,
+                    friendlyError(memberError ?: "could not check who created \"$title\"")
                 )
+                member.status !is TdApi.ChatMemberStatusCreator ->
+                    callback(false, null)
+                else -> {
+                    val get = TdApi.GetSupergroupFullInfo().apply {
+                        supergroupId = type.supergroupId
+                    }
+                    send(get) { infoResult, infoError ->
+                        val info = infoResult as? TdApi.SupergroupFullInfo
+                        if (info == null) {
+                            callback(
+                                null,
+                                friendlyError(
+                                    infoError ?: "could not read the \"$title\" description"
+                                )
+                            )
+                        } else {
+                            callback(
+                                info.description.contains("TeleCloud", ignoreCase = true),
+                                null
+                            )
+                        }
+                    }
+                }
             }
         }
     }
+
+    /** File/message counts in the newest page, for duplicate choice. */
+    private fun probeChatFiles(
+        chatId: Long,
+        callback: (files: Int, messages: Int) -> Unit
+    ) {
+        send(TdApi.GetChatHistory(chatId, 0L, 0, 100, false)) { result, _ ->
+            val page = (result as? TdApi.Messages)?.messages?.toList().orEmpty()
+            callback(page.count { toStorageFile(it) != null }, page.size)
+        }
+    }
+
+    /**
+     * Ensures one room is a verified private forum GROUP, idempotently.
+     *
+     * Detection order: the mapped chat and any pending migration ids
+     * are checked directly with GetChat, then existing chats are
+     * searched by exact title over the fully loaded chat index.
+     * Rules that stop duplicates on re-login, restart, update and
+     * retry:
+     * - a mapped group that still verifies is reused, nothing created;
+     * - an unmapped exact-title group is adopted only when proven
+     *   TeleCloud-created (creator + description marker, see
+     *   [proveTeleCloudChat]) and verified as a forum group;
+     * - when several proven groups share the title, all are checked,
+     *   the one holding files is kept (mapped one wins ties), and
+     *   the others become duplicate-group migration sources whose
+     *   files are moved into the kept group before any cleanup;
+     * - an exact-title channel is a migration source only when
+     *   mapped or proven TeleCloud-created, and is never used or
+     *   labelled as the group;
+     * - a new group is created only when the chat index provably
+     *   covers the account and no proven group exists; an incomplete
+     *   index or a transient check error is a Failure, never a
+     *   reason to create blind and duplicate.
+     */
+    private fun ensureRoom(
+        roomKey: String,
+        category: StorageCategory?,
+        title: String,
+        existingChatId: Long,
+        pendingOldIds: List<Long>,
+        onStatus: (String) -> Unit = {},
+        callback: (StorageResult<RoomOutcome>) -> Unit
+    ) {
+        val sources = linkedMapOf<Long, ChannelMigrationSource>()
+        val clearedIds = mutableListOf<Long>()
+        // Candidate groups by chat id, with whether the mapping or a
+        // pending record already proves the app created them.
+        val candidateChats = linkedMapOf<Long, TdApi.Chat>()
+        val provenCandidateIds = mutableSetOf<Long>()
+
+        fun addSource(chatId: Long, wasMapped: Boolean, kind: String = "channel") {
+            if (chatId == 0L) return
+            val previous = sources[chatId]
+            sources[chatId] = ChannelMigrationSource(
+                roomKey, category, title, chatId,
+                wasMapped || (previous?.wasMapped == true),
+                if (previous?.sourceKind == "duplicateGroup") {
+                    "duplicateGroup"
+                } else kind
+            )
+        }
+        fun fail(message: String) {
+            callback(
+                StorageResult.Failure(
+                    message,
+                    RoomOutcome(0L, sources.values.toList(), clearedIds.toList())
+                )
+            )
+        }
+        fun succeed(groupChatId: Long, origin: String) {
+            sources.remove(groupChatId)
+            if (groupChatId !in clearedIds) clearedIds.add(groupChatId)
+            callback(
+                StorageResult.Success(
+                    RoomOutcome(
+                        groupChatId, sources.values.toList(),
+                        clearedIds.toList(), origin
+                    )
+                )
+            )
+        }
+        fun createAndVerify() {
+            if (!chatIndexComplete) {
+                fail(
+                    "Could not fully check your existing Telegram chats, " +
+                        "so the \"$title\" group was not created. Creating " +
+                        "it blind could duplicate a group that already " +
+                        "exists. Tap Retry setup."
+                )
+                return
+            }
+            onStatus("Creating the $title group")
+            createRoom(title) { created ->
+                when (created) {
+                    is StorageResult.Failure -> fail(created.message)
+                    is StorageResult.Success -> {
+                        val newId = created.value
+                        verifyForumGroup(newId, title) { verifyError, provedChannel ->
+                            when {
+                                verifyError == null -> succeed(newId, "created")
+                                provedChannel -> {
+                                    addSource(newId, wasMapped = true)
+                                    fail(
+                                        "Telegram created a channel instead " +
+                                            "of a group for \"$title\". It was " +
+                                            "not used as the room and is kept " +
+                                            "as a pending migration. Tap Retry setup."
+                                    )
+                                }
+                                else -> fail(
+                                    "The $title group was created but could " +
+                                        "not be verified as a forum group: " +
+                                        verifyError + " Tap Retry setup; the " +
+                                        "group will be found by title and reused."
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify every candidate, then keep the one with files.
+        fun chooseCandidate() {
+            val candidates = candidateChats.keys.toList()
+            if (candidates.isEmpty()) {
+                createAndVerify()
+                return
+            }
+            val verified = mutableListOf<Long>()
+            var verifyFailure: String? = null
+            var index = 0
+            lateinit var verifyNext: () -> Unit
+            fun pickKeeper() {
+                if (verified.isEmpty()) {
+                    // A candidate that could not be verified might
+                    // be the real group; creating another would
+                    // duplicate it, so fail and let Retry recheck.
+                    val failure = verifyFailure
+                    if (failure != null) fail(failure)
+                    else createAndVerify()
+                    return
+                }
+                if (verified.size == 1) {
+                    onStatus("Found your existing $title group, using it")
+                    succeed(verified.first(), "found")
+                    return
+                }
+                // Duplicates: probe each for files, keep the one
+                // holding files (mapped group wins a tie), migrate
+                // the rest instead of leaving them as extra groups.
+                onStatus(
+                    "Found ${verified.size} \"$title\" groups. Checking " +
+                        "which one holds your files"
+                )
+                val scores = mutableMapOf<Long, Pair<Int, Int>>()
+                var probeIndex = 0
+                lateinit var probeNext: () -> Unit
+                probeNext = {
+                    if (probeIndex >= verified.size) {
+                        val keeper = verified.maxWithOrNull(
+                            compareBy<Long> { scores[it]?.first ?: 0 }
+                                .thenBy { if (it == existingChatId) 1 else 0 }
+                                .thenBy { scores[it]?.second ?: 0 }
+                        ) ?: verified.first()
+                        verified.filter { it != keeper }.forEach { duplicateId ->
+                            addSource(
+                                duplicateId,
+                                // Only the mapped room record proves
+                                // app creation by itself; a duplicate
+                                // found by title is re-proven by
+                                // creator + marker before any deletion.
+                                wasMapped = duplicateId == existingChatId,
+                                kind = "duplicateGroup"
+                            )
+                        }
+                        onStatus(
+                            "Keeping the \"$title\" group with your files. " +
+                                "The duplicate group(s) will be merged into it"
+                        )
+                        succeed(keeper, "found")
+                    } else {
+                        val candidateId = verified[probeIndex++]
+                        probeChatFiles(candidateId) { files, messages ->
+                            scores[candidateId] = files to messages
+                            probeNext()
+                        }
+                    }
+                }
+                probeNext()
+            }
+            verifyNext = {
+                if (index >= candidates.size) {
+                    pickKeeper()
+                } else {
+                    val candidateId = candidates[index++]
+                    onStatus("Verifying the $title group in your Telegram")
+                    verifyForumGroup(candidateId, title) { verifyError, provedChannel ->
+                        when {
+                            verifyError == null -> {
+                                verified.add(candidateId)
+                                verifyNext()
+                            }
+                            provedChannel -> {
+                                addSource(
+                                    candidateId,
+                                    candidateId == existingChatId
+                                )
+                                verifyNext()
+                            }
+                            candidateId == existingChatId -> fail(verifyError)
+                            else -> {
+                                // An adopted candidate that cannot be
+                                // verified is not used and not deleted;
+                                // a verified keeper still wins, and
+                                // with no keeper setup fails instead
+                                // of creating a duplicate.
+                                if (verifyFailure == null) {
+                                    verifyFailure = verifyError
+                                }
+                                onStatus(
+                                    "One \"$title\" group could not be " +
+                                        "verified and was left alone: $verifyError"
+                                )
+                                verifyNext()
+                            }
+                        }
+                    }
+                }
+            }
+            verifyNext()
+        }
+
+        fun scanByTitleThenChoose() {
+            onStatus("Looking for an existing \"$title\" group in your Telegram")
+            loadChatIndex { result ->
+                when (result) {
+                    is StorageResult.Failure -> {
+                        // With a mapped candidate already in hand the
+                        // title scan is only for duplicates; without
+                        // one, creating blind could duplicate.
+                        if (candidateChats.isNotEmpty()) chooseCandidate()
+                        else fail(result.message)
+                    }
+                    is StorageResult.Success -> {
+                        val exactTitle = result.value.filter { it.title == title }
+                        var scanIndex = 0
+                        lateinit var scanNext: () -> Unit
+                        scanNext = {
+                            if (scanIndex >= exactTitle.size) {
+                                chooseCandidate()
+                            } else {
+                                val chat = exactTitle[scanIndex++]
+                                val type = chat.type as? TdApi.ChatTypeSupergroup
+                                when {
+                                    type == null -> scanNext()
+                                    chat.id == existingChatId ||
+                                        chat.id in provenCandidateIds -> {
+                                        if (!type.isChannel) {
+                                            candidateChats[chat.id] = chat
+                                        } else {
+                                            addSource(chat.id, wasMapped = chat.id == existingChatId)
+                                        }
+                                        scanNext()
+                                    }
+                                    else -> proveTeleCloudChat(chat, title) { proven, proofError ->
+                                        when {
+                                            proven == null -> {
+                                                if (candidateChats.isNotEmpty()) {
+                                                    // A keeper group is
+                                                    // already in hand, so
+                                                    // nothing will be
+                                                    // created; this chat
+                                                    // is left alone and
+                                                    // rechecked next setup.
+                                                    onStatus(
+                                                        "Could not check one " +
+                                                            "\"$title\" chat " +
+                                                            "and left it alone: " +
+                                                            proofError
+                                                    )
+                                                    scanNext()
+                                                } else {
+                                                    fail(
+                                                        "Could not check whether " +
+                                                            "the existing " +
+                                                            "\"$title\" chat is " +
+                                                            "TeleCloud's: " +
+                                                            "$proofError. Nothing " +
+                                                            "was created, so no " +
+                                                            "duplicate can appear. " +
+                                                            "Tap Retry setup."
+                                                    )
+                                                }
+                                            }
+                                            proven != true -> {
+                                                // The user's own chat with
+                                                // this name: not ours, never
+                                                // adopted, migrated or deleted.
+                                                scanNext()
+                                            }
+                                            type.isChannel -> {
+                                                onStatus(
+                                                    "Found an old \"$title\" channel. " +
+                                                        "It will not be used as the " +
+                                                        "group; its files will be moved."
+                                                )
+                                                addSource(chat.id, wasMapped = false)
+                                                scanNext()
+                                            }
+                                            else -> {
+                                                candidateChats[chat.id] = chat
+                                                provenCandidateIds.add(chat.id)
+                                                scanNext()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        scanNext()
+                    }
+                }
+            }
+        }
+
+        // Direct checks first: mapped chat, then pending old ids.
+        // A mapped or pending record is itself proof the app created
+        // the chat, so no marker check is needed for these.
+        val directIds = (listOf(existingChatId) + pendingOldIds)
+            .filter { it != 0L }.distinct()
+        var directIndex = 0
+        lateinit var checkDirect: () -> Unit
+        checkDirect = {
+            if (directIndex >= directIds.size) {
+                scanByTitleThenChoose()
+            } else {
+                val chatId = directIds[directIndex++]
+                send(TdApi.GetChat(chatId)) { result, error ->
+                    val chat = result as? TdApi.Chat
+                    val type = chat?.type as? TdApi.ChatTypeSupergroup
+                    when {
+                        chat != null && type != null && !type.isChannel -> {
+                            candidateChats[chatId] = chat
+                            provenCandidateIds.add(chatId)
+                            checkDirect()
+                        }
+                        chat != null && type != null && type.isChannel -> {
+                            onStatus(
+                                "The old \"$title\" room is a channel, not a " +
+                                    "group. A proper group will be used and " +
+                                    "the channel files moved into it."
+                            )
+                            addSource(chatId, wasMapped = chatId == existingChatId)
+                            checkDirect()
+                        }
+                        chat != null -> {
+                            // Mapped/pending chat that cannot hold topics.
+                            addSource(chatId, wasMapped = chatId == existingChatId)
+                            checkDirect()
+                        }
+                        error != null && isNotFound(error) -> {
+                            clearedIds.add(chatId)
+                            checkDirect()
+                        }
+                        chatId == existingChatId -> fail(
+                            friendlyError(
+                                error ?: "Could not verify the $title group."
+                            )
+                        )
+                        else -> {
+                            // Pending old chat could not be checked;
+                            // keep it pending for the migration phase.
+                            addSource(chatId, wasMapped = false)
+                            checkDirect()
+                        }
+                    }
+                }
+            }
+        }
+        checkDirect()
+    }
+
 
     /**
      * Ensures the one default topic exists inside one group. An existing
      * topic is matched by exact name and reused (so retry after a flood
      * wait creates only what is missing), unless that topic is a user
-     * folder's topic, which is never adopted as the default. Each topic
-     * id is recorded in [sectorTopicIds] and reported via [onEachDone]
-     * for persistence.
+     * folder's topic, which is never adopted as the default. Duplicate
+     * same-name topics are merged into the one holding files (see
+     * [migrateDuplicateTopics]) instead of leaving an empty duplicate
+     * as the recorded default. Each topic id is recorded in
+     * [sectorTopicIds] and reported via [onEachDone] for persistence.
      */
     private fun ensureSectorTopics(
         roomKey: String,
@@ -1002,13 +2235,14 @@ class TelegramStorage(
         sectors: List<String>,
         sectorTopicIds: MutableMap<String, Int>,
         onEachDone: (String) -> Unit,
+        onNote: (String) -> Unit = {},
         callback: (StorageResult<Unit>) -> Unit
     ) {
         if (chatId == 0L) {
             callback(StorageResult.Failure("The $roomTitle group is missing."))
             return
         }
-        listTopics(chatId, "") { listed ->
+        listForumTopics(chatId, "") { listed ->
             when (listed) {
                 is StorageResult.Failure -> callback(
                     StorageResult.Failure(
@@ -1018,9 +2252,12 @@ class TelegramStorage(
                 is StorageResult.Success -> {
                     val folderTopicIds = folderMappings()
                         .filter { it.roomChatId == chatId }.map { it.topicId }.toSet()
-                    val existingByName = listed.value
-                        .filter { !it.isGeneral && it.forumTopicId !in folderTopicIds }
-                        .associateBy { it.name.lowercase() }
+                    val topicsByName = listed.value
+                        .filter {
+                            !it.info.isGeneral &&
+                                it.info.forumTopicId !in folderTopicIds
+                        }
+                        .groupBy { it.info.name.lowercase() }
                     var index = 0
                     lateinit var next: () -> Unit
                     next = {
@@ -1029,15 +2266,43 @@ class TelegramStorage(
                         } else {
                             val sector = sectors[index++]
                             val key = StorageRouting.sectorKey(roomKey, sector)
-                            val existing = existingByName[sector.lowercase()]
+                            val matches = topicsByName[sector.lowercase()].orEmpty()
+                            val mappedTopicId = sectorTopicIds[key] ?: 0
+                            val existing = matches.maxWithOrNull(
+                                compareBy<TdApi.ForumTopic> {
+                                    if (it.lastMessage != null &&
+                                        toStorageFile(it.lastMessage) != null
+                                    ) 1 else 0
+                                }.thenBy {
+                                    if (it.info.forumTopicId == mappedTopicId) 1 else 0
+                                }.thenBy { it.lastMessage?.date ?: 0 }
+                            )
                             when {
                                 existing != null -> {
-                                    sectorTopicIds[key] = existing.forumTopicId
-                                    onEachDone(sector)
-                                    next()
+                                    sectorTopicIds[key] = existing.info.forumTopicId
+                                    val duplicates = matches
+                                        .filter {
+                                            it.info.forumTopicId !=
+                                                existing.info.forumTopicId
+                                        }
+                                        .map { it.info }
+                                    if (duplicates.isEmpty()) {
+                                        onEachDone(sector)
+                                        next()
+                                    } else {
+                                        migrateDuplicateTopics(
+                                            chatId, existing.info.forumTopicId,
+                                            duplicates
+                                        ) { note ->
+                                            if (note.isNotBlank()) onNote(note)
+                                            onEachDone(sector)
+                                            next()
+                                        }
+                                    }
                                 }
-                                (sectorTopicIds[key] ?: 0) != 0 &&
-                                    listed.value.any { it.forumTopicId == sectorTopicIds[key] } -> {
+                                mappedTopicId != 0 && listed.value.any {
+                                    it.info.forumTopicId == mappedTopicId
+                                } -> {
                                     onEachDone(sector)
                                     next()
                                 }
@@ -1267,7 +2532,7 @@ class TelegramStorage(
             if (found == null) callback(null)
             else {
                 val messages = found.messages.toList()
-                val files = messages.count { manager.toCloudFile(it) != null }
+                val files = messages.count { toStorageFile(it) != null }
                 // More history than one page means not proven file-free;
                 // report -1 so cleanup skips instead of guessing.
                 val unprovenMore = found.nextFromMessageId != 0L && files == 0
@@ -1337,11 +2602,195 @@ class TelegramStorage(
         }
     }
 
+    /** Topic list with last messages, for duplicate-topic choice. */
+    private fun listForumTopics(
+        chatId: Long,
+        query: String,
+        callback: (StorageResult<List<TdApi.ForumTopic>>) -> Unit
+    ) {
+        val get = TdApi.GetForumTopics().apply {
+            this.chatId = chatId
+            this.query = query
+            offsetDate = 0
+            offsetMessageId = 0L
+            offsetForumTopicId = 0
+            limit = 100
+        }
+        send(get) { result, error ->
+            val topics = result as? TdApi.ForumTopics
+            if (topics == null) {
+                callback(
+                    StorageResult.Failure(
+                        friendlyError(error ?: "Telegram did not return the topic list.")
+                    )
+                )
+            } else {
+                callback(StorageResult.Success(topics.topics.toList()))
+            }
+        }
+    }
+
+    /**
+     * Which of several same-name topics to keep: the one whose last
+     * message is a file, then the most recently active. Keeping an
+     * empty duplicate while the files sit in another same-name topic
+     * is why a folder could open blank.
+     */
+    private fun chooseTopic(topics: List<TdApi.ForumTopic>): TdApi.ForumTopic? =
+        topics.maxWithOrNull(
+            compareBy<TdApi.ForumTopic> {
+                if (it.lastMessage != null &&
+                    toStorageFile(it.lastMessage) != null
+                ) 1 else 0
+            }.thenBy { it.lastMessage?.date ?: 0 }
+                .thenBy { it.info.creationDate }
+        )
+
+    /**
+     * Merges duplicate same-name topics into the kept topic: files
+     * and messages are copied over (sendCopy, already-copied ids are
+     * recorded so a retry never copies twice), then a duplicate is
+     * deleted only when it is proven empty or fully copied and was
+     * created by the signed-in user; otherwise it is closed or kept
+     * and named in the note. Files are never deleted silently.
+     */
+    private fun migrateDuplicateTopics(
+        chatId: Long,
+        winnerTopicId: Int,
+        losers: List<TdApi.ForumTopicInfo>,
+        callback: (String) -> Unit
+    ) {
+        if (losers.isEmpty()) {
+            callback("")
+            return
+        }
+        val notes = mutableListOf<String>()
+        val copiedByChat = loadCopiedMigrationIds()
+        val alreadyCopied = copiedByChat.getOrPut(chatId) { mutableSetOf() }
+        var index = 0
+        lateinit var nextLoser: () -> Unit
+        nextLoser = {
+            if (index >= losers.size) {
+                saveCopiedMigrationIds(copiedByChat)
+                callback(notes.joinToString(" "))
+            } else {
+                val loser = losers[index++]
+                collectTopicMessages(chatId, loser.forumTopicId) { collected ->
+                    val userMessages = collected.messages
+                        .filterNot { isServiceMessage(it) }
+                    val pending = userMessages.filter { it.id !in alreadyCopied }
+                    val creatorId = (loser.creatorId as? TdApi.MessageSenderUser)
+                        ?.userId ?: 0L
+                    val ownTopic = creatorId != 0L &&
+                        creatorId == manager.currentUserIdOrZero
+                    fun finishLoser(copiedAll: Boolean, copyError: String?) {
+                        when {
+                            !collected.complete || !copiedAll -> {
+                                notes.add(
+                                    "Kept duplicate topic \"${loser.name}\": " +
+                                        "not all of its messages could be " +
+                                        "copied" +
+                                        (copyError?.let { " ($it)" } ?: "") +
+                                        ". Nothing was deleted from it."
+                                )
+                                nextLoser()
+                            }
+                            userMessages.isEmpty() || ownTopic ->
+                                deleteOrCloseTopic(
+                                    chatId, loser, preferDelete = true
+                                ) { outcome ->
+                                    notes.add(
+                                        if (outcome == "deleted") {
+                                            "Removed empty duplicate topic " +
+                                                "\"${loser.name}\" after merging."
+                                        } else if (outcome == "closed") {
+                                            "Closed duplicate topic " +
+                                                "\"${loser.name}\" after merging."
+                                        } else {
+                                            "Kept duplicate topic " +
+                                                "\"${loser.name}\": $outcome."
+                                        }
+                                    )
+                                    nextLoser()
+                                }
+                            else -> {
+                                notes.add(
+                                    "Kept duplicate topic \"${loser.name}\" " +
+                                        "after copying its files into the " +
+                                        "kept topic; it was not proven to " +
+                                        "be created by you, so it was not " +
+                                        "deleted."
+                                )
+                                nextLoser()
+                            }
+                        }
+                    }
+                    if (pending.isEmpty()) {
+                        finishLoser(copiedAll = true, copyError = null)
+                    } else {
+                        val chunks = pending.map { it.id }.sorted().chunked(100)
+                        var chunkIndex = 0
+                        var refused = 0
+                        var firstError: String? = null
+                        lateinit var nextChunk: () -> Unit
+                        nextChunk = {
+                            if (chunkIndex >= chunks.size) {
+                                finishLoser(refused == 0, firstError)
+                            } else {
+                                val chunk = chunks[chunkIndex++]
+                                copyMigrationChunk(
+                                    chatId, chunk, chatId, winnerTopicId
+                                ) { copiedIds, chunkRefused, copyError ->
+                                    alreadyCopied.addAll(copiedIds)
+                                    saveCopiedMigrationIds(copiedByChat)
+                                    refused += chunkRefused
+                                    if (firstError == null) firstError = copyError
+                                    nextChunk()
+                                }
+                            }
+                        }
+                        nextChunk()
+                    }
+                }
+            }
+        }
+        nextLoser()
+    }
+
+    /**
+     * Telegram only allows six forum topic icon colours, and only at
+     * creation time. A folder colour is mapped to the nearest of
+     * them for its topic icon; the exact folder colour stays stored
+     * on the folder and is what every TeleCloud screen shows.
+     */
+    private fun nearestTopicIconColor(colorArgb: Long): Int {
+        val allowed = listOf(
+            0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F
+        )
+        val red = ((colorArgb shr 16) and 0xFF).toInt()
+        val green = ((colorArgb shr 8) and 0xFF).toInt()
+        val blue = (colorArgb and 0xFF).toInt()
+        return allowed.minByOrNull { candidate ->
+            val dr = red - ((candidate shr 16) and 0xFF)
+            val dg = green - ((candidate shr 8) and 0xFF)
+            val db = blue - (candidate and 0xFF)
+            dr * dr + dg * dg + db * db
+        } ?: 0x6FB9F0
+    }
+
     /** Creates one forum topic; Success carries the new topic id. */
     private fun createTopicInRoom(
         chatId: Long,
         name: String,
         category: StorageCategory?,
+        callback: (StorageResult<Int>) -> Unit
+    ) = createTopicInRoom(chatId, name, category, null, callback)
+
+    private fun createTopicInRoom(
+        chatId: Long,
+        name: String,
+        category: StorageCategory?,
+        folderColorArgb: Long?,
         callback: (StorageResult<Int>) -> Unit
     ) {
         val create = TdApi.CreateForumTopic().apply {
@@ -1349,7 +2798,8 @@ class TelegramStorage(
             this.name = name
             isNameImplicit = false
             icon = TdApi.ForumTopicIcon().apply {
-                color = category?.topicIconColor ?: 0x6FB9F0
+                color = folderColorArgb?.let { nearestTopicIconColor(it) }
+                    ?: category?.topicIconColor ?: 0x6FB9F0
                 customEmojiId = 0L
             }
         }
@@ -1368,11 +2818,16 @@ class TelegramStorage(
     }
 
     private fun createRoom(title: String, callback: (StorageResult<Long>) -> Unit) {
-        // Same constructor shape TelegramClientManager.createFolder uses,
-        // with isForum = true so topics work from the start.
+        // ForumGroupCreation is the single source of truth for these
+        // flags: isChannel = false, isForum = true. The v0.4.3 bug
+        // passed (true, false) here and Telegram created channels.
+        // The caller verifies the result as a forum group before use.
+        val args = ForumGroupCreation.args(
+            title,
+            "Private TeleCloud storage room. Files here belong to your account."
+        )
         val create = TdApi.CreateNewSupergroupChat(
-            title, true, false,
-            "Private TeleCloud storage room. Files here belong to your account.",
+            args.title, args.isChannel, args.isForum, args.description,
             null, 0, false
         )
         send(create) { result, error ->
@@ -1388,30 +2843,716 @@ class TelegramStorage(
         }
     }
 
-    /** Turns forum mode on if an older room was created without topics. */
-    private fun ensureForumMode(supergroupId: Long, callback: (String?) -> Unit) {
-        val get = TdApi.GetSupergroup().apply { this.supergroupId = supergroupId }
-        send(get) { result, error ->
-            val supergroup = result as? TdApi.Supergroup
-            when {
-                supergroup == null ->
-                    callback(error ?: "Could not check the storage room.")
-                supergroup.isForum -> callback(null)
-                else -> {
-                    val toggle = TdApi.ToggleSupergroupIsForum().apply {
-                        this.supergroupId = supergroupId
-                        isForum = true
-                        hasForumTabs = false
+    // ---------- old channel migration ----------
+
+    /**
+     * Source message ids already copied out of an old channel whose
+     * originals could not (or must not) be deleted yet, keyed by old
+     * chat id. Persisted so a retry never copies the same file twice.
+     */
+    private fun loadCopiedMigrationIds(): MutableMap<Long, MutableSet<Long>> {
+        val map = mutableMapOf<Long, MutableSet<Long>>()
+        try {
+            val raw = JSONObject(
+                prefs.getString("migration_copied_message_ids", "{}") ?: "{}"
+            )
+            raw.keys().forEach { key ->
+                val chatId = key.toLongOrNull() ?: return@forEach
+                val array = raw.optJSONArray(key) ?: return@forEach
+                map[chatId] = (0 until array.length())
+                    .map { array.optLong(it, 0L) }.filter { it != 0L }
+                    .toMutableSet()
+            }
+        } catch (_: Exception) { }
+        return map
+    }
+
+    private fun saveCopiedMigrationIds(map: Map<Long, Set<Long>>) {
+        val raw = JSONObject()
+        map.forEach { (chatId, ids) ->
+            if (ids.isNotEmpty()) raw.put(chatId.toString(), JSONArray(ids.toList()))
+        }
+        prefs.edit().putString("migration_copied_message_ids", raw.toString()).commit()
+    }
+
+    /**
+     * Service messages (topic created, member joined, pinned, and so
+     * on) are not user files and are not migrated. Matched by content
+     * class name so an unknown future content type is treated as user
+     * content and copied, never silently dropped.
+     */
+    private fun isServiceMessage(message: TdApi.Message): Boolean =
+        message.content.javaClass.simpleName in SERVICE_MESSAGE_TYPES
+
+    private data class CollectedMessages(
+        val messages: List<TdApi.Message>,
+        val complete: Boolean,
+        val error: String? = null
+    )
+
+    /** Whole-chat history, newest to oldest, capped for safety. */
+    private fun collectChatHistory(
+        chatId: Long,
+        callback: (CollectedMessages) -> Unit
+    ) {
+        val collected = linkedMapOf<Long, TdApi.Message>()
+        var fromMessageId = 0L
+        lateinit var nextPage: () -> Unit
+        nextPage = {
+            send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 100, false)) { result, error ->
+                val page = (result as? TdApi.Messages)?.messages?.toList()
+                when {
+                    page == null -> callback(
+                        CollectedMessages(
+                            collected.values.toList(), complete = false,
+                            error = friendlyError(
+                                error ?: "Telegram did not return the channel history."
+                            )
+                        )
+                    )
+                    page.isEmpty() -> callback(
+                        CollectedMessages(collected.values.toList(), complete = true)
+                    )
+                    else -> {
+                        page.forEach { collected[it.id] = it }
+                        val oldest = page.minOf { it.id }
+                        when {
+                            page.size < 100 -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = true
+                                )
+                            )
+                            collected.size >= MIGRATION_SCAN_CAP -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = false,
+                                    error = "more than $MIGRATION_SCAN_CAP messages " +
+                                        "to check in one setup run"
+                                )
+                            )
+                            oldest == 0L || oldest == fromMessageId -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = false,
+                                    error = "Telegram history paging did not advance"
+                                )
+                            )
+                            else -> {
+                                fromMessageId = oldest
+                                nextPage()
+                            }
+                        }
                     }
-                    send(toggle) { _, toggleError -> callback(toggleError) }
+                }
+            }
+        }
+        nextPage()
+    }
+
+    /** One forum topic's messages via SearchChatMessages paging. */
+    private fun collectTopicMessages(
+        chatId: Long,
+        topicId: Int,
+        callback: (CollectedMessages) -> Unit
+    ) {
+        val collected = linkedMapOf<Long, TdApi.Message>()
+        var fromMessageId = 0L
+        lateinit var nextPage: () -> Unit
+        nextPage = {
+            val search = TdApi.SearchChatMessages().apply {
+                this.chatId = chatId
+                this.topicId = TdApi.MessageTopicForum().apply {
+                    forumTopicId = topicId
+                }
+                query = ""
+                senderId = null
+                this.fromMessageId = fromMessageId
+                offset = 0
+                limit = 100
+                filter = null
+            }
+            send(search) { result, error ->
+                val found = result as? TdApi.FoundChatMessages
+                when {
+                    found == null -> callback(
+                        CollectedMessages(
+                            collected.values.toList(), complete = false,
+                            error = friendlyError(
+                                error ?: "Telegram did not return the topic messages."
+                            )
+                        )
+                    )
+                    else -> {
+                        found.messages.forEach { collected[it.id] = it }
+                        val next = found.nextFromMessageId
+                        when {
+                            next == 0L || found.messages.isEmpty() -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = true
+                                )
+                            )
+                            collected.size >= MIGRATION_SCAN_CAP -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = false,
+                                    error = "more than $MIGRATION_SCAN_CAP messages " +
+                                        "to check in one setup run"
+                                )
+                            )
+                            next == fromMessageId -> callback(
+                                CollectedMessages(
+                                    collected.values.toList(), complete = false,
+                                    error = "Telegram topic paging did not advance"
+                                )
+                            )
+                            else -> {
+                                fromMessageId = next
+                                nextPage()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        nextPage()
+    }
+
+    /**
+     * Copies one chunk (at most 100, ascending ids) with sendCopy, so
+     * no "forwarded from" header. Callback: source ids Telegram
+     * confirmed copied, refused count, and Telegram's error if the
+     * whole chunk failed. Alignment of the returned array with the
+     * input ids is TDLib's contract; a size mismatch confirms nothing.
+     */
+    private fun copyMigrationChunk(
+        fromChatId: Long,
+        messageIds: List<Long>,
+        toChatId: Long,
+        toTopicId: Int?,
+        callback: (copiedSourceIds: List<Long>, refused: Int, error: String?) -> Unit
+    ) {
+        val forward = TdApi.ForwardMessages().apply {
+            chatId = toChatId
+            topicId = toTopicId?.let {
+                TdApi.MessageTopicForum().apply { forumTopicId = it }
+            }
+            this.fromChatId = fromChatId
+            this.messageIds = messageIds.toLongArray()
+            options = null
+            sendCopy = true
+            removeCaption = false
+        }
+        send(forward) { result, error ->
+            val messages = (result as? TdApi.Messages)?.messages
+            when {
+                messages == null -> callback(
+                    emptyList(), messageIds.size,
+                    friendlyError(error ?: "Telegram refused the copy.")
+                )
+                messages.size != messageIds.size -> callback(
+                    emptyList(), messageIds.size,
+                    "Telegram returned an unexpected copy result, so " +
+                        "nothing was confirmed copied."
+                )
+                else -> {
+                    val copied = messageIds.filterIndexed { index, _ ->
+                        messages[index] != null
+                    }
+                    callback(copied, messageIds.size - copied.size, null)
                 }
             }
         }
     }
 
+    /**
+     * Proof an old channel was created by this app, required before it
+     * may be deleted: either this app's persisted layout mapped it as
+     * the room (only the buggy createRoom ever mapped a channel), or
+     * it has the exact TeleCloud title, the signed-in user is its
+     * creator, and its description carries the app's room marker.
+     * Anything less is kept, with files copied but originals left.
+     */
+    private fun proveAppCreatedChannel(
+        source: ChannelMigrationSource,
+        chat: TdApi.Chat,
+        callback: (Boolean) -> Unit
+    ) {
+        // wasMapped now means only that this app's persisted layout
+        // pointed at this chat as the room, or setup created it this
+        // run. A pending record alone no longer counts as proof.
+        if (source.wasMapped) {
+            callback(true)
+            return
+        }
+        proveTeleCloudChat(chat, source.title) { proven, _ ->
+            callback(proven == true)
+        }
+    }
+
+    /**
+     * Moves files out of old channels into the proper forum groups.
+     *
+     * For each source: topics are listed when Telegram allows it and
+     * each topic's files go to the matching group topic (default topic
+     * to default topic, folder topic to that folder's recreated topic,
+     * any other topic recreated under the same name); a non-forum
+     * channel's whole history goes to the group's default topic.
+     * Copies use ForwardMessages with sendCopy. Originals are deleted
+     * chunk by chunk only for a proven app-created channel and only
+     * after Telegram confirmed the copy; for an unproven channel the
+     * copied ids are recorded so retries do not duplicate, and the
+     * originals stay.
+     *
+     * The old channel is deleted only when enumeration was complete,
+     * every user message was copied, and app-creation is proven. If
+     * deletion fails, leaving is tried and the exact outcome reported.
+     * In every other case the channel is kept, stays pending for
+     * retry, and is named exactly in the returned status. User files
+     * are never silently deleted.
+     */
+    private fun migrateChannelSources(
+        sources: List<ChannelMigrationSource>,
+        layout: StorageLayout,
+        sectorTopicIds: Map<String, Int>,
+        onStatus: (String) -> Unit,
+        onSourceDone: (ChannelMigrationSource, stillPending: Boolean) -> Unit,
+        callback: (MigrationOutcome) -> Unit
+    ) {
+        val notes = mutableListOf<String>()
+        var anyFailed = false
+        val copiedIdsByChat = loadCopiedMigrationIds()
+        var sourceIndex = 0
+
+        lateinit var nextSource: () -> Unit
+        nextSource = {
+            if (sourceIndex >= sources.size) {
+                saveCopiedMigrationIds(copiedIdsByChat)
+                callback(
+                    MigrationOutcome(
+                        status = "Migration: " + notes.joinToString(" "),
+                        failed = anyFailed
+                    )
+                )
+            } else {
+                val source = sources[sourceIndex++]
+                migrateOneChannel(
+                    source, layout, sectorTopicIds, copiedIdsByChat, onStatus
+                ) { note, failed, stillPending ->
+                    notes.add(note)
+                    if (failed) anyFailed = true
+                    saveCopiedMigrationIds(copiedIdsByChat)
+                    onSourceDone(source, stillPending)
+                    nextSource()
+                }
+            }
+        }
+        nextSource()
+    }
+
+    /** One old channel. Callback: exact note, failed, stillPending. */
+    private fun migrateOneChannel(
+        source: ChannelMigrationSource,
+        layout: StorageLayout,
+        sectorTopicIds: Map<String, Int>,
+        copiedIdsByChat: MutableMap<Long, MutableSet<Long>>,
+        onStatus: (String) -> Unit,
+        callback: (note: String, failed: Boolean, stillPending: Boolean) -> Unit
+    ) {
+        val destChatId = if (source.category != null) {
+            layout.roomChatIds[source.category] ?: 0L
+        } else {
+            layout.allBackupChatId
+        }
+        val defaultTopicId = sectorTopicIds[
+            StorageRouting.sectorKey(
+                source.roomKey, StorageRouting.defaultSectorFor(source.roomKey)
+            )
+        ]?.takeIf { it != 0 }
+
+        send(TdApi.GetChat(source.oldChatId)) { result, error ->
+            val chat = result as? TdApi.Chat
+            when {
+                chat == null && error != null && isNotFound(error) -> {
+                    copiedIdsByChat.remove(source.oldChatId)
+                    callback(
+                        "The ${source.label} \"${source.title}\" is already gone; " +
+                            "nothing to move.", false, false
+                    )
+                }
+                chat == null -> callback(
+                    "Kept the ${source.label} \"${source.title}\": it could not be " +
+                        "checked (${friendlyError(error ?: "unknown Telegram error")}). " +
+                        "Its files are untouched. Tap Retry setup.",
+                    true, true
+                )
+                destChatId == 0L || destChatId == source.oldChatId -> callback(
+                    "Kept the ${source.label} \"${chat.title}\": the proper " +
+                        "\"${source.title}\" group is not ready yet, so its " +
+                        "files were not moved and nothing was deleted. " +
+                        "Tap Retry setup.",
+                    false, true
+                )
+                else -> proveAppCreatedChannel(source, chat) { appCreated ->
+                    enumerateChannelTopics(
+                        source, chat
+                    ) { groups, enumerationComplete, enumerationError ->
+                        copyChannelGroups(
+                            source, chat, appCreated, destChatId, defaultTopicId,
+                            groups, enumerationComplete, enumerationError,
+                            copiedIdsByChat, onStatus, callback
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Splits an old channel's user messages by topic name when topics
+     * can be listed, otherwise one whole-history group (null name)
+     * destined for the default topic. Service messages are excluded.
+     */
+    private fun enumerateChannelTopics(
+        source: ChannelMigrationSource,
+        chat: TdApi.Chat,
+        callback: (
+            groups: List<Pair<String?, List<TdApi.Message>>>,
+            complete: Boolean,
+            error: String?
+        ) -> Unit
+    ) {
+        listTopics(source.oldChatId, "") { listed ->
+            val topics = (listed as? StorageResult.Success)?.value.orEmpty()
+            if (topics.isEmpty()) {
+                // Non-forum channel (the v0.4.3 bug shape) or topic
+                // listing refused: whole history to the default topic.
+                collectChatHistory(source.oldChatId) { collected ->
+                    callback(
+                        listOf(
+                            null to collected.messages
+                                .filterNot { isServiceMessage(it) }
+                        ),
+                        collected.complete,
+                        collected.error
+                    )
+                }
+                return@listTopics
+            }
+            val groups = mutableListOf<Pair<String?, List<TdApi.Message>>>()
+            var complete = topics.size < 100
+            var firstError: String? = if (complete) null else
+                "it has 100 or more topics, so not all could be checked"
+            var index = 0
+            lateinit var nextTopic: () -> Unit
+            nextTopic = {
+                if (index >= topics.size) {
+                    callback(groups, complete, firstError)
+                } else {
+                    val topic = topics[index++]
+                    collectTopicMessages(source.oldChatId, topic.forumTopicId) { collected ->
+                        groups.add(
+                            (if (topic.isGeneral) null else topic.name) to
+                                collected.messages.filterNot { isServiceMessage(it) }
+                        )
+                        if (!collected.complete) {
+                            complete = false
+                            if (firstError == null) firstError = collected.error
+                        }
+                        nextTopic()
+                    }
+                }
+            }
+            nextTopic()
+        }
+    }
+
+    /** Copies every enumerated group, then deletes or keeps the channel. */
+    private fun copyChannelGroups(
+        source: ChannelMigrationSource,
+        chat: TdApi.Chat,
+        appCreated: Boolean,
+        destChatId: Long,
+        defaultTopicId: Int?,
+        groups: List<Pair<String?, List<TdApi.Message>>>,
+        enumerationComplete: Boolean,
+        enumerationError: String?,
+        copiedIdsByChat: MutableMap<Long, MutableSet<Long>>,
+        onStatus: (String) -> Unit,
+        callback: (note: String, failed: Boolean, stillPending: Boolean) -> Unit
+    ) {
+        val alreadyCopied = copiedIdsByChat.getOrPut(source.oldChatId) { mutableSetOf() }
+        val totalUserMessages = groups.sumOf { it.second.size }
+        val totalFiles = groups.sumOf { group ->
+            group.second.count { toStorageFile(it) != null }
+        }
+        var copiedFiles = 0
+        var copiedOther = 0
+        var previouslyCopied = 0
+        var unmigrated = 0
+        var firstCopyError: String? = enumerationError
+        val destinationCache = mutableMapOf<String, Int?>()
+
+        fun finishCopying() {
+            val allCopied = enumerationComplete && unmigrated == 0
+            val movedText = when {
+                totalUserMessages == 0 -> "it held no files or messages"
+                copiedOther == 0 && previouslyCopied == 0 ->
+                    "moved $copiedFiles file(s) into the group"
+                else -> "copied $copiedFiles file(s) and $copiedOther other " +
+                    "message(s) into the group" +
+                    if (previouslyCopied > 0) {
+                        " ($previouslyCopied already copied on an earlier run)"
+                    } else ""
+            }
+            when {
+                !allCopied -> callback(
+                    "Kept the ${source.label} \"${chat.title}\": " +
+                        (if (enumerationComplete) {
+                            "$unmigrated of $totalUserMessages message(s) " +
+                                "($totalFiles file(s) in total) could not " +
+                                "be copied"
+                        } else {
+                            "not all of its messages could be checked and " +
+                                "copied ($totalUserMessages message(s), " +
+                                "$totalFiles file(s) seen so far)"
+                        }) +
+                        (firstCopyError?.let { " ($it)" } ?: "") +
+                        ". They are still in the ${source.label} and nothing was " +
+                        "deleted from it. Tap Retry setup.",
+                    true, true
+                )
+                !appCreated -> callback(
+                    "Kept the ${source.label} \"${chat.title}\": $movedText, but " +
+                        "it was not proven to be created by " +
+                        "TeleCloud, so it and its originals were left " +
+                        "untouched. Delete it yourself in Telegram if " +
+                        "you do not need it.",
+                    false, true
+                )
+                else -> {
+                    // Proven app-created and everything copied: the
+                    // channel may now be removed. DeleteChat first;
+                    // if Telegram refuses, leaving is tried and the
+                    // exact outcome is reported either way.
+                    onStatus("Removing the empty ${source.label} \"${chat.title}\"")
+                    val delete = TdApi.DeleteChat().apply {
+                        chatId = source.oldChatId
+                    }
+                    send(delete) { _, deleteError ->
+                        if (deleteError == null) {
+                            copiedIdsByChat.remove(source.oldChatId)
+                            callback(
+                                "The ${source.label} \"${chat.title}\" was removed " +
+                                    "after migration: $movedText.",
+                                false, false
+                            )
+                        } else {
+                            val leave = TdApi.LeaveChat().apply {
+                                chatId = source.oldChatId
+                            }
+                            send(leave) { _, leaveError ->
+                                if (leaveError == null) {
+                                    copiedIdsByChat.remove(source.oldChatId)
+                                    callback(
+                                        "Left the ${source.label} \"${chat.title}\" " +
+                                            "after migration: $movedText. " +
+                                            "Telegram would not delete it " +
+                                            "(${friendlyError(deleteError)}), " +
+                                            "so it may still exist without you.",
+                                        false, false
+                                    )
+                                } else {
+                                    callback(
+                                        "Kept the ${source.label} \"${chat.title}\": " +
+                                            "$movedText, but Telegram would " +
+                                            "not delete it " +
+                                            "(${friendlyError(deleteError)}) " +
+                                            "or let you leave it " +
+                                            "(${friendlyError(leaveError)}). " +
+                                            "Your files are in the group; " +
+                                            "delete it yourself in " +
+                                            "Telegram if you do not need it.",
+                                        false, true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Destination topic for one source topic name, adopting or
+        // recreating folder/unknown topics in the new group.
+        fun resolveDestination(
+            topicName: String?,
+            done: (Int?) -> Unit
+        ) {
+            val defaultName = StorageRouting.defaultSectorFor(source.roomKey)
+            val legacyNames = StorageRouting.LEGACY_EXTRA_TOPICS[source.roomKey]
+                .orEmpty()
+            when {
+                topicName == null ||
+                    topicName.equals(defaultName, ignoreCase = true) ||
+                    legacyNames.any { it.equals(topicName, ignoreCase = true) } ->
+                    done(defaultTopicId)
+                else -> {
+                    val cacheKey = topicName.lowercase()
+                    if (cacheKey in destinationCache) {
+                        done(destinationCache[cacheKey])
+                        return
+                    }
+                    val folderMapping = folderMappings().firstOrNull { mapping ->
+                        mapping.folderName.equals(topicName, ignoreCase = true) &&
+                            (source.category == null ||
+                                mapping.category == source.category)
+                    }
+                    if (folderMapping != null &&
+                        folderMapping.roomChatId == destChatId
+                    ) {
+                        destinationCache[cacheKey] = folderMapping.topicId
+                        done(folderMapping.topicId)
+                        return
+                    }
+                    listTopics(destChatId, topicName) { listed ->
+                        val adopted = (listed as? StorageResult.Success)?.value
+                            ?.firstOrNull {
+                                !it.isGeneral &&
+                                    it.name.equals(topicName, ignoreCase = true) &&
+                                    it.forumTopicId != defaultTopicId
+                            }
+                        if (adopted != null) {
+                            destinationCache[cacheKey] = adopted.forumTopicId
+                            if (folderMapping != null) {
+                                persistFolderMapping(
+                                    folderMapping.copy(
+                                        roomChatId = destChatId,
+                                        topicId = adopted.forumTopicId
+                                    )
+                                )
+                            }
+                            done(adopted.forumTopicId)
+                        } else {
+                            createTopicInRoom(
+                                destChatId, topicName, source.category
+                            ) { created ->
+                                val topicId =
+                                    (created as? StorageResult.Success)?.value
+                                destinationCache[cacheKey] = topicId
+                                if (topicId != null && folderMapping != null) {
+                                    persistFolderMapping(
+                                        folderMapping.copy(
+                                            roomChatId = destChatId,
+                                            topicId = topicId
+                                        )
+                                    )
+                                }
+                                if (created is StorageResult.Failure &&
+                                    firstCopyError == null
+                                ) {
+                                    firstCopyError = created.message
+                                }
+                                done(topicId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var groupIndex = 0
+        lateinit var nextGroup: () -> Unit
+        nextGroup = {
+            if (groupIndex >= groups.size) {
+                finishCopying()
+            } else {
+                val (topicName, messages) = groups[groupIndex++]
+                val pending = messages.filter { it.id !in alreadyCopied }
+                previouslyCopied += messages.size - pending.size
+                if (pending.isEmpty()) {
+                    nextGroup()
+                } else {
+                    resolveDestination(topicName) { destTopicId ->
+                        if (destTopicId == null) {
+                            unmigrated += pending.size
+                            if (firstCopyError == null) {
+                                firstCopyError = "the matching topic in " +
+                                    "the \"${source.title}\" group is not ready"
+                            }
+                            nextGroup()
+                        } else {
+                            onStatus(
+                                "Moving ${pending.size} message(s) from the " +
+                                    "old \"${chat.title}\" channel into the group"
+                            )
+                            val fileIds = pending
+                                .filter { toStorageFile(it) != null }
+                                .map { it.id }.toSet()
+                            val chunks = pending.map { it.id }.sorted().chunked(100)
+                            var chunkIndex = 0
+                            lateinit var nextChunk: () -> Unit
+                            nextChunk = {
+                                if (chunkIndex >= chunks.size) {
+                                    nextGroup()
+                                } else {
+                                    val chunk = chunks[chunkIndex++]
+                                    copyMigrationChunk(
+                                        source.oldChatId, chunk,
+                                        destChatId, destTopicId
+                                    ) { copiedSourceIds, refused, copyError ->
+                                        copiedFiles += copiedSourceIds
+                                            .count { it in fileIds }
+                                        copiedOther += copiedSourceIds
+                                            .count { it !in fileIds }
+                                        unmigrated += refused
+                                        if (copyError != null &&
+                                            firstCopyError == null
+                                        ) {
+                                            firstCopyError = copyError
+                                        }
+                                        if (copiedSourceIds.isEmpty()) {
+                                            nextChunk()
+                                        } else if (appCreated) {
+                                            // Originals deleted only after
+                                            // Telegram confirmed the copy,
+                                            // and only in a proven
+                                            // app-created channel.
+                                            send(
+                                                TdApi.DeleteMessages(
+                                                    source.oldChatId,
+                                                    copiedSourceIds.toLongArray(),
+                                                    true
+                                                )
+                                            ) { _, deleteError ->
+                                                if (deleteError != null) {
+                                                    alreadyCopied.addAll(
+                                                        copiedSourceIds
+                                                    )
+                                                    saveCopiedMigrationIds(
+                                                        copiedIdsByChat
+                                                    )
+                                                }
+                                                nextChunk()
+                                            }
+                                        } else {
+                                            alreadyCopied.addAll(copiedSourceIds)
+                                            saveCopiedMigrationIds(copiedIdsByChat)
+                                            nextChunk()
+                                        }
+                                    }
+                                }
+                            }
+                            nextChunk()
+                        }
+                    }
+                }
+            }
+        }
+        nextGroup()
+    }
+
+
     private fun chatFolderObject(
         base: TdApi.ChatFolder?,
-        includedChatIds: LongArray
+        includedChatIds: LongArray,
+        pinnedChatIds: LongArray? = null
     ): TdApi.ChatFolder = TdApi.ChatFolder().apply {
         name = base?.name ?: TdApi.ChatFolderName().apply {
             text = TdApi.FormattedText(CHAT_FOLDER_NAME, emptyArray())
@@ -1420,7 +3561,7 @@ class TelegramStorage(
         icon = base?.icon
         colorId = base?.colorId ?: -1
         isShareable = base?.isShareable ?: false
-        pinnedChatIds = base?.pinnedChatIds ?: longArrayOf()
+        this.pinnedChatIds = pinnedChatIds ?: base?.pinnedChatIds ?: longArrayOf()
         this.includedChatIds = includedChatIds
         excludedChatIds = base?.excludedChatIds ?: longArrayOf()
         excludeMuted = base?.excludeMuted ?: false
@@ -1435,40 +3576,69 @@ class TelegramStorage(
 
     /**
      * Ensures the "TeleCloud" chat folder tab exists and includes every
-     * room. An existing tab is edited (union of included chats, so chats
-     * the user added themselves are kept); a missing one is created.
+     * group. This step always runs at the end of setup (and on its own
+     * via [retryChatFolderTab]); an earlier step failing never skips
+     * it. An existing tab is edited: the 6 group ids are unioned in,
+     * old channel ids in [removeChatIds] are taken out, and chats the
+     * user added themselves are kept. A missing tab is created with
+     * CreateChatFolder. With fewer than 6 groups ready the tab is
+     * still created/updated with the groups that exist, but success is
+     * not claimed: the warning says exactly how many of 6 are in.
+     *
+     * Success is reported only after GetChatFolder confirms all 6
+     * group ids are included (or pinned) and no removed old channel
+     * id remains. Any Telegram refusal, including the chat folder
+     * limit, is a Failure carrying Telegram's exact error and what to
+     * do; the caller persists it as the tab warning.
      */
     private fun ensureChatFolderTab(
         layout: StorageLayout,
+        removeChatIds: Set<Long>,
         callback: (StorageResult<StorageLayout>) -> Unit
     ) {
-        val roomIds = (layout.roomChatIds.values + layout.allBackupChatId)
-            .filter { it != 0L }.distinct()
+        val roomIds = layout.allRoomChatIds.filter { it != 0L }.distinct()
+        val staleIds = removeChatIds - roomIds.toSet()
 
-        // The exact message for the chat-folder limit: say what is
-        // wrong, what the user must remove, and to tap Retry. The tab
-        // is never claimed to exist when this is shown.
+        if (roomIds.isEmpty()) {
+            callback(
+                StorageResult.Failure(
+                    "The \"$CHAT_FOLDER_NAME\" tab was not created because " +
+                        "no TeleCloud groups exist yet. Fix the group setup " +
+                        "error above, then tap Retry setup.",
+                    layout
+                )
+            )
+            return
+        }
+
+        // Exact Telegram error plus what to do. The folder limit is
+        // named plainly only when Telegram's error actually says so;
+        // other errors are shown as-is, never dressed up as the limit.
         fun tabFailure(action: String, error: String?): String {
             val raw = error ?: "unknown Telegram error"
-            val limitHit = raw.contains("limit", ignoreCase = true) ||
-                raw.contains("too many", ignoreCase = true) ||
-                raw.contains("CHAT_FOLDER", ignoreCase = true) ||
-                raw.contains("folder", ignoreCase = true)
+            val limitHit = raw.contains("CHAT_FOLDER_LIMIT", ignoreCase = true) ||
+                raw.contains("CHAT_FILTERS_TOO_MUCH", ignoreCase = true) ||
+                raw.contains("FILTERS_TOO_MUCH", ignoreCase = true) ||
+                raw.contains("too many chat folders", ignoreCase = true) ||
+                raw.contains("too many folders", ignoreCase = true) ||
+                (raw.contains("limit", ignoreCase = true) &&
+                    raw.contains("folder", ignoreCase = true))
             return if (limitHit) {
                 "The \"$CHAT_FOLDER_NAME\" tab was not created because " +
                     "Telegram's chat folder limit is full. Remove another " +
-                    "chat folder in Telegram, then tap Retry setup. Your " +
-                    "6 groups and their default topics still work without " +
-                    "the tab. (Telegram said: $raw)"
+                    "chat folder in Telegram (Settings, Chat Folders), " +
+                    "then tap Retry. Your groups and their default topics " +
+                    "still work without the tab. (Telegram said: $raw)"
             } else {
-                "The \"$CHAT_FOLDER_NAME\" tab could not be $action: $raw. " +
-                    "Tap Retry setup to try again. Your 6 groups and their " +
-                    "default topics still work without the tab."
+                "The \"$CHAT_FOLDER_NAME\" tab could not be $action. " +
+                    "Telegram said: $raw. Tap Retry to try the tab again. " +
+                    "Your groups and their default topics still work " +
+                    "without the tab."
             }
         }
 
         // Only claim the tab once Telegram confirms all 6 groups are
-        // really included in it.
+        // really included in it and no old channel id remains.
         fun verifyTab(folderId: Int) {
             val get = TdApi.GetChatFolder().apply { chatFolderId = folderId }
             send(get) { result, error ->
@@ -1476,16 +3646,40 @@ class TelegramStorage(
                 val included = folder?.let {
                     it.includedChatIds.toList() + it.pinnedChatIds.toList()
                 }.orEmpty()
-                if (folder != null && included.containsAll(roomIds)) {
-                    callback(StorageResult.Success(layout.copy(chatFolderId = folderId)))
-                } else {
-                    callback(
+                val missing = roomIds.filter { it !in included }
+                val stalePresent = staleIds.filter { it in included }
+                when {
+                    folder != null && missing.isEmpty() &&
+                        stalePresent.isEmpty() && roomIds.size == 6 ->
+                        callback(
+                            StorageResult.Success(
+                                layout.copy(chatFolderId = folderId)
+                            )
+                        )
+                    folder != null && missing.isEmpty() &&
+                        stalePresent.isEmpty() -> callback(
+                        StorageResult.Failure(
+                            "The \"$CHAT_FOLDER_NAME\" tab was created with " +
+                                "${roomIds.size} of 6 groups. The remaining " +
+                                "group(s) are not set up yet; fix the group " +
+                                "error above, then tap Retry setup and the " +
+                                "tab will be updated to all 6 groups.",
+                            layout.copy(chatFolderId = folderId)
+                        )
+                    )
+                    else -> callback(
                         StorageResult.Failure(
                             "The \"$CHAT_FOLDER_NAME\" tab could not be " +
                                 "confirmed to contain all 6 groups" +
+                                (if (missing.isNotEmpty()) {
+                                    " (${missing.size} group(s) missing from it)"
+                                } else "") +
+                                (if (stalePresent.isNotEmpty()) {
+                                    " (an old channel is still in it)"
+                                } else "") +
                                 (error?.let { ": $it" } ?: ".") +
-                                " Tap Retry setup. The groups still work " +
-                                "from your chat list.",
+                                " Tap Retry to try the tab again. The " +
+                                "groups still work from your chat list.",
                             layout.copy(chatFolderId = folderId)
                         )
                     )
@@ -1517,11 +3711,14 @@ class TelegramStorage(
                     // Persisted/adopted id no longer exists: create fresh.
                     createTab()
                 } else {
-                    val included = (existing.includedChatIds.toList() + roomIds)
+                    val included = (existing.includedChatIds.toList()
+                        .filter { it !in staleIds } + roomIds)
                         .distinct().toLongArray()
+                    val pinned = existing.pinnedChatIds.toList()
+                        .filter { it !in staleIds }.distinct().toLongArray()
                     val edit = TdApi.EditChatFolder().apply {
                         chatFolderId = folderId
-                        folder = chatFolderObject(existing, included)
+                        folder = chatFolderObject(existing, included, pinned)
                     }
                     send(edit) { editResult, editError ->
                         val info = editResult as? TdApi.ChatFolderInfo
@@ -1553,6 +3750,8 @@ class TelegramStorage(
         }
     }
 
+
+
     // ---------- folder topics ----------
 
     /** Stored creation context of a folder, if the folder record exists. */
@@ -1572,7 +3771,38 @@ class TelegramStorage(
      * category is passed later. A deleted topic is recreated in the
      * same group.
      */
+    // One in-flight topic creation per folder: creating a folder and
+    // immediately opening it (or setup backfilling while the user
+    // uploads) must join the same run, never race to create two
+    // topics with the same name.
+    private val folderTopicLock = Any()
+    private val folderTopicWaiters =
+        mutableMapOf<String, MutableList<(StorageResult<FolderTopicMapping>) -> Unit>>()
+
     fun ensureFolderTopic(
+        folderKey: String,
+        folderName: String,
+        category: StorageCategory? = null,
+        callback: (StorageResult<FolderTopicMapping>) -> Unit
+    ) {
+        synchronized(folderTopicLock) {
+            val waiters = folderTopicWaiters[folderKey]
+            if (waiters != null) {
+                waiters.add(callback)
+                return
+            }
+            folderTopicWaiters[folderKey] = mutableListOf()
+        }
+        ensureFolderTopicInternal(folderKey, folderName, category) { result ->
+            val waiters = synchronized(folderTopicLock) {
+                folderTopicWaiters.remove(folderKey).orEmpty()
+            }
+            callback(result)
+            waiters.forEach { it(result) }
+        }
+    }
+
+    private fun ensureFolderTopicInternal(
         folderKey: String,
         folderName: String,
         category: StorageCategory? = null,
@@ -1608,7 +3838,7 @@ class TelegramStorage(
                     is StorageResult.Failure -> ensured.partial
                 })?.roomChatIds?.get(resolved) ?: 0L
                 if (readyRoom != 0L) {
-                    ensureFolderTopic(folderKey, folderName, resolved, callback)
+                    ensureFolderTopicInternal(folderKey, folderName, resolved, callback)
                 } else {
                     val reason = (ensured as? StorageResult.Failure)?.message
                         ?: "TeleCloud storage is not set up yet."
@@ -1620,7 +3850,11 @@ class TelegramStorage(
         if (existing != null && existing.roomChatId == roomChatId) {
             verifyTopic(existing) { stillThere ->
                 if (stillThere) {
-                    val renamed = existing.copy(folderName = name)
+                    val renamed = existing.copy(
+                        folderName = name,
+                        accountId = manager.currentUserIdOrZero
+                            .takeIf { it != 0L } ?: existing.accountId
+                    )
                     persistFolderMapping(renamed)
                     post(callback, StorageResult.Success(renamed))
                 } else {
@@ -1633,20 +3867,79 @@ class TelegramStorage(
     }
 
     private fun verifyTopic(mapping: FolderTopicMapping, callback: (Boolean) -> Unit) {
-        val get = TdApi.GetForumTopics().apply {
-            chatId = mapping.roomChatId
-            query = mapping.folderName
-            offsetDate = 0
-            offsetMessageId = 0L
-            offsetForumTopicId = 0
-            limit = 100
+        // List by id, not by name: a topic renamed in Telegram must
+        // still verify, or setup would create a duplicate topic and
+        // the folder would open on the new empty one. With 100 or
+        // more topics the mapped one may simply be past the page, so
+        // absence is not proof it is gone.
+        listTopics(mapping.roomChatId, "") { listed ->
+            when (listed) {
+                is StorageResult.Failure -> callback(true)
+                is StorageResult.Success -> callback(
+                    listed.value.any { it.forumTopicId == mapping.topicId } ||
+                        listed.value.size >= 100
+                )
+            }
         }
-        send(get) { result, _ ->
-            val topics = result as? TdApi.ForumTopics
-            // If the check itself fails we cannot prove the topic is gone;
-            // keep the mapping and let the next upload surface any error.
-            if (topics == null) callback(true)
-            else callback(topics.topics.any { it.info.forumTopicId == mapping.topicId })
+    }
+
+    /**
+     * Syncs a folder rename to its Telegram topic. Colour note:
+     * TDLib EditForumTopic can change a topic name and its custom
+     * emoji icon, but it has no colour field, and CreateForumTopic
+     * is the only place an icon colour can be set. So a folder
+     * colour change is stored on the folder and shown on every
+     * TeleCloud screen immediately, while the Telegram topic keeps
+     * the nearest allowed colour it was created with. That limit is
+     * reported in the success message instead of being faked.
+     */
+    fun updateFolderTopicAppearance(
+        folderKey: String,
+        folderName: String,
+        callback: (StorageResult<String>) -> Unit
+    ) {
+        val mapping = folderMapping(folderKey)
+        if (mapping == null) {
+            post(
+                callback,
+                StorageResult.Success(
+                    "Colour saved. The topic will be created with this " +
+                        "colour when the folder gets its Telegram topic."
+                )
+            )
+            return
+        }
+        val name = folderName.trim().take(128)
+        if (name.isNotBlank() && name != mapping.folderName) {
+            persistFolderMapping(mapping.copy(folderName = name))
+        }
+        val edit = TdApi.EditForumTopic().apply {
+            chatId = mapping.roomChatId
+            forumTopicId = mapping.topicId
+            this.name = name
+            editIconCustomEmoji = false
+            iconCustomEmojiId = 0L
+        }
+        send(edit) { _, error ->
+            if (error != null) {
+                post(
+                    callback,
+                    StorageResult.Failure(
+                        "Colour saved in TeleCloud, but Telegram did not " +
+                            "rename the topic: ${friendlyError(error)}"
+                    )
+                )
+            } else {
+                post(
+                    callback,
+                    StorageResult.Success(
+                        "Folder saved. Telegram does not allow changing " +
+                            "a topic icon colour after creation, so the " +
+                            "topic keeps its creation colour in Telegram " +
+                            "and shows the new colour in TeleCloud."
+                    )
+                )
+            }
         }
     }
 
@@ -1659,44 +3952,78 @@ class TelegramStorage(
     ) {
         // Adopt an existing exact-name topic in this group first (mapping
         // lost, or a previous create succeeded before the app died), so a
-        // folder never gets duplicate topics on retry. Never adopt the
-        // group's default topic or a legacy extra topic: a folder named
-        // like one of those gets its own separate topic.
+        // folder never gets duplicate topics on retry. When duplicates
+        // already exist, the one holding files is kept and the others
+        // are merged into it. Never adopt the group's default topic or
+        // a legacy extra topic: a folder named like one of those gets
+        // its own separate topic. If the topic list cannot be read,
+        // nothing is created blind.
         val currentLayout = layout()
         val reservedIds = mutableSetOf<Int>()
         currentLayout.defaultTopicId(category.name)?.let { reservedIds.add(it) }
         StorageRouting.LEGACY_EXTRA_TOPICS[category.name].orEmpty().forEach { extra ->
             currentLayout.sectorTopicId(category.name, extra)?.let { reservedIds.add(it) }
         }
-        listTopics(roomChatId, name) { listed ->
-            val adopted = (listed as? StorageResult.Success)?.value
-                ?.firstOrNull {
-                    !it.isGeneral && it.name.equals(name, ignoreCase = true) &&
-                        it.forumTopicId !in reservedIds
-                }
-            if (adopted != null) {
-                val mapping = FolderTopicMapping(
-                    folderKey, name, category, roomChatId, adopted.forumTopicId
+        val accountId = manager.currentUserIdOrZero
+            .takeIf { it != 0L } ?: currentLayout.accountId
+        listForumTopics(roomChatId, name) { listed ->
+            when (listed) {
+                is StorageResult.Failure -> post(
+                    callback,
+                    StorageResult.Failure(
+                        "Could not check existing topics in " +
+                            "${category.roomTitle} before creating the " +
+                            "\"$name\" topic: ${listed.message}. Nothing " +
+                            "was created, so no duplicate topic can appear."
+                    )
                 )
-                persistFolderMapping(mapping)
-                post(callback, StorageResult.Success(mapping))
-                return@listTopics
-            }
-            createTopicInRoom(roomChatId, name, category) { created ->
-                when (created) {
-                    is StorageResult.Success -> {
+                is StorageResult.Success -> {
+                    val matches = listed.value.filter {
+                        !it.info.isGeneral &&
+                            it.info.name.equals(name, ignoreCase = true) &&
+                            it.info.forumTopicId !in reservedIds
+                    }
+                    val adopted = chooseTopic(matches)
+                    if (adopted != null) {
                         val mapping = FolderTopicMapping(
-                            folderKey, name, category, roomChatId, created.value
+                            folderKey, name, category, roomChatId,
+                            adopted.info.forumTopicId, accountId
                         )
                         persistFolderMapping(mapping)
-                        post(callback, StorageResult.Success(mapping))
+                        val duplicates = matches
+                            .filter {
+                                it.info.forumTopicId != adopted.info.forumTopicId
+                            }
+                            .map { it.info }
+                        migrateDuplicateTopics(
+                            roomChatId, adopted.info.forumTopicId, duplicates
+                        ) {
+                            post(callback, StorageResult.Success(mapping))
+                        }
+                    } else {
+                        createTopicInRoom(
+                            roomChatId, name, category,
+                            storedFolder(folderKey)?.colorArgb
+                        ) { created ->
+                            when (created) {
+                                is StorageResult.Success -> {
+                                    val mapping = FolderTopicMapping(
+                                        folderKey, name, category, roomChatId,
+                                        created.value, accountId
+                                    )
+                                    persistFolderMapping(mapping)
+                                    post(callback, StorageResult.Success(mapping))
+                                }
+                                is StorageResult.Failure -> post(
+                                    callback,
+                                    StorageResult.Failure(
+                                        "Could not create folder topic " +
+                                            "\"$name\": ${created.message}"
+                                    )
+                                )
+                            }
+                        }
                     }
-                    is StorageResult.Failure -> post(
-                        callback,
-                        StorageResult.Failure(
-                            "Could not create folder topic \"$name\": ${created.message}"
-                        )
-                    )
                 }
             }
         }
@@ -2144,6 +4471,38 @@ class TelegramStorage(
 
     // ---------- listing files ----------
 
+    /**
+     * Message to cloud file, shared shape with the manager mapper
+     * plus the types it misses (video notes and stickers), so a
+     * folder holding only those does not open blank.
+     */
+    internal fun toStorageFile(message: TdApi.Message): TelegramCloudFile? {
+        manager.toCloudFile(message)?.let { return it }
+        val content = message.content
+        val file: TdApi.File
+        val name: String
+        val mime: String
+        when (content) {
+            is TdApi.MessageVideoNote -> {
+                file = content.videoNote.video
+                name = "Video note ${message.id}.mp4"
+                mime = "video/mp4"
+            }
+            is TdApi.MessageSticker -> {
+                file = content.sticker.sticker
+                name = "Sticker ${message.id}.webp"
+                mime = "image/webp"
+            }
+            else -> return null
+        }
+        val progress = if (file.local.isDownloadingCompleted) 100 else
+            (file.local.downloadedSize.toDouble() /
+                file.size.coerceAtLeast(1L) * 100).toInt().coerceIn(0, 99)
+        return TelegramCloudFile(
+            message.id, file.id, name, mime, file.size, file.local.path, progress
+        )
+    }
+
     /** Files in a category room (all topics), newest first. */
     fun listRoomFiles(
         category: StorageCategory,
@@ -2173,7 +4532,20 @@ class TelegramStorage(
         listChatFiles(chatId, null, fromMessageId, limit, callback)
     }
 
-    /** Files inside one folder topic, newest first. */
+    /**
+     * Files inside one folder topic, newest first.
+     *
+     * Entering a folder must show its real Telegram files, so a
+     * missing or stale mapping is repaired before listing instead of
+     * reporting an empty folder: with no mapping, the folder topic is
+     * adopted or created in its group (and, for a generic folder with
+     * no group yet, an existing same-name topic is searched in every
+     * TeleCloud group first); with a mapping whose topic no longer
+     * exists in that room, the topic is re-adopted by name across the
+     * groups and the listing retried once. An empty result therefore
+     * means Telegram really has no files there, and any failure
+     * carries Telegram's exact error for the Retry button.
+     */
     fun listFolderFiles(
         folderKey: String,
         fromMessageId: Long = 0L,
@@ -2182,22 +4554,213 @@ class TelegramStorage(
     ) {
         val mapping = folderMapping(folderKey)
         if (mapping == null) {
-            post(
-                callback,
-                StorageResult.Failure("This folder has no Telegram topic yet.")
-            )
+            if (fromMessageId != 0L) {
+                post(
+                    callback,
+                    StorageResult.Failure("This folder has no Telegram topic yet.")
+                )
+                return
+            }
+            val folder = storedFolder(folderKey)
+            if (folder == null) {
+                post(
+                    callback,
+                    StorageResult.Failure("This folder has no Telegram topic yet.")
+                )
+                return
+            }
+            findFolderTopicAcrossRooms(folder) { found ->
+                if (found != null) {
+                    listChatFiles(
+                        found.roomChatId, found.topicId, 0L, limit, callback
+                    )
+                } else {
+                    ensureFolderTopic(folderKey, folder.name) { ensured ->
+                        when (ensured) {
+                            is StorageResult.Success -> listChatFiles(
+                                ensured.value.roomChatId, ensured.value.topicId,
+                                0L, limit, callback
+                            )
+                            is StorageResult.Failure -> post(
+                                callback,
+                                StorageResult.Failure(ensured.message)
+                            )
+                        }
+                    }
+                }
+            }
             return
         }
-        listChatFiles(mapping.roomChatId, mapping.topicId, fromMessageId, limit, callback)
+        listChatFiles(
+            mapping.roomChatId, mapping.topicId, fromMessageId, limit
+        ) { result ->
+            val page = (result as? StorageResult.Success)?.value
+            if (fromMessageId != 0L || page == null || page.files.isNotEmpty() ||
+                page.canLoadMore
+            ) {
+                post(callback, result)
+                return@listChatFiles
+            }
+            // Truly empty page: prove the mapped topic still exists
+            // before calling the folder empty. A stale mapping (room
+            // replaced, topic deleted, duplicate topic kept instead)
+            // is repaired and the listing retried once.
+            verifyTopic(mapping) { stillThere ->
+                if (stillThere) {
+                    // The mapped topic exists but is empty. A
+                    // duplicate same-name topic may hold the files;
+                    // merge duplicates into the one with files and
+                    // retry once before calling the folder empty.
+                    val folder = storedFolder(folderKey)
+                    if (folder == null) {
+                        post(callback, result)
+                        return@verifyTopic
+                    }
+                    listForumTopics(mapping.roomChatId, folder.name) { listed ->
+                        val matches = (listed as? StorageResult.Success)?.value
+                            ?.filter {
+                                !it.info.isGeneral &&
+                                    it.info.name.equals(
+                                        folder.name, ignoreCase = true
+                                    )
+                            }.orEmpty()
+                        val winner = chooseTopic(matches)
+                        if (matches.size <= 1 || winner == null) {
+                            post(callback, result)
+                        } else {
+                            val repaired = mapping.copy(
+                                topicId = winner.info.forumTopicId
+                            )
+                            persistFolderMapping(repaired)
+                            migrateDuplicateTopics(
+                                mapping.roomChatId,
+                                winner.info.forumTopicId,
+                                matches.filter {
+                                    it.info.forumTopicId !=
+                                        winner.info.forumTopicId
+                                }.map { it.info }
+                            ) {
+                                listChatFiles(
+                                    repaired.roomChatId, repaired.topicId,
+                                    0L, limit, callback
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val folder = storedFolder(folderKey)
+                    if (folder == null) {
+                        post(callback, result)
+                    } else {
+                        forgetFolder(folderKey)
+                        findFolderTopicAcrossRooms(folder) { found ->
+                            if (found != null) {
+                                listChatFiles(
+                                    found.roomChatId, found.topicId,
+                                    0L, limit, callback
+                                )
+                            } else {
+                                ensureFolderTopic(
+                                    folderKey, folder.name, mapping.category
+                                ) { ensured ->
+                                    when (ensured) {
+                                        is StorageResult.Success -> listChatFiles(
+                                            ensured.value.roomChatId,
+                                            ensured.value.topicId,
+                                            0L, limit, callback
+                                        )
+                                        is StorageResult.Failure -> post(
+                                            callback,
+                                            StorageResult.Failure(ensured.message)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
-     * One page of files. Whole-room listing uses GetChatHistory (same as
-     * Saved Messages listing); a single topic uses SearchChatMessages
+     * Searches every TeleCloud group for an existing topic with this
+     * folder's exact name (mapping lost, generic folder, or the room
+     * was replaced). The topic holding files wins; the found mapping
+     * is persisted under this account. Callback null means no group
+     * has such a topic, so the caller may create one in the folder's
+     * own group. Default topics are never adopted as a folder topic.
+     */
+    private fun findFolderTopicAcrossRooms(
+        folder: TeleCloudFolder,
+        callback: (FolderTopicMapping?) -> Unit
+    ) {
+        val current = layout()
+        val rooms = StorageCategory.entries.mapNotNull { category ->
+            (current.roomChatIds[category] ?: 0L)
+                .takeIf { it != 0L }?.let { category to it }
+        }
+        if (rooms.isEmpty()) {
+            callback(null)
+            return
+        }
+        val found = mutableListOf<Triple<StorageCategory, Long, TdApi.ForumTopic>>()
+        var index = 0
+        lateinit var nextRoom: () -> Unit
+        nextRoom = {
+            if (index >= rooms.size) {
+                val best = found.maxWithOrNull(
+                    compareBy<Triple<StorageCategory, Long, TdApi.ForumTopic>> {
+                        if (it.third.lastMessage != null &&
+                            toStorageFile(it.third.lastMessage) != null
+                        ) 1 else 0
+                    }.thenBy { it.third.lastMessage?.date ?: 0 }
+                )
+                if (best == null) {
+                    callback(null)
+                } else {
+                    val mapping = FolderTopicMapping(
+                        folder.id, folder.name, best.first, best.second,
+                        best.third.info.forumTopicId,
+                        manager.currentUserIdOrZero
+                            .takeIf { it != 0L } ?: current.accountId
+                    )
+                    persistFolderMapping(mapping)
+                    callback(mapping)
+                }
+            } else {
+                val (category, chatId) = rooms[index++]
+                val defaultTopicId = current.defaultTopicId(category.name)
+                listForumTopics(chatId, folder.name) { listed ->
+                    (listed as? StorageResult.Success)?.value
+                        ?.filter {
+                            !it.info.isGeneral &&
+                                it.info.name.equals(folder.name, ignoreCase = true) &&
+                                it.info.forumTopicId != defaultTopicId
+                        }
+                        ?.forEach { found.add(Triple(category, chatId, it)) }
+                    nextRoom()
+                }
+            }
+        }
+        nextRoom()
+    }
+
+    /**
+     * One page of files. Whole-room listing uses GetChatHistory (same
+     * as Saved Messages listing) with onlyLocal = false, so Telegram
+     * fetches real history from the server instead of only what is
+     * cached on this device; a single topic uses SearchChatMessages
      * with a MessageTopicForum filter, because GetChatHistory has no
-     * topic parameter. Non-file messages are skipped, so a page can
-     * contain fewer files than [limit] while more history exists -
-     * [StorageFilePage.canLoadMore] reflects the raw history, honestly.
+     * topic parameter.
+     *
+     * Non-file messages (topic created, pinned, text) are skipped by
+     * paging further automatically until [limit] files are collected
+     * or history really ends, so a folder whose newest page holds no
+     * files never opens blank while older files exist. Paging follows
+     * SearchChatMessages nextFromMessageId for topics and the oldest
+     * message id for whole chats, with duplicates removed.
+     * [StorageFilePage.canLoadMore] reflects the raw history honestly.
      */
     fun listChatFiles(
         chatId: Long,
@@ -2207,71 +4770,156 @@ class TelegramStorage(
         callback: (StorageResult<StorageFilePage>) -> Unit
     ) {
         val pageLimit = limit.coerceIn(1, 100)
-        if (topicId == null) {
-            send(TdApi.GetChatHistory(chatId, fromMessageId, 0, pageLimit, false)) { result, error ->
-                val messages = result as? TdApi.Messages
-                if (messages == null) {
-                    post(
-                        callback,
-                        StorageResult.Failure(
-                            "Could not load files: " + (error ?: "unknown Telegram error")
-                        )
+        val collected = linkedMapOf<Long, TelegramCloudFile>()
+        var scannedMessages = 0
+        var pagesScanned = 0
+        var nextFrom = fromMessageId
+        var canLoadMore = false
+
+        fun finish() {
+            val sorted = collected.values.sortedByDescending { it.messageId }
+            val page = sorted.take(pageLimit)
+            // Files past the page size stay reachable: the next page
+            // starts at the oldest kept file (inclusive in both
+            // history APIs, and callers de-duplicate by message id).
+            val trimmed = sorted.size > page.size
+            post(
+                callback,
+                StorageResult.Success(
+                    StorageFilePage(
+                        files = page,
+                        nextFromMessageId = when {
+                            trimmed -> page.lastOrNull()?.messageId ?: 0L
+                            canLoadMore -> nextFrom
+                            else -> 0L
+                        },
+                        canLoadMore = canLoadMore || trimmed
                     )
-                } else {
-                    val raw = messages.messages.toList()
-                    val oldest = raw.minOfOrNull { it.id } ?: 0L
-                    val canLoadMore = raw.size >= pageLimit && oldest > 0L
-                    post(
-                        callback,
-                        StorageResult.Success(
-                            StorageFilePage(
-                                files = raw.mapNotNull { manager.toCloudFile(it) }
-                                    .sortedByDescending { it.messageId },
-                                nextFromMessageId = if (canLoadMore) oldest else 0L,
-                                canLoadMore = canLoadMore
+                )
+            )
+        }
+
+        lateinit var nextPage: () -> Unit
+        nextPage = {
+            if (topicId == null) {
+                send(
+                    TdApi.GetChatHistory(chatId, nextFrom, 0, 100, false)
+                ) { result, error ->
+                    val messages = result as? TdApi.Messages
+                    if (messages == null) {
+                        if (collected.isEmpty()) {
+                            post(
+                                callback,
+                                StorageResult.Failure(
+                                    "Could not load files: " +
+                                        friendlyError(
+                                            error ?: "unknown Telegram error"
+                                        )
+                                )
                             )
-                        )
-                    )
+                        } else {
+                            finish()
+                        }
+                    } else {
+                        val raw = messages.messages.toList()
+                        pagesScanned++
+                        scannedMessages += raw.size
+                        raw.forEach { message ->
+                            toStorageFile(message)?.let {
+                                collected[it.messageId] = it
+                            }
+                        }
+                        val oldest = raw.minOfOrNull { it.id } ?: 0L
+                        // GetChatHistory includes the from-message, so
+                        // a page holding only that message is the end.
+                        val advanced = oldest != 0L && oldest != nextFrom
+                        canLoadMore = raw.size >= 100 && advanced
+                        if (advanced) nextFrom = oldest
+                        if (collected.size >= pageLimit || !canLoadMore ||
+                            pagesScanned >= 20 || scannedMessages >= 2000
+                        ) {
+                            finish()
+                        } else {
+                            nextPage()
+                        }
+                    }
                 }
-            }
-        } else {
-            val search = TdApi.SearchChatMessages().apply {
-                this.chatId = chatId
-                this.topicId = TdApi.MessageTopicForum().apply { forumTopicId = topicId }
-                query = ""
-                senderId = null
-                this.fromMessageId = fromMessageId
-                offset = 0
-                this.limit = pageLimit
-                filter = null
-            }
-            send(search) { result, error ->
-                val found = result as? TdApi.FoundChatMessages
-                if (found == null) {
-                    post(
-                        callback,
-                        StorageResult.Failure(
-                            "Could not load folder files: " +
-                                (error ?: "unknown Telegram error")
-                        )
-                    )
-                } else {
-                    val raw = found.messages.toList()
-                    val next = found.nextFromMessageId
-                    post(
-                        callback,
-                        StorageResult.Success(
-                            StorageFilePage(
-                                files = raw.mapNotNull { manager.toCloudFile(it) }
-                                    .sortedByDescending { it.messageId },
-                                nextFromMessageId = next,
-                                canLoadMore = next != 0L && raw.isNotEmpty()
+            } else {
+                val search = TdApi.SearchChatMessages().apply {
+                    this.chatId = chatId
+                    this.topicId = TdApi.MessageTopicForum().apply {
+                        forumTopicId = topicId
+                    }
+                    query = ""
+                    senderId = null
+                    this.fromMessageId = nextFrom
+                    offset = 0
+                    this.limit = 100
+                    filter = null
+                }
+                send(search) { result, error ->
+                    val found = result as? TdApi.FoundChatMessages
+                    if (found == null) {
+                        if (collected.isEmpty()) {
+                            post(
+                                callback,
+                                StorageResult.Failure(
+                                    "Could not load folder files: " +
+                                        friendlyError(
+                                            error ?: "unknown Telegram error"
+                                        )
+                                )
                             )
-                        )
-                    )
+                        } else {
+                            finish()
+                        }
+                    } else {
+                        val raw = found.messages.toList()
+                        pagesScanned++
+                        scannedMessages += raw.size
+                        raw.forEach { message ->
+                            toStorageFile(message)?.let {
+                                collected[it.messageId] = it
+                            }
+                        }
+                        val next = found.nextFromMessageId
+                        canLoadMore = next != 0L && raw.isNotEmpty() &&
+                            next != nextFrom
+                        if (canLoadMore) nextFrom = next
+                        if (collected.size >= pageLimit || !canLoadMore ||
+                            pagesScanned >= 20 || scannedMessages >= 2000
+                        ) {
+                            finish()
+                        } else {
+                            nextPage()
+                        }
+                    }
                 }
             }
         }
+        nextPage()
+    }
+
+    /** Uploads into one exact chat/topic (group or linked chat detail). */
+    fun uploadToChatTopic(
+        chatId: Long,
+        topicId: Int?,
+        items: List<UploadItem>,
+        deleteSourcesAfterUpload: Boolean = false,
+        onProgress: (UploadProgress) -> Unit = {},
+        onComplete: (uploaded: List<UploadedFile>, failed: List<Pair<String, String>>) -> Unit
+    ) {
+        uploadQueue(
+            items = items,
+            targetFor = {
+                if (chatId == 0L) null else Triple(chatId, topicId, null)
+            },
+            missingTargetMessage = "That Telegram chat is not available.",
+            deleteSourcesAfterUpload = deleteSourcesAfterUpload,
+            waitForUploadComplete = true,
+            onProgress = onProgress,
+            onComplete = onComplete
+        )
     }
 
     /** Deletes messages from a storage chat (revoke for everyone: own chats). */
