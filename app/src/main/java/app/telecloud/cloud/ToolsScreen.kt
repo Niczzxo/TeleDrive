@@ -204,7 +204,15 @@ fun ToolsScreen(
     rootUri: Uri?,
     onChooseFolder: () -> Unit,
     telegramConnected: Boolean = false,
-    onConnectTelegram: () -> Unit = {}
+    onConnectTelegram: () -> Unit = {},
+    // UI file destinations outside Tools: storage legend/by-type
+    // rows open Gallery/Music/Files, largest folders and Downloads
+    // open that device folder in Files. Wired in MainActivity.
+    onOpenGallery: () -> Unit = {},
+    onOpenMusic: () -> Unit = {},
+    onOpenFiles: () -> Unit = {},
+    onOpenDeviceFolder: (String) -> Unit = {},
+    onOpenDownloads: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -216,6 +224,7 @@ fun ToolsScreen(
     var status by remember { mutableStateOf<String?>(null) }
     var downloadsUri by remember { mutableStateOf<Uri?>(null) }
     var trashRefresh by remember { mutableIntStateOf(0) }
+    var appsCount by remember { mutableStateOf<Int?>(null) }
     var progressFraction by remember { mutableStateOf<Float?>(null) }
     val settingsPrefs = remember { context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE) }
     var includeHiddenStorage by remember { mutableStateOf(settingsPrefs.getBoolean("include_hidden_storage", false)) }
@@ -340,7 +349,7 @@ fun ToolsScreen(
                                         usedNames.add(name)
                                     }
                                     withContext(Dispatchers.Main) {
-                                        busyLabel = "Compressing ${index + 1} of ${uris.size} files…"
+                                        busyLabel = "Compressing ${uris.size} files… ${(index * 100 / maxOf(1, uris.size))}%"
                                         progressFraction = if (uris.isEmpty()) 1f
                                         else index.toFloat() / uris.size.toFloat()
                                     }
@@ -354,8 +363,8 @@ fun ToolsScreen(
                         uris.size
                     }
                     progressFraction = 1f
-                    status = "Saved archive with $count files."
-                    Toast.makeText(context, "Saved archive to the location you chose", Toast.LENGTH_LONG).show()
+                    status = "Archive saved with $count files."
+                    Toast.makeText(context, "Archive saved", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     status = "Compression failed: ${e.message ?: "unknown error"}"
                 } finally {
@@ -400,7 +409,18 @@ fun ToolsScreen(
 
     fun openTool(action: String) {
         status = null
-        page = action
+        // Refresh toggle states changed in Settings since last visit.
+        confirmBeforeDeleting = settingsPrefs.getBoolean("confirm_before_deleting", true)
+        useRecycleBin = settingsPrefs.getBoolean("use_recycle_bin", true)
+        showHiddenInBrowser = settingsPrefs.getBoolean("show_hidden_browser", false)
+        // Compress and Extract have no sub-screen in the UI file: the
+        // picker opens from Tools and progress shows on Tools. Downloads
+        // opens its page only once a folder is granted.
+        page = when (action) {
+            "Compress", "Extract" -> null
+            "Downloads" -> null
+            else -> action
+        }
         when (action) {
             "Large files" -> runScan("Scanning for large files…") {
                 entries = withContext(Dispatchers.IO) {
@@ -440,7 +460,7 @@ fun ToolsScreen(
                     scanRoot(context, rootUri, includeHiddenStorage).sortedByDescending { it.size }
                 }
             }
-            "Downloads" -> if (downloadsUri == null) downloadsPicker.launch(null)
+            "Downloads" -> onOpenDownloads()
             "Compress" -> compressPicker.launch(arrayOf("*/*"))
             "Extract" -> extractPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
             else -> Unit
@@ -569,7 +589,7 @@ fun ToolsScreen(
                 ToolsSectionLabel("Files")
                 ToolCard(fileRows, ::openTool)
                 if (status != null) {
-                    Text(status!!, color = TcGreen, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                    Text(status!!, color = if (status!!.contains("fail", true) || status!!.contains("could not", true)) TcRed else TcGreen, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
                 }
             }
         } else {
@@ -580,20 +600,47 @@ fun ToolsScreen(
                 ) {
                     BlackCircleButton(Icons.Default.ArrowBack, "Back", { page = null; status = null })
                     Spacer(Modifier.width(14.dp))
-                    if (currentPage == "Storage analyzer") {
-                        Column(Modifier.weight(1f)) {
-                            HandHeading("Storage", size = 27)
-                            Text(
-                                "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free of ${tcFormatSize(storage.total)}",
-                                color = TcMutedNow, fontSize = 13.5.sp
-                            )
+                    Column(Modifier.weight(1f)) {
+                        HandHeading(
+                            if (currentPage == "Storage analyzer") "Storage" else currentPage,
+                            size = 27
+                        )
+                        val subtitle = when (currentPage) {
+                            "Storage analyzer" ->
+                                "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free of ${tcFormatSize(storage.total)}"
+                            "Large files" -> when {
+                                busy -> "Scanning…"
+                                entries.isEmpty() -> "All clear"
+                                else -> "${entries.size} files · ${tcFormatSize(entries.sumOf { it.size })} total"
+                            }
+                            "Duplicates" -> when {
+                                busy -> "Comparing files…"
+                                duplicateGroups.isEmpty() -> "No duplicates left · all clean"
+                                else -> {
+                                    val copies = duplicateGroups.sumOf { it.size }
+                                    val reclaim = duplicateGroups.sumOf { it.first().size * (it.size - 1) }
+                                    "$copies copies · ${tcFormatSize(reclaim)} reclaimable"
+                                }
+                            }
+                            "Recycle bin" -> "Kept for 30 days"
+                            "Hidden files" -> if (busy) "Scanning…"
+                                else "${entries.size} items · ${tcFormatSize(entries.sumOf { it.size })}"
+                            "Apps" -> appsCount?.let { "$it installed apps" } ?: "Loading…"
+                            else -> null
                         }
-                    } else {
-                        HandHeading(currentPage, Modifier.weight(1f), size = 27)
+                        if (subtitle != null) {
+                            Text(subtitle, color = TcMutedNow, fontSize = 13.5.sp)
+                        }
                     }
-                    if (currentPage in listOf("Large files", "Duplicates", "Hidden files", "Storage analyzer")) {
+                    if (currentPage in listOf("Large files", "Storage analyzer")) {
                         BlackCircleButton(Icons.Default.Refresh, "Rescan", {
                             openTool(currentPage)
+                            if (currentPage == "Large files") {
+                                Toast.makeText(
+                                    context, "Large files list is up to date",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                             if (currentPage == "Storage analyzer") {
                                 Toast.makeText(
                                     context,
@@ -605,7 +652,7 @@ fun ToolsScreen(
                         })
                     }
                 }
-                if (busy && currentPage !in listOf("Compress", "Extract")) {
+                if (busy) {
                     LoadingState(busyLabel.ifBlank { "Working…" })
                     progressFraction?.let { fraction ->
                         LinearProgressIndicator(
@@ -621,25 +668,30 @@ fun ToolsScreen(
                                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Visibility, null, tint = TcInkNow)
-                                    Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text("Show hidden files in browser", fontWeight = FontWeight.Medium)
-                                        Text("Files and folders starting with a dot", color = TcMutedNow, fontSize = 12.sp)
+                                        Text("Applies to the Files tab", color = TcMutedNow, fontSize = 12.sp)
                                     }
-                                    Switch(checked = showHiddenInBrowser, onCheckedChange = {
-                                        showHiddenInBrowser = it
-                                        settingsPrefs.edit().putBoolean("show_hidden_browser", it).apply()
-                                    })
+                                    Switch(
+                                        checked = showHiddenInBrowser,
+                                        onCheckedChange = {
+                                            showHiddenInBrowser = it
+                                            settingsPrefs.edit().putBoolean("show_hidden_browser", it).apply()
+                                        },
+                                        colors = SwitchDefaults.colors(
+                                            checkedTrackColor = TcSelectedNow,
+                                            checkedThumbColor = TcSelectedFgNow
+                                        )
+                                    )
                                 }
                             }
                         }
                         EntryList(
                             entries = entries, rootUri = rootUri, showFullPaths = showFullPaths,
-                            emptyTitle = if (currentPage == "Large files") "No large files" else "No hidden files",
+                            emptyTitle = if (currentPage == "Large files") "No large files left" else "No hidden files",
                             emptySubtitle = if (currentPage == "Large files")
-                                "No files over 50 MB were found in the selected folder."
-                            else "No dot-files were found in the selected folder.",
+                                "Everything over 50 MB has been cleaned up."
+                            else "Dot-files you delete land in the recycle bin.",
                             confirmBeforeDeleting = confirmBeforeDeleting,
                             useRecycleBin = useRecycleBin,
                             onChooseFolder = onChooseFolder,
@@ -690,103 +742,35 @@ fun ToolsScreen(
                     "Storage analyzer" -> StorageAnalyzerPage(
                         storage = storage, entries = entries, rootUri = rootUri,
                         onChooseFolder = onChooseFolder,
-                        onOpenTool = { openTool(it) }
-                    )
-                    "Settings" -> SettingsPage(
-                        includeHiddenStorage = includeHiddenStorage,
-                        onIncludeHiddenStorage = {
-                            includeHiddenStorage = it
-                            settingsPrefs.edit().putBoolean("include_hidden_storage", it).apply()
-                        },
-                        showFullPaths = showFullPaths,
-                        onShowFullPaths = {
-                            showFullPaths = it
-                            settingsPrefs.edit().putBoolean("show_full_paths", it).apply()
-                        },
-                        showHiddenInBrowser = showHiddenInBrowser,
-                        onShowHiddenInBrowser = {
-                            showHiddenInBrowser = it
-                            settingsPrefs.edit().putBoolean("show_hidden_browser", it).apply()
-                        },
-                        confirmBeforeDeleting = confirmBeforeDeleting,
-                        useRecycleBin = useRecycleBin,
-                        onUseRecycleBin = {
-                            useRecycleBin = it
-                            settingsPrefs.edit().putBoolean("use_recycle_bin", it).apply()
-                        },
-                        onConfirmBeforeDeleting = {
-                            confirmBeforeDeleting = it
-                            settingsPrefs.edit().putBoolean("confirm_before_deleting", it).apply()
-                        },
-                        telegramConnected = telegramConnected,
-                        onConnectTelegram = onConnectTelegram
+                        onOpenTool = { openTool(it) },
+                        onOpenGallery = onOpenGallery,
+                        onOpenMusic = onOpenMusic,
+                        onOpenFiles = onOpenFiles,
+                        onOpenDeviceFolder = onOpenDeviceFolder
                     )
                     "Downloads" -> DownloadsPage(
                         downloadsUri = downloadsUri,
                         onPick = { downloadsPicker.launch(downloadsUri) }
                     )
-                    "Compress" -> {
-                        if (busy) {
-                            WhiteCard(Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(18.dp)) {
-                                    Text(busyLabel.ifBlank { "Compressing…" }, fontWeight = FontWeight.SemiBold)
-                                    Spacer(Modifier.height(10.dp))
-                                    val fraction = progressFraction
-                                    if (fraction != null) {
-                                        LinearProgressIndicator(
-                                            progress = { fraction.coerceIn(0f, 1f) },
-                                            modifier = Modifier.fillMaxWidth(), color = TcInkNow
-                                        )
-                                    } else LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInkNow)
-                                }
-                            }
-                        } else {
-                            EmptyState(
-                                Icons.Default.Archive, "Compress files",
-                                "Pick files, then choose where the ZIP archive is saved."
-                            )
-                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Button(
-                                    onClick = { compressPicker.launch(arrayOf("*/*")) },
-                                    shape = CircleShape,
-                                    colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                                ) { Text("Choose files to compress", color = TcSelectedFgNow) }
-                            }
-                        }
-                    }
-                    "Extract" -> {
-                        if (busy) LoadingState(busyLabel.ifBlank { "Extracting…" })
-                        else {
-                            EmptyState(
-                                Icons.Default.Unarchive, "Extract an archive",
-                                "Choose a ZIP archive, then a destination folder. Unsafe paths inside archives are rejected."
-                            )
-                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Button(
-                                    onClick = {
-                                        extractPicker.launch(
-                                            arrayOf("application/zip", "application/x-zip-compressed", "*/*")
-                                        )
-                                    },
-                                    shape = CircleShape,
-                                    colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                                ) { Text("Choose ZIP archive", color = TcSelectedFgNow) }
-                            }
-                        }
-                    }
                     "Recycle bin" -> RecycleBinPage(
                         rootUri = rootUri, refresh = trashRefresh,
                         recycleBin = recycleBin,
                         confirmBeforeDeleting = confirmBeforeDeleting
                     ) { trashRefresh++ }
-                    "Apps" -> InstalledAppsPage()
+                    "Apps" -> InstalledAppsPage { appsCount = it }
                 }
                 if (status != null && !busy) {
-                    Text(status!!, color = TcGreen, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
+                    Text(status!!, color = if (status!!.contains("fail", true) || status!!.contains("could not", true)) TcRed else TcGreen, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                 }
             }
         }
     }
+}
+
+private fun tcDisplayName(context: Context, name: String): String {
+    val showExt = context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE)
+        .getBoolean("show_extensions", true)
+    return if (showExt) name else name.substringBeforeLast('.', name).ifBlank { name }
 }
 
 @Composable
@@ -851,6 +835,7 @@ private fun EntryList(
     onChooseFolder: () -> Unit,
     onDelete: (ToolEntry) -> Unit
 ) {
+    val context = LocalContext.current
     var pendingDelete by remember { mutableStateOf<ToolEntry?>(null) }
     when {
         rootUri == null -> {
@@ -873,7 +858,7 @@ private fun EntryList(
                         FileTypeBadge(entry.name, false)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(entry.name, maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(tcDisplayName(context, entry.name), maxLines = 1, fontWeight = FontWeight.Medium)
                             Text(
                                 if (showFullPaths) "${tcFormatSize(entry.size)} · ${entry.relativePath}"
                                 else tcFormatSize(entry.size),
@@ -906,7 +891,7 @@ private fun EntryList(
             },
             confirmButton = {
                 TextButton(onClick = { pendingDelete = null; onDelete(entry) }) {
-                    Text("Move", color = Color(0xFFB3261E))
+                    Text(if (useRecycleBin) "Move" else "Delete", color = Color(0xFFB3261E))
                 }
             },
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
@@ -924,8 +909,10 @@ private fun DuplicatesPage(
     onChooseFolder: () -> Unit,
     onRemove: (List<ToolEntry>) -> Unit
 ) {
+    val context = LocalContext.current
     var confirmAll by remember { mutableStateOf(false) }
     var confirmGroup by remember { mutableStateOf<List<ToolEntry>?>(null) }
+    var confirmEntry by remember { mutableStateOf<ToolEntry?>(null) }
     val extraCopies = groups.flatMap { it.drop(1) }
     val reclaimable = extraCopies.sumOf { it.size }
 
@@ -940,8 +927,8 @@ private fun DuplicatesPage(
             }
         }
         groups.isEmpty() -> EmptyState(
-            Icons.Default.ContentCopy, "No duplicates found",
-            "No identical copies were found in the selected folder."
+            Icons.Default.CheckCircle, "Duplicates cleaned",
+            "One copy of each file was kept."
         )
         else -> Column(Modifier.fillMaxSize()) {
             Box(
@@ -979,6 +966,11 @@ private fun DuplicatesPage(
                                     else onRemove(group.drop(1))
                                 }) { Text("Keep one") }
                             }
+                            Text(
+                                "${tcFormatSize(group.first().size * (group.size - 1))} reclaimable",
+                                color = TcMutedNow, fontSize = 13.sp,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
                             group.forEachIndexed { index, entry ->
                                 Row(
                                     Modifier.fillMaxWidth().padding(vertical = 7.dp),
@@ -987,7 +979,7 @@ private fun DuplicatesPage(
                                     FileTypeBadge(entry.name, false, size = 44)
                                     Spacer(Modifier.width(10.dp))
                                     Column(Modifier.weight(1f)) {
-                                        Text(entry.name, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                        Text(tcDisplayName(context, entry.name), maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                                         Text(
                                             if (showFullPaths) entry.relativePath else tcFormatSize(entry.size),
                                             color = TcMutedNow, fontSize = 12.sp, maxLines = 1
@@ -996,7 +988,10 @@ private fun DuplicatesPage(
                                     if (index == 0) {
                                         Text("Keep", color = TcGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                     } else {
-                                        IconButton(onClick = { onRemove(listOf(entry)) }) {
+                                        IconButton(onClick = {
+                                            if (confirmBeforeDeleting) confirmEntry = entry
+                                            else onRemove(listOf(entry))
+                                        }) {
                                             Icon(Icons.Default.DeleteOutline, "Remove this copy", tint = Color(0xFFB3261E))
                                         }
                                     }
@@ -1052,6 +1047,28 @@ private fun DuplicatesPage(
             dismissButton = { TextButton(onClick = { confirmGroup = null }) { Text("Cancel") } }
         )
     }
+    confirmEntry?.let { entry ->
+        AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            onDismissRequest = { confirmEntry = null },
+            title = { TcWindowBackdropBlur(); Text("Delete this copy?") },
+            text = {
+                Text(
+                    if (useRecycleBin) {
+                        "\"${entry.name}\" will move to the Recycle bin. The original stays."
+                    } else {
+                        "\"${entry.name}\" will be deleted permanently. The original stays."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmEntry = null; onRemove(listOf(entry)) }) {
+                    Text("Delete copy", color = Color(0xFFB3261E))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmEntry = null }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
@@ -1087,7 +1104,11 @@ private fun StorageAnalyzerPage(
     entries: List<ToolEntry>,
     rootUri: Uri?,
     onChooseFolder: () -> Unit,
-    onOpenTool: (String) -> Unit = {}
+    onOpenTool: (String) -> Unit = {},
+    onOpenGallery: () -> Unit = {},
+    onOpenMusic: () -> Unit = {},
+    onOpenFiles: () -> Unit = {},
+    onOpenDeviceFolder: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = tcCurrentPalette()
@@ -1130,14 +1151,12 @@ private fun StorageAnalyzerPage(
     )
 
     fun openKind(kind: AnalyzerKind) {
-        if (kind.action != null) {
-            onOpenTool(kind.action)
-        } else {
-            Toast.makeText(
-                context,
-                "${kind.label}: ${tcFormatSize(kind.bytes)} in ${kind.subtitle}",
-                Toast.LENGTH_SHORT
-            ).show()
+        when {
+            kind.action != null -> onOpenTool(kind.action)
+            kind.label == "Videos" || kind.label == "Images" ->
+                onOpenGallery()
+            kind.label == "Audio" -> onOpenMusic()
+            else -> onOpenFiles()
         }
     }
 
@@ -1283,7 +1302,7 @@ private fun StorageAnalyzerPage(
                 folderSizes[top] = (folderSizes[top] ?: 0L) + entry.size
             }
         }
-        val largestFolders = folderSizes.toList().sortedByDescending { it.second }.take(8)
+        val largestFolders = folderSizes.toList().sortedByDescending { it.second }.take(6)
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(horizontal = 17.dp, vertical = 4.dp)) {
                 if (largestFolders.isEmpty()) {
@@ -1297,11 +1316,7 @@ private fun StorageAnalyzerPage(
                     Column(
                         Modifier.fillMaxWidth()
                             .pressScaleClick(pressedScale = 0.985f) {
-                                Toast.makeText(
-                                    context,
-                                    "$folder: ${tcFormatSize(bytes)}",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                onOpenDeviceFolder(folder)
                             }
                             .padding(vertical = 11.dp)
                     ) {
@@ -1366,116 +1381,15 @@ private fun StorageAnalyzerPage(
             }
         }
 
-        ToolsSectionLabel("Largest files")
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 17.dp, vertical = 4.dp)) {
-                entries.take(10).forEachIndexed { index, entry ->
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 64.dp)
-                            .padding(vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FileTypeBadge(entry.name, false, size = 42)
-                        Spacer(Modifier.width(13.dp))
-                        Text(
-                            entry.name, modifier = Modifier.weight(1f), maxLines = 1,
-                            fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                            color = palette.ink
-                        )
-                        Text(
-                            tcFormatSize(entry.size), fontSize = 14.5.sp,
-                            color = palette.muted
-                        )
-                    }
-                    if (index != minOf(9, entries.lastIndex)) {
-                        HorizontalDivider(
-                            color = TcDividerNow,
-                            modifier = Modifier.padding(start = 55.dp)
-                        )
-                    }
-                }
-                if (entries.isEmpty()) {
-                    Text(
-                        "No files found.", color = TcMutedNow,
-                        modifier = Modifier.padding(vertical = 12.dp)
-                    )
-                }
-            }
-        }
-
         ToolsSectionLabel("Free up space")
         ToolCard(
             listOf(
-                ToolRow("Large files", "Files over 50 MB, biggest first", Icons.Default.InsertDriveFile, "Large files"),
-                ToolRow("Duplicates", "Identical copies taking extra space", Icons.Default.ContentCopy, "Duplicates")
+                ToolRow("Large files", "Review files over 50 MB", Icons.Default.InsertDriveFile, "Large files"),
+                ToolRow("Duplicates", "Remove identical copies", Icons.Default.ContentCopy, "Duplicates")
             ),
             onOpenTool
         )
         Spacer(Modifier.height(20.dp))
-    }
-}
-
-@Composable
-private fun SettingsPage(
-    includeHiddenStorage: Boolean, onIncludeHiddenStorage: (Boolean) -> Unit,
-    showFullPaths: Boolean, onShowFullPaths: (Boolean) -> Unit,
-    showHiddenInBrowser: Boolean, onShowHiddenInBrowser: (Boolean) -> Unit,
-    confirmBeforeDeleting: Boolean, onConfirmBeforeDeleting: (Boolean) -> Unit,
-    useRecycleBin: Boolean = true, onUseRecycleBin: (Boolean) -> Unit = {},
-    telegramConnected: Boolean, onConnectTelegram: () -> Unit
-) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        ToolsSectionLabel("Auto-sync")
-        AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
-        ToolsSectionLabel("File management")
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
-                SettingToggle(
-                    "Show hidden files in browser", "Files and folders starting with a dot",
-                    showHiddenInBrowser, onShowHiddenInBrowser
-                )
-                HorizontalDivider(color = TcDividerNow)
-                SettingToggle(
-                    "Include hidden files in storage analysis",
-                    "Include dot-files when calculating folder usage",
-                    includeHiddenStorage, onIncludeHiddenStorage
-                )
-                HorizontalDivider(color = TcDividerNow)
-                SettingToggle(
-                    "Show full file paths", "Display the folder path under scan results",
-                    showFullPaths, onShowFullPaths
-                )
-                HorizontalDivider(color = TcDividerNow)
-                SettingToggle(
-                    "Confirm before deleting", "Ask before moving files to the Recycle bin",
-                    confirmBeforeDeleting, onConfirmBeforeDeleting
-                )
-                HorizontalDivider(color = TcDividerNow)
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Use recycle bin", fontWeight = FontWeight.Medium)
-                        Text("Deleted files are kept for 30 days", color = TcMutedNow, fontSize = 12.sp)
-                    }
-                    Switch(checked = useRecycleBin, onCheckedChange = onUseRecycleBin)
-                }
-            }
-        }
-        Spacer(Modifier.height(20.dp))
-    }
-}
-
-@Composable
-private fun SettingToggle(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = TcMutedNow, fontSize = 12.sp, lineHeight = 17.sp)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 
@@ -1496,10 +1410,13 @@ private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
         }
         return
     }
+    var stack by remember(downloadsUri) { mutableStateOf<List<DocumentFile>>(emptyList()) }
+    val currentDir = stack.lastOrNull() ?: dir
     var files by remember(downloadsUri) { mutableStateOf<List<DocumentFile>?>(null) }
-    LaunchedEffect(downloadsUri) {
+    LaunchedEffect(currentDir.uri) {
+        files = null
         files = withContext(Dispatchers.IO) {
-            dir.listFiles().toList().sortedWith(
+            currentDir.listFiles().toList().sortedWith(
                 compareBy<DocumentFile>({ !it.isDirectory }, { it.name?.lowercase().orEmpty() })
             )
         }
@@ -1507,7 +1424,11 @@ private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("${files?.size ?: 0} items", color = TcMutedNow, fontSize = 13.sp)
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = onPick) { Text("Change folder") }
+        if (stack.isNotEmpty()) {
+            TextButton(onClick = { stack = stack.dropLast(1) }) { Text("Back") }
+        } else {
+            TextButton(onClick = onPick) { Text("Change folder") }
+        }
     }
     when {
         files == null -> LoadingState("Loading Downloads…")
@@ -1515,7 +1436,8 @@ private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
         else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
             items(files!!, key = { it.uri.toString() }) { file ->
                 WhiteCard(Modifier.fillMaxWidth(), onClick = {
-                    if (!file.isDirectory) openDocument(context, file.uri, file.type)
+                    if (file.isDirectory) stack = stack + file
+                    else openDocument(context, file.uri, file.type)
                 }) {
                     Row(
                         Modifier.fillMaxWidth().padding(12.dp),
@@ -1524,15 +1446,16 @@ private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
                         FileTypeBadge(file.name, file.isDirectory)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(file.name ?: "Unnamed", maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(tcDisplayName(context, file.name ?: "Unnamed"), maxLines = 1, fontWeight = FontWeight.Medium)
                             Text(
                                 if (file.isDirectory) "Folder" else tcFormatSize(file.length()),
                                 color = TcMutedNow, fontSize = 12.sp
                             )
                         }
-                        if (!file.isDirectory) {
-                            Icon(Icons.Default.OpenInNew, null, tint = TcMutedNow, modifier = Modifier.size(19.dp))
-                        }
+                        Icon(
+                            if (file.isDirectory) Icons.Default.ChevronRight else Icons.Default.OpenInNew,
+                            null, tint = TcMutedNow, modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
             }
@@ -1553,6 +1476,7 @@ private fun RecycleBinPage(
     var items by remember(refresh) { mutableStateOf<List<RecycleBinStore.Item>?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<RecycleBinStore.Item?>(null) }
+    var confirmEmptyBin by remember { mutableStateOf(false) }
     val dateFormat = remember { SimpleDateFormat("d MMM yyyy", Locale.US) }
 
     LaunchedEffect(refresh) {
@@ -1562,16 +1486,11 @@ private fun RecycleBinPage(
         }
     }
 
-    Text(
-        "Files deleted in TeleCloud are kept here for 30 days, then removed permanently.",
-        color = TcMutedNow, fontSize = 13.sp
-    )
-    Spacer(Modifier.height(12.dp))
     when {
         items == null -> LoadingState("Loading Recycle bin…")
         items!!.isEmpty() -> EmptyState(
             Icons.Default.DeleteOutline, "Recycle bin is empty",
-            "Deleted files will appear here for 30 days."
+            "Deleted files stay here for 30 days before they are gone for good."
         )
         else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
             items(items!!, key = { it.storedName }) { item ->
@@ -1583,7 +1502,7 @@ private fun RecycleBinPage(
                         FileTypeBadge(item.originalName, false)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(item.originalName, maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(tcDisplayName(context, item.originalName), maxLines = 1, fontWeight = FontWeight.Medium)
                             Text(
                                 "${tcFormatSize(item.size)} · deleted ${dateFormat.format(Date(item.deletedAt))} · ${item.daysLeft} days left",
                                 color = TcMutedNow, fontSize = 12.sp, maxLines = 2
@@ -1624,8 +1543,51 @@ private fun RecycleBinPage(
             }
         }
     }
+    if (!items.isNullOrEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier.fillMaxWidth()
+                .clip(CircleShape)
+                .background(TcCardNow)
+                .pressScaleClick(pressedScale = 0.97f) { confirmEmptyBin = true }
+                .padding(vertical = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "Empty recycle bin", color = TcRed, fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
     if (message != null) {
         Text(message!!, color = TcGreen, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+    }
+    if (confirmEmptyBin) {
+        AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            onDismissRequest = { confirmEmptyBin = false },
+            title = { TcWindowBackdropBlur(); Text("Empty recycle bin?") },
+            text = {
+                Text(
+                    "All ${items?.size ?: 0} items will be permanently deleted."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmEmptyBin = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            items.orEmpty().forEach { recycleBin.deleteForever(it) }
+                        }
+                        message = "Recycle bin emptied"
+                        onChanged()
+                    }
+                }) { Text("Empty bin", color = Color(0xFFB3261E)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEmptyBin = false }) { Text("Cancel") }
+            }
+        )
     }
     pendingDelete?.let { item ->
         AlertDialog(
@@ -1653,7 +1615,7 @@ private data class InstalledApp(
 )
 
 @Composable
-private fun InstalledAppsPage() {
+private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
     val context = LocalContext.current
     var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
     LaunchedEffect(Unit) {
@@ -1678,16 +1640,21 @@ private fun InstalledAppsPage() {
                 .sortedBy { it.name.lowercase() }
         }
     }
+    LaunchedEffect(apps) { apps?.let { onCount(it.size) } }
     when {
         apps == null -> LoadingState("Looking through your apps…")
         apps!!.isEmpty() -> EmptyState(Icons.Default.Android, "No apps found", "Android did not report any launchable apps.")
         else -> {
-            Text("${apps!!.size} apps", color = TcMutedNow, fontSize = 13.sp, modifier = Modifier.padding(bottom = 10.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
                 items(apps!!, key = { it.packageName }) { app ->
                     WhiteCard(Modifier.fillMaxWidth(), onClick = {
-                        context.packageManager.getLaunchIntentForPackage(app.packageName)
-                            ?.let { context.startActivity(it) }
+                        val launch = context.packageManager
+                            .getLaunchIntentForPackage(app.packageName)
+                        if (launch != null) context.startActivity(launch)
+                        else Toast.makeText(
+                            context, "This app cannot be opened from here.",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }) {
                         Row(
                             Modifier.fillMaxWidth().padding(12.dp),

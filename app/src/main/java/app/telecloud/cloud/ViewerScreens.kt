@@ -36,7 +36,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -189,6 +188,121 @@ private fun launchViewerOpenWith(context: Context, item: ViewerMediaItem) {
     } catch (_: Exception) { }
 }
 
+/**
+ * Uploads one viewer item to TeleCloud with the same flow as the gallery.
+ * [onUploaded] runs only after a confirmed upload, so the viewer can
+ * switch its Upload action to Download like the UI file.
+ */
+private fun uploadViewerItem(
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    item: ViewerMediaItem,
+    onUploaded: () -> Unit
+) {
+    val manager = TelegramClientHub.get(context)
+    if (!manager.isAuthorized) {
+        Toast.makeText(context, "Connect Telegram first, then upload.", Toast.LENGTH_LONG).show()
+        return
+    }
+    Toast.makeText(context, "Uploading to TeleCloud...", Toast.LENGTH_SHORT).show()
+    scope.launch {
+        val localPath = withContext(Dispatchers.IO) {
+            runCatching {
+                val dir = java.io.File(context.cacheDir, "uploads").apply { mkdirs() }
+                val safeName = item.name.ifBlank { "file" }
+                val out = java.io.File(dir, safeName)
+                context.contentResolver.openInputStream(item.uri)?.use { input ->
+                    out.outputStream().use { input.copyTo(it) }
+                } ?: error("Could not read file")
+                out.absolutePath
+            }.getOrNull()
+        }
+        if (localPath == null) {
+            Toast.makeText(context, "Could not read this file for upload.", Toast.LENGTH_LONG).show()
+            return@launch
+        }
+        val storage = TelegramStorage.get(context)
+        storage.ensureStorage { ensured ->
+            if (ensured is StorageResult.Failure) {
+                Toast.makeText(context, ensured.message, Toast.LENGTH_LONG).show()
+                return@ensureStorage
+            }
+            storage.uploadAutoSorted(
+                items = listOf(
+                    UploadItem(
+                        localPath, item.name.ifBlank { "file" },
+                        context.contentResolver.getType(item.uri).orEmpty()
+                    )
+                ),
+                deleteSourcesAfterUpload = true,
+                onComplete = { uploaded, failed ->
+                    when {
+                        uploaded.isNotEmpty() -> {
+                            Toast.makeText(
+                                context,
+                                "Uploaded to TeleCloud (original quality).",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            onUploaded()
+                        }
+                        failed.isNotEmpty() -> Toast.makeText(
+                            context, "Upload failed: ${failed.first().second}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        else -> Toast.makeText(
+                            context, "Upload did not finish.", Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            )
+        }
+    }
+}
+
+/** Saves a copy of an uploaded viewer item into the phone Downloads folder. */
+private fun downloadViewerItem(
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    item: ViewerMediaItem
+) {
+    if (Build.VERSION.SDK_INT < 29) {
+        Toast.makeText(
+            context, "Downloading needs Android 10 or newer.", Toast.LENGTH_LONG
+        ).show()
+        return
+    }
+    scope.launch {
+        val saved = withContext(Dispatchers.IO) {
+            runCatching {
+                val values = android.content.ContentValues().apply {
+                    put(
+                        android.provider.MediaStore.Downloads.DISPLAY_NAME,
+                        item.name.ifBlank { "file" }
+                    )
+                    put(
+                        android.provider.MediaStore.Downloads.MIME_TYPE,
+                        context.contentResolver.getType(item.uri) ?: "*/*"
+                    )
+                }
+                val target = context.contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                ) ?: error("Could not create download")
+                context.contentResolver.openInputStream(item.uri)?.use { input ->
+                    context.contentResolver.openOutputStream(target)?.use { output ->
+                        input.copyTo(output)
+                    } ?: error("Could not write download")
+                } ?: error("Could not read file")
+                true
+            }.getOrDefault(false)
+        }
+        Toast.makeText(
+            context,
+            if (saved) "Saved to Downloads." else "Could not save this file.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+}
+
 private fun findActivity(context: Context): Activity? {
     var current: Context? = context
     while (current is ContextWrapper) {
@@ -260,6 +374,23 @@ fun PhotoViewerScreen(
     }
 
     val currentItem = items[pagerState.currentPage.coerceIn(0, items.lastIndex)]
+    // Items uploaded from this viewer switch Upload to Download, like
+    // the UI file paintViewer transfer label.
+    var uploadedUris by remember { mutableStateOf<Set<Uri>>(emptySet()) }
+    val transferScope = rememberCoroutineScope()
+    fun transfer(item: ViewerMediaItem) {
+        val uploaded = item.isUploaded || item.uri in uploadedUris
+        if (uploaded) {
+            if (onDownload != null) onDownload(item)
+            else downloadViewerItem(context, transferScope, item)
+        } else {
+            // Built-in upload so a confirmed upload switches the action
+            // to Download in every caller, gallery included.
+            uploadViewerItem(context, transferScope, item) {
+                uploadedUris = uploadedUris + item.uri
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
@@ -325,6 +456,7 @@ fun PhotoViewerScreen(
                 }
                 var showMore by remember { mutableStateOf(false) }
                 var showInfo by remember { mutableStateOf(false) }
+                var confirmDelete by remember { mutableStateOf(false) }
                 IconButton(onClick = { interact(); showMore = true }) {
                     Icon(
                         Icons.Default.MoreVert, "More actions",
@@ -380,17 +512,18 @@ fun PhotoViewerScreen(
                             ) {
                                 showMore = false; showInfo = true
                             }
+                            val itemUploaded = currentItem.isUploaded ||
+                                currentItem.uri in uploadedUris
                             ViewerMoreRow(
-                                if (currentItem.isUploaded) Icons.Default.CloudDownload
+                                if (itemUploaded) Icons.Default.CloudDownload
                                 else Icons.Default.CloudUpload,
-                                if (currentItem.isUploaded) "Download" else "Upload",
-                                if (currentItem.isUploaded) {
+                                if (itemUploaded) "Download" else "Upload",
+                                if (itemUploaded) {
                                     "Save this uploaded file to the phone"
                                 } else "Upload this file to Telegram"
                             ) {
                                 showMore = false
-                                if (currentItem.isUploaded) onDownload?.invoke(currentItem)
-                                else onUpload?.invoke(currentItem)
+                                transfer(currentItem)
                             }
                             ViewerMoreRow(Icons.Default.Share, "Share", "Create a Telegram file link") {
                                 showMore = false
@@ -402,11 +535,45 @@ fun PhotoViewerScreen(
                                     Icons.Default.Delete, "Delete",
                                     "Moves to recycle bin for 30 days", danger = true
                                 ) {
-                                    showMore = false; onDelete(currentItem)
+                                    showMore = false; confirmDelete = true
                                 }
                             }
                         }
                     }
+                }
+                if (confirmDelete && onDelete != null) {
+                    AlertDialog(
+                        shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+                        onDismissRequest = { confirmDelete = false },
+                        title = {
+                            TcWindowBackdropBlur()
+                            Text(
+                                "Delete this photo?",
+                                fontWeight = FontWeight.Bold, color = TcInkNow
+                            )
+                        },
+                        text = {
+                            Text(
+                                "It moves to the recycle bin for 30 days.",
+                                color = TcMutedNow
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                confirmDelete = false; onDelete(currentItem)
+                            }) {
+                                Text(
+                                    "Delete", color = Color(0xFFB3261E),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { confirmDelete = false }) {
+                                Text("Cancel", color = TcMutedNow)
+                            }
+                        }
+                    )
                 }
                 if (showInfo) {
                     AlertDialog(
@@ -527,15 +694,16 @@ fun PhotoViewerScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // UI file order: Upload or Download first, then Share
+                val footerUploaded = currentItem.isUploaded ||
+                    currentItem.uri in uploadedUris
                 ViewerBottomAction(
-                    icon = if (currentItem.isUploaded) Icons.Default.CloudDownload
+                    icon = if (footerUploaded) Icons.Default.CloudDownload
                     else Icons.Default.CloudUpload,
-                    label = if (currentItem.isUploaded) "Download" else "Upload",
+                    label = if (footerUploaded) "Download" else "Upload",
                     modifier = Modifier.weight(1f),
                     onClick = {
                         interact()
-                        if (currentItem.isUploaded) onDownload?.invoke(currentItem)
-                        else onUpload?.invoke(currentItem)
+                        transfer(currentItem)
                     }
                 )
                 ViewerBottomAction(
@@ -976,7 +1144,7 @@ fun VideoViewerScreen(
     onPrevious: (() -> Unit)? = null,
     onNext: (() -> Unit)? = null,
     onPictureInPicture: () -> Unit = {},
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     val context = LocalContext.current
     val activity = remember(context) { findActivity(context) }
@@ -1006,6 +1174,8 @@ fun VideoViewerScreen(
     var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var scrubbing by remember { mutableStateOf<Float?>(null) }
     var showMore by remember { mutableStateOf(false) }
+    var uploadedNow by remember(item.uri) { mutableStateOf(item.isUploaded) }
+    val transferScope = rememberCoroutineScope()
     var showSpeed by remember { mutableStateOf(false) }
     var showSubtitles by remember { mutableStateOf(false) }
     var inPip by remember { mutableStateOf(false) }
@@ -1859,7 +2029,7 @@ fun VideoViewerScreen(
                 Modifier.align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(
-                        bottom = if (inPip) 16.dp else 128.dp,
+                        bottom = if (inPip) 16.dp else 168.dp,
                         start = 24.dp, end = 24.dp
                     )
                     .clip(RoundedCornerShape(8.dp))
@@ -2224,7 +2394,7 @@ fun VideoViewerScreen(
             state = settings,
             onStateChange = onSettingsChange,
             onDismiss = { showMore = false },
-            isUploaded = item.isUploaded,
+            isUploaded = uploadedNow,
             currentPositionMs = positionMs,
             fileInfo = fileInfo ?: PlayerFileInfo(
                 name = item.name,
@@ -2241,7 +2411,15 @@ fun VideoViewerScreen(
             audioSessionId = audioSessionId,
             equalizerController = equalizerController,
             onUploadOrDownload = {
-                if (item.isUploaded) onDownload?.invoke(item) else onUpload?.invoke(item)
+                if (uploadedNow) {
+                    if (onDownload != null) onDownload(item)
+                    else downloadViewerItem(context, transferScope, item)
+                } else {
+                    // Built-in upload, so success switches More to Download.
+                    uploadViewerItem(context, transferScope, item) {
+                        uploadedNow = true
+                    }
+                }
             },
             onShare = {
                 suppressPipForExternalScreen()

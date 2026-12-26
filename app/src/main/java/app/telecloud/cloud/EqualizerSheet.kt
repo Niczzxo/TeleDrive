@@ -7,7 +7,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -288,7 +287,7 @@ internal fun PlayerSheetScaffold(
                 .heightIn(max = 920.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
-                .padding(top = 20.dp, bottom = 30.dp)
+                .padding(top = 20.dp, bottom = 24.dp)
         ) {
             content(colors)
         }
@@ -335,7 +334,7 @@ internal fun PlayerSheetChip(
             .clip(CircleShape)
             .background(if (selected) TcBlue else colors.chip)
             .clickable(enabled = enabled) { onClick() }
-            .padding(horizontal = horizontalPadding, vertical = 9.dp),
+            .padding(horizontal = horizontalPadding, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -384,7 +383,7 @@ internal fun PlayerSheetSlider(
                 disabledActiveTrackColor = TcBlue,
                 disabledInactiveTrackColor = colors.track
             ),
-            modifier = Modifier.fillMaxWidth().height(34.dp)
+            modifier = Modifier.fillMaxWidth().height(32.dp)
         )
     }
 }
@@ -512,7 +511,7 @@ fun EqualizerSheet(
     onDismiss: () -> Unit,
     audioSessionId: Int = 0,
     effectController: EqualizerController? = null,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme = darkTheme, onDismiss = onDismiss) { colors ->
         EqualizerSheetContent(

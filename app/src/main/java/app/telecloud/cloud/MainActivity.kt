@@ -188,7 +188,6 @@ private class FilesUiState {
     var foldersFirst by mutableStateOf(true)
     var searching by mutableStateOf(false)
     var query by mutableStateOf("")
-    var selectedUris by mutableStateOf<Set<String>>(emptySet())
 }
 
 /** Search query/chip hoisted so opening a result and pressing Back
@@ -313,6 +312,13 @@ private fun TeleCloudApp() {
     val filesUiState = remember { FilesUiState() }
     val searchUiState = remember { SearchUiState() }
     var mediaViewer by remember { mutableStateOf<MediaViewerState?>(null) }
+    // Standalone Saved Messages open signal (Overview tile) and a
+    // cloud folder to open on the Cloud tab (cloud search result).
+    var savedOpenSignal by remember { mutableIntStateOf(0) }
+    var pendingCloudFolder by remember { mutableStateOf<TeleCloudFolder?>(null) }
+    // Files chosen in the system picker, shown in the UI file
+    // multi-select upload sheet before anything uploads.
+    var pendingUploadPick by remember { mutableStateOf<List<PickedUploadFile>?>(null) }
     val connectPhoneEntryState = remember { mutableStateOf(false) }
     var restartLoginPending by remember { mutableStateOf(false) }
     var scrollTopSignals by remember { mutableStateOf<Map<Tab, Int>>(emptyMap()) }
@@ -442,8 +448,10 @@ private fun TeleCloudApp() {
         val originalQuality = appSettings.originalQuality
         uploadUi = UploadUiState(
             total = preparedFiles.size, index = 0,
-            fileName = preparedFiles.first().second, percent = 0,
-            phase = UploadUiPhase.Preparing, message = "Preparing your files",
+            fileName = preparedFiles.first().second,
+            destination = uploadTargetFolder?.name ?: "Saved Messages",
+            percent = 0,
+            phase = UploadUiPhase.Preparing, message = "",
             originalQuality = originalQuality
         )
         val storage = TelegramStorage.get(context)
@@ -477,11 +485,9 @@ private fun TeleCloudApp() {
                     { uploaded, failed ->
                         telegramAuthState.value = telegramAuthState.value.copy(
                             message = when {
-                                failed.isEmpty() -> if (originalQuality) {
-                                    "${uploaded.size} file(s) uploaded to TeleCloud rooms in original quality."
-                                } else {
-                                    "${uploaded.size} file(s) uploaded to TeleCloud rooms."
-                                }
+                                failed.isEmpty() -> if (uploaded.size > 1) {
+                                    "Uploaded ${uploaded.size} files to Telegram"
+                                } else "Uploaded to Telegram"
                                 uploaded.isEmpty() -> "Upload failed: ${failed.first().second}"
                                 else -> "${uploaded.size} uploaded, ${failed.size} failed. ${failed.first().second}"
                             }
@@ -490,9 +496,13 @@ private fun TeleCloudApp() {
                             uploadUi = uploadUi?.copy(
                                 index = preparedFiles.lastIndex, percent = 100,
                                 phase = UploadUiPhase.Done,
-                                message = if (originalQuality) {
-                                    "Uploaded in original quality"
-                                } else "Uploaded"
+                                message = (if (preparedFiles.size > 1) {
+                                    "${preparedFiles.size} files saved"
+                                } else "Saved") +
+                                    " in your Telegram cloud" +
+                                    if (originalQuality) {
+                                        " · Original quality"
+                                    } else ""
                             )
                         } else {
                             val failedNames = failed.map { it.first }.toSet()
@@ -552,9 +562,13 @@ private fun TeleCloudApp() {
                         uploadUi = uploadUi?.copy(
                             index = preparedFiles.lastIndex, percent = 100,
                             phase = UploadUiPhase.Done,
-                            message = if (originalQuality) {
-                                "Uploaded in original quality"
-                            } else "Uploaded"
+                            message = (if (preparedFiles.size > 1) {
+                                "${preparedFiles.size} files saved"
+                            } else "Saved") +
+                                " in your Telegram cloud" +
+                                if (originalQuality) {
+                                    " · Original quality"
+                                } else ""
                         )
                     } else {
                         uploadRetryItems = preparedFiles.filter {
@@ -572,20 +586,78 @@ private fun TeleCloudApp() {
         }
     }
 
+    // Copies the sheet-selected files locally, then starts the real
+    // upload. Only files the user kept selected in the UI file
+    // multi-select sheet reach this point.
+    fun prepareAndUpload(picked: List<PickedUploadFile>) {
+        if (picked.isEmpty()) return
+        uploadDialogHidden = false
+        uploadUi = UploadUiState(
+            total = picked.size, index = 0, fileName = picked.first().name,
+            destination = uploadTargetFolder?.name ?: "Saved Messages",
+            percent = 0, phase = UploadUiPhase.Preparing,
+            originalQuality = appSettings.originalQuality
+        )
+        uploadScope.launch {
+            val preparedFiles = mutableListOf<Pair<String, String>>()
+            var preparationError: String? = null
+            for (item in picked) {
+                try {
+                    val name = item.name
+                    val expectedSize = item.size
+                    val localCopy = withContext(Dispatchers.IO) {
+                        val uploadRoot = File(context.filesDir, "cloud_uploads").apply { mkdirs() }
+                        val originalName = name.substringAfterLast('/').substringAfterLast('\\')
+                            .takeIf { it.isNotBlank() && it != "." && it != ".." }
+                            ?: "upload_${System.currentTimeMillis()}"
+                        val uploadDir = File(uploadRoot, java.util.UUID.randomUUID().toString())
+                        if (!uploadDir.mkdirs()) throw IllegalStateException("Could not prepare upload for $originalName.")
+                        val destination = File(uploadDir, originalName)
+                        try {
+                            val copiedBytes = context.contentResolver.openInputStream(item.uri)?.use { input ->
+                                destination.outputStream().use { output -> input.copyTo(output) }
+                            } ?: throw IllegalStateException("Could not read $originalName.")
+                            if (expectedSize >= 0L && copiedBytes != expectedSize) {
+                                throw IllegalStateException("File size changed while preparing $originalName. Please select it again.")
+                            }
+                            destination
+                        } catch (error: Exception) {
+                            destination.delete()
+                            uploadDir.delete()
+                            throw error
+                        }
+                    }
+                    preparedFiles += localCopy.absolutePath to name
+                } catch (error: Exception) {
+                    preparationError = error.message ?: "Could not prepare one of the selected files."
+                }
+            }
+            if (preparedFiles.isNotEmpty()) {
+                startCloudUpload(preparedFiles)
+            }
+            if (preparationError != null) {
+                telegramAuthState.value = telegramAuthState.value.copy(
+                    message = if (preparedFiles.isEmpty()) preparationError!! else "Some files could not be prepared. ${preparedFiles.size} file(s) are queued for upload."
+                )
+                if (preparedFiles.isEmpty()) {
+                    uploadUi = uploadUi?.copy(
+                        phase = UploadUiPhase.Failed,
+                        message = preparationError!!
+                    )
+                }
+            }
+        }
+    }
+
     val cloudUploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            uploadDialogHidden = false
-            uploadUi = UploadUiState(
-                total = uris.size, index = 0, fileName = "Selected files",
-                percent = 0, phase = UploadUiPhase.Preparing,
-                message = "Preparing your files"
-            )
+            // UI file flow: system choice first (Android has no
+            // in-app file list), then the exact multi-select sheet
+            // with quality badge and "Upload N files" pill.
             uploadScope.launch {
-                val preparedFiles = mutableListOf<Pair<String, String>>()
-                var preparationError: String? = null
-                for (uri in uris) {
-                    try {
-                        val metadata = withContext(Dispatchers.IO) {
+                val picked = withContext(Dispatchers.IO) {
+                    uris.map { uri ->
+                        val metadata = try {
                             context.contentResolver.query(
                                 uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null
                             )?.use { cursor ->
@@ -593,54 +665,19 @@ private fun TeleCloudApp() {
                                     val displayName = cursor.getString(0)?.takeIf { it.isNotBlank() }
                                         ?: "upload_${System.currentTimeMillis()}"
                                     val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                                    val expectedSize = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
-                                    displayName to expectedSize
+                                    val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
+                                    displayName to size
                                 } else null
-                            } ?: ("upload_${System.currentTimeMillis()}" to -1L)
-                        }
-                        val name = metadata.first
-                        val expectedSize = metadata.second
-                        val localCopy = withContext(Dispatchers.IO) {
-                            val uploadRoot = File(context.filesDir, "cloud_uploads").apply { mkdirs() }
-                            val originalName = name.substringAfterLast('/').substringAfterLast('\\')
-                                .takeIf { it.isNotBlank() && it != "." && it != ".." }
-                                ?: "upload_${System.currentTimeMillis()}"
-                            val uploadDir = File(uploadRoot, java.util.UUID.randomUUID().toString())
-                            if (!uploadDir.mkdirs()) throw IllegalStateException("Could not prepare upload for $originalName.")
-                            val destination = File(uploadDir, originalName)
-                            try {
-                                val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
-                                    destination.outputStream().use { output -> input.copyTo(output) }
-                                } ?: throw IllegalStateException("Could not read $originalName.")
-                                if (expectedSize >= 0L && copiedBytes != expectedSize) {
-                                    throw IllegalStateException("File size changed while preparing $originalName. Please select it again.")
-                                }
-                                destination
-                            } catch (error: Exception) {
-                                destination.delete()
-                                uploadDir.delete()
-                                throw error
                             }
-                        }
-                        preparedFiles += localCopy.absolutePath to name
-                    } catch (error: Exception) {
-                        preparationError = error.message ?: "Could not prepare one of the selected files."
-                    }
-                }
-                if (preparedFiles.isNotEmpty()) {
-                    startCloudUpload(preparedFiles)
-                }
-                if (preparationError != null) {
-                    telegramAuthState.value = telegramAuthState.value.copy(
-                        message = if (preparedFiles.isEmpty()) preparationError!! else "Some files could not be prepared. ${preparedFiles.size} file(s) are queued for upload."
-                    )
-                    if (preparedFiles.isEmpty()) {
-                        uploadUi = uploadUi?.copy(
-                            phase = UploadUiPhase.Failed,
-                            message = preparationError!!
+                        } catch (_: Exception) { null }
+                        PickedUploadFile(
+                            uri,
+                            metadata?.first ?: "upload_${System.currentTimeMillis()}",
+                            metadata?.second ?: -1L
                         )
                     }
                 }
+                pendingUploadPick = picked
             }
         }
     }
@@ -841,6 +878,89 @@ private fun TeleCloudApp() {
         }
     }
 
+    fun openCloudFile(file: TelegramCloudFile, siblings: List<TelegramCloudFile>) {
+        val kind = fileKindOf(file.name, false)
+        val downloaded = siblings.filter {
+            fileKindOf(it.name, false) == kind &&
+                it.downloadedPath.isNotBlank() &&
+                File(it.downloadedPath).isFile
+        }
+        if ((kind == FileKind.Images || kind == FileKind.Videos) &&
+            downloaded.any { it.messageId == file.messageId }
+        ) {
+            mediaViewer = MediaViewerState(
+                items = downloaded.map {
+                    ViewerMediaItem(
+                        Uri.fromFile(File(it.downloadedPath)), it.name, it.size
+                    )
+                },
+                index = downloaded.indexOfFirst {
+                    it.messageId == file.messageId
+                }.coerceAtLeast(0),
+                isVideo = kind == FileKind.Videos
+            )
+        } else if (file.downloadedPath.isNotBlank() &&
+            File(file.downloadedPath).isFile
+        ) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        Uri.fromFile(File(file.downloadedPath)),
+                        file.mimeType.ifBlank { "*/*" }
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context, "No app found to open this file.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            telegramManager.downloadCloudFile(file.fileId)
+            Toast.makeText(
+                context, "Downloading ${file.name}", Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /** Opens a device folder by name in Files (Tools storage and
+     *  Downloads destinations), Back returns to the exact origin. */
+    fun openDeviceFolderByName(folderName: String) {
+        pushOrigin()
+        val root = folderStack.firstOrNull()
+        val aliases = if (folderName.equals("Download", true) ||
+            folderName.equals("Downloads", true)
+        ) listOf("Download", "Downloads") else listOf(folderName)
+        val child = root?.listFiles()?.firstOrNull { candidate ->
+            candidate.isDirectory &&
+                aliases.any { it.equals(candidate.name, true) }
+        }
+        folderStack = when {
+            root == null -> folderStack
+            child != null -> listOf(root, child)
+            root.name?.let { name -> aliases.any { it.equals(name, true) } } == true ->
+                listOf(root)
+            else -> listOf(root)
+        }
+        if (child == null && root != null &&
+            root.name?.let { name -> aliases.none { it.equals(name, true) } } != false
+        ) {
+            Toast.makeText(
+                context,
+                "$folderName folder was not found in the chosen folder.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        selected = Tab.Files
+        libraryPage = null
+        settingsOpen = false
+        overviewOpen = false
+        cloudGalleryOpen = false
+        cloudSearchOpen = false
+    }
+
     val systemDark = when (appSettings.themeMode) { "Dark" -> true; "Light" -> false; else -> isSystemInDarkTheme() }
     val palette = tcPalette(systemDark)
     val colorScheme = if (appSettings.dynamicColours && Build.VERSION.SDK_INT >= 31) {
@@ -934,8 +1054,11 @@ private fun TeleCloudApp() {
             } else if (nowPlayingOpen) {
                 NowPlayingScreen(controller = musicController, onClose = { nowPlayingOpen = false })
             } else {
-                Column(Modifier.fillMaxSize().tcBackdropSource()) {
-                    Box(Modifier.weight(1f)) {
+                // Bottom nav overlays content (UI file absolute nav,
+                // final margins 12dp, HTML:1610); screens carry the
+                // 112dp bottom padding that clears it.
+                Box(Modifier.fillMaxSize().tcBackdropSource()) {
+                    Box(Modifier.fillMaxSize()) {
                         val route = when {
                             settingsOpen -> "Settings"
                             overviewOpen -> "Overview"
@@ -1010,6 +1133,44 @@ private fun TeleCloudApp() {
                                     overviewOpen = false
                                     cloudGalleryOpen = true
                                 },
+                                onOpenCloud = {
+                                    pushOrigin()
+                                    overviewOpen = false
+                                    selected = Tab.Telegram
+                                },
+                                onOpenPeople = {
+                                    pushOrigin()
+                                    overviewOpen = false
+                                    selected = Tab.Home
+                                    libraryPage = "People"
+                                },
+                                onOpenSaved = {
+                                    pushOrigin()
+                                    overviewOpen = false
+                                    selected = Tab.Telegram
+                                    savedOpenSignal++
+                                },
+                                onOpenMusic = {
+                                    pushOrigin()
+                                    overviewOpen = false
+                                    selected = Tab.Home
+                                    libraryPage = "Music"
+                                },
+                                onOpenType = { type ->
+                                    pushOrigin()
+                                    overviewOpen = false
+                                    when (type) {
+                                        "Documents", "Archives", "Other" -> {
+                                            selected = Tab.Files
+                                            if (folderStack.isNotEmpty()) {
+                                                folderStack =
+                                                    listOf(folderStack.first())
+                                            }
+                                        }
+                                        "APKs" -> selected = Tab.Tools
+                                        else -> selected = Tab.Telegram
+                                    }
+                                },
                                 onBackUpEntirePhone = {
                                     val store = AutoSyncStore(context)
                                     store.enabled = true
@@ -1043,7 +1204,13 @@ private fun TeleCloudApp() {
                                 onBack = {
                                     if (!restoreOrigin()) cloudSearchOpen = false
                                 },
-                                onDownload = { telegramManager.downloadCloudFile(it) }
+                                onDownload = { telegramManager.downloadCloudFile(it) },
+                                onOpenFolder = { folder ->
+                                    pushOrigin()
+                                    cloudSearchOpen = false
+                                    selected = Tab.Telegram
+                                    pendingCloudFolder = folder
+                                }
                             )
                             currentRoute == "Library:Photos & videos" -> GalleryScreen(
                                 onBack = { if (!restoreOrigin()) libraryPage = null }
@@ -1097,6 +1264,21 @@ private fun TeleCloudApp() {
                                                 vaultFromSettings = false
                                                 settingsOpen = true
                                             }
+                                        },
+                                        creationContext = libraryPage,
+                                        onOpenCloudFile = { file ->
+                                            openCloudFile(
+                                                file,
+                                                telegramAuthState.value.cloudFiles
+                                            )
+                                        },
+                                        onOpenVaultSettings = {
+                                            // No standalone vault settings
+                                            // screen exists yet; Settings
+                                            // holds the vault row and PIN
+                                            // flow, so sliders land there
+                                            // instead of doing nothing.
+                                            settingsOpen = true
                                         }
                                         )
                                     }
@@ -1113,6 +1295,8 @@ private fun TeleCloudApp() {
                                             folderStack = folderStack.take(index + 1)
                                         },
                                         onOpen = { doc, siblings -> openDocument(doc, siblings) },
+                                        telegramConnected = telegramConnected,
+                                        onConnectTelegram = { selectTab(Tab.Telegram) },
                                         onUploadSelected = { documents ->
                                             uploadScope.launch {
                                                 val prepared = mutableListOf<Pair<String, String>>()
@@ -1144,10 +1328,18 @@ private fun TeleCloudApp() {
                                     )
                                     Tab.Telegram -> if (telegramConnected && !otpSuccessHold) {
                                         SavedMessagesScreen(
+                                            savedOpenSignal = savedOpenSignal,
+                                            pendingFolder = pendingCloudFolder,
+                                            onPendingFolderConsumed = {
+                                                pendingCloudFolder = null
+                                            },
+                                            onOpenCloudFile = { file, siblings ->
+                                                openCloudFile(file, siblings)
+                                            },
                                             scrollState = cloudScrollState,
                                             scrollTopSignal = scrollTopSignals[Tab.Telegram] ?: 0,
                                             originalQuality = appSettings.originalQuality,
-                                            onBackHome = { goBackToTab(Tab.Home) },
+                                            onBackHome = { selectTab(Tab.Home) },
                                             onOpenOverview = {
                                                 pushOrigin()
                                                 overviewOpen = true
@@ -1179,9 +1371,6 @@ private fun TeleCloudApp() {
                                                 cloudGalleryOpen = true
                                             },
                                             onOpenMusic = {
-                                                // UI file: music belongs to
-                                                // the Home section, Back
-                                                // returns to the cloud.
                                                 pushOrigin()
                                                 selected = Tab.Home
                                                 libraryPage = "Music"
@@ -1273,7 +1462,31 @@ private fun TeleCloudApp() {
                                         rootUri = rootUri,
                                         onChooseFolder = { folderPicker.launch(rootUri) },
                                         telegramConnected = telegramConnected,
-                                        onConnectTelegram = { selectTab(Tab.Telegram) }
+                                        onConnectTelegram = { selectTab(Tab.Telegram) },
+                                        onOpenGallery = {
+                                            pushOrigin()
+                                            selected = Tab.Home
+                                            libraryPage = "Photos & videos"
+                                        },
+                                        onOpenMusic = {
+                                            pushOrigin()
+                                            selected = Tab.Home
+                                            libraryPage = "Music"
+                                        },
+                                        onOpenFiles = {
+                                            pushOrigin()
+                                            selected = Tab.Files
+                                            if (folderStack.isNotEmpty()) {
+                                                folderStack =
+                                                    listOf(folderStack.first())
+                                            }
+                                        },
+                                        onOpenDeviceFolder = { folderName ->
+                                            openDeviceFolderByName(folderName)
+                                        },
+                                        onOpenDownloads = {
+                                            openDeviceFolderByName("Download")
+                                        }
                                     )
                                 }
                             }
@@ -1309,7 +1522,7 @@ private fun TeleCloudApp() {
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
                     Column(
-                        Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                        Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         val activeUpload = uploadUi
@@ -1406,6 +1619,20 @@ private fun TeleCloudApp() {
                     appSettings.responsibilityShown = true
                     showResponsibility = false
                 }
+            }
+            val pickFiles = pendingUploadPick
+            if (pickFiles != null) {
+                UploadPickSheet(
+                    title = "Upload to " +
+                        (uploadTargetFolder?.name ?: "Telegram"),
+                    files = pickFiles,
+                    originalQuality = appSettings.originalQuality,
+                    onDismiss = { pendingUploadPick = null },
+                    onUpload = { picked ->
+                        pendingUploadPick = null
+                        prepareAndUpload(picked)
+                    }
+                )
             }
             val currentUpload = uploadUi
             if (currentUpload != null && !uploadDialogHidden) {
@@ -1513,6 +1740,584 @@ private fun TcResponsibilityDialog(onDismiss: () -> Unit) {
     }
 }
 
+// ---------------- File actions sheets (UI file openFileActions) ----------------
+
+/** UI file .origbadge: check + "Original quality · no compression",
+ *  or image icon + "Compressed to save space" when the setting is off. */
+@Composable
+private fun OriginalQualityBadge(originalQuality: Boolean) {
+    val dark = isSystemInDarkTheme()
+    Box(
+        Modifier.clip(CircleShape)
+            .background(
+                if (originalQuality) {
+                    Color(0xFF1F9D55).copy(alpha = if (dark) 0.25f else 0.14f)
+                } else TcMutedNow.copy(alpha = 0.14f)
+            )
+            .padding(horizontal = 12.dp, vertical = 5.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                if (originalQuality) Icons.Default.Check else Icons.Default.Image,
+                null,
+                tint = if (originalQuality) {
+                    if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
+                } else TcMutedNow,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (originalQuality) "Original quality · no compression"
+                else "Compressed to save space",
+                color = if (originalQuality) {
+                    if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
+                } else TcMutedNow,
+                fontSize = 13.sp, fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+/** UI file generic sheet grab: 46x5, #d3dce5. */
+@Composable
+private fun TcSheetGrab() {
+    Box(
+        Modifier.padding(top = 12.dp, bottom = 16.dp)
+            .width(46.dp).height(5.dp).clip(CircleShape)
+            .background(Color(0xFFD3DCE5))
+    )
+}
+
+/** UI file .actrow: icon, title 17/600, sub 14 muted, min-height 56. */
+@Composable
+private fun TcActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            icon, null,
+            tint = if (danger) TcRed else TcInkNow,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(Modifier.width(15.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                color = if (danger) TcRed else TcInkNow, lineHeight = 20.sp
+            )
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, fontSize = 14.sp, color = TcMutedNow)
+            }
+        }
+    }
+}
+
+/** UI file confirmAction dialog: title, sub, Cancel ghost + black pill. */
+@Composable
+private fun TcConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        TcWindowBackdropBlur()
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                .clip(RoundedCornerShape(27.dp)).background(TcSheetNow)
+                .padding(21.dp)
+        ) {
+            Text(title, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
+            Spacer(Modifier.height(8.dp))
+            Text(message, fontSize = 15.5.sp, lineHeight = 22.sp, color = TcMutedNow)
+            Spacer(Modifier.height(20.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onDismiss, shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(50.dp)
+                ) { Text("Cancel", color = TcInkNow, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold) }
+                Button(
+                    onClick = onConfirm, shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                ) {
+                    Text(
+                        confirmLabel, color = TcSelectedFgNow,
+                        fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Device file actions, UI file order: Open preview, Star file,
+ * Rename, Upload to Telegram, Delete. Rows with no real backend in
+ * this app (file link, compress/extract, APK install) are left out
+ * rather than faked; see audit report.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeviceFileActionsSheet(
+    document: DocumentFile,
+    siblings: List<DocumentFile>,
+    telegramConnected: Boolean,
+    onDismiss: () -> Unit,
+    onOpen: (DocumentFile, List<DocumentFile>) -> Unit,
+    onUpload: (List<DocumentFile>) -> Unit,
+    onConnectTelegram: () -> Unit,
+    onChanged: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val name = document.name ?: "Unnamed"
+    val isFolder = document.isDirectory
+    var starred by remember(document.uri) {
+        mutableStateOf(MediaStars.isStarred(context, document.uri))
+    }
+    var renameOpen by remember { mutableStateOf(false) }
+    var deleteOpen by remember { mutableStateOf(false) }
+    val recycleOn = remember {
+        context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE)
+            .getBoolean("use_recycle_bin", true)
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+        containerColor = TcSheetNow,
+        scrimColor = Color.Black.copy(alpha = 0.45f),
+        dragHandle = { TcSheetGrab() }
+    ) {
+        TcWindowBackdropBlur()
+        Column(
+            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(name, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
+            Text(
+                if (isFolder) "Folder"
+                else fileKindOf(name, false).label + " · " + tcFormatSize(document.length()),
+                fontSize = 15.5.sp, color = TcMutedNow,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            TcActionRow(
+                Icons.Default.Visibility, "Open preview",
+                if (isFolder) "Open this folder" else "View this file"
+            ) {
+                onDismiss()
+                onOpen(document, siblings)
+            }
+            if (!isFolder) {
+                HorizontalDivider(color = TcDividerNow)
+                TcActionRow(
+                    if (starred) Icons.Default.Star else Icons.Default.StarBorder,
+                    if (starred) "Remove star" else "Star file",
+                    "Shows in Library › Starred"
+                ) {
+                    starred = MediaStars.toggle(context, document.uri)
+                    Toast.makeText(
+                        context,
+                        if (starred) "Starred" else "Star removed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onDismiss()
+                }
+            }
+            HorizontalDivider(color = TcDividerNow)
+            TcActionRow(Icons.Default.DriveFileRenameOutline, "Rename", "") {
+                renameOpen = true
+            }
+            if (!isFolder) {
+                HorizontalDivider(color = TcDividerNow)
+                TcActionRow(
+                    Icons.Default.CloudUpload, "Upload to Telegram",
+                    "Send to Saved Messages"
+                ) {
+                    onDismiss()
+                    if (telegramConnected) onUpload(listOf(document))
+                    else {
+                        Toast.makeText(
+                            context, "Connect Telegram first", Toast.LENGTH_SHORT
+                        ).show()
+                        onConnectTelegram()
+                    }
+                }
+            }
+            HorizontalDivider(color = TcDividerNow)
+            TcActionRow(
+                Icons.Default.DeleteOutline, "Delete",
+                if (!isFolder && recycleOn) "Moves to recycle bin for 30 days"
+                else if (recycleOn) "This cannot be undone."
+                else "Permanently deleted (recycle bin off)",
+                danger = true
+            ) { deleteOpen = true }
+        }
+    }
+    if (renameOpen) {
+        var newName by remember(document.uri) { mutableStateOf(name) }
+        Dialog(
+            onDismissRequest = { renameOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            TcWindowBackdropBlur()
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                    .clip(RoundedCornerShape(27.dp)).background(TcSheetNow)
+                    .padding(21.dp)
+            ) {
+                Text("Rename", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Give this " + (if (isFolder) "folder" else "file") + " a new name.",
+                    fontSize = 15.5.sp, color = TcMutedNow
+                )
+                Spacer(Modifier.height(14.dp))
+                OutlinedTextField(
+                    value = newName, onValueChange = { newName = it },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = TcCardNow,
+                        unfocusedContainerColor = TcCardNow,
+                        focusedBorderColor = TcInkNow.copy(alpha = 0.5f),
+                        cursorColor = TcInkNow
+                    )
+                )
+                Spacer(Modifier.height(20.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { renameOpen = false }, shape = CircleShape,
+                        modifier = Modifier.weight(1f).height(50.dp)
+                    ) { Text("Cancel", color = TcInkNow, fontWeight = FontWeight.SemiBold) }
+                    Button(
+                        onClick = {
+                            val value = newName.trim()
+                            if (value.isNotBlank() && value != name) {
+                                scope.launch {
+                                    val renamed = withContext(Dispatchers.IO) {
+                                        try { document.renameTo(value) }
+                                        catch (_: Exception) { false }
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (renamed) "Renamed to $value"
+                                        else "Could not rename this " +
+                                            (if (isFolder) "folder." else "file."),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (renamed) onChanged()
+                                }
+                            }
+                            renameOpen = false
+                            onDismiss()
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f).height(50.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
+                    ) {
+                        Text(
+                            "Rename", color = TcSelectedFgNow,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if (deleteOpen) {
+        TcConfirmDialog(
+            title = "Delete $name?",
+            message = if (!isFolder && recycleOn) {
+                "It stays in the recycle bin for 30 days."
+            } else "This cannot be undone.",
+            confirmLabel = "Delete",
+            onDismiss = { deleteOpen = false },
+            onConfirm = {
+                deleteOpen = false
+                scope.launch {
+                    val error = withContext(Dispatchers.IO) {
+                        if (!isFolder && recycleOn) {
+                            RecycleBinStore(context).moveToBin(
+                                ToolEntry(document, name)
+                            )
+                        } else if (document.delete()) null
+                        else "Could not delete this " +
+                            (if (isFolder) "folder." else "file.")
+                    }
+                    Toast.makeText(
+                        context,
+                        error ?: if (!isFolder && recycleOn) {
+                            "$name moved to recycle bin"
+                        } else "$name deleted permanently" +
+                            if (recycleOn) "" else " (recycle bin is off)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    if (error == null) onChanged()
+                }
+                onDismiss()
+            }
+        )
+    }
+}
+
+/**
+ * Cloud file actions, UI file order: Open preview, Star file,
+ * Download to phone, Delete. Rename, file link and compress have no
+ * real backend for cloud files and are left out, not faked.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CloudFileActionsSheet(
+    file: TelegramCloudFile,
+    onDismiss: () -> Unit,
+    onOpenPreview: () -> Unit,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val context = LocalContext.current
+    val starPrefs = remember {
+        context.getSharedPreferences("telecloud_folder_file_stars", Context.MODE_PRIVATE)
+    }
+    var starred by remember(file.messageId) {
+        mutableStateOf(
+            starPrefs.getStringSet("starred", emptySet())
+                ?.contains(file.messageId.toString()) == true
+        )
+    }
+    var deleteOpen by remember { mutableStateOf(false) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+        containerColor = TcSheetNow,
+        scrimColor = Color.Black.copy(alpha = 0.45f),
+        dragHandle = { TcSheetGrab() }
+    ) {
+        TcWindowBackdropBlur()
+        Column(
+            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(file.name, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
+            Text(
+                fileKindOf(file.name, false).label + " · " + tcFormatSize(file.size),
+                fontSize = 15.5.sp, color = TcMutedNow,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            TcActionRow(Icons.Default.Visibility, "Open preview", "View this file") {
+                onDismiss()
+                onOpenPreview()
+            }
+            HorizontalDivider(color = TcDividerNow)
+            TcActionRow(
+                if (starred) Icons.Default.Star else Icons.Default.StarBorder,
+                if (starred) "Remove star" else "Star file",
+                "Shows in Library › Starred"
+            ) {
+                val current = starPrefs.getStringSet("starred", emptySet())
+                    .orEmpty().toMutableSet()
+                starred = if (starred) {
+                    current.remove(file.messageId.toString())
+                    false
+                } else {
+                    current.add(file.messageId.toString())
+                    true
+                }
+                starPrefs.edit().putStringSet("starred", current).apply()
+                Toast.makeText(
+                    context,
+                    if (starred) "Starred" else "Star removed",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onDismiss()
+            }
+            HorizontalDivider(color = TcDividerNow)
+            TcActionRow(
+                Icons.Default.Download, "Download to phone",
+                "Save a copy in Download"
+            ) {
+                onDismiss()
+                onDownload()
+            }
+            HorizontalDivider(color = TcDividerNow)
+            TcActionRow(
+                Icons.Default.DeleteOutline, "Delete",
+                "This cannot be undone.", danger = true
+            ) { deleteOpen = true }
+        }
+    }
+    if (deleteOpen) {
+        TcConfirmDialog(
+            title = "Delete ${file.name}?",
+            message = "This cannot be undone.",
+            confirmLabel = "Delete",
+            onDismiss = { deleteOpen = false },
+            onConfirm = {
+                deleteOpen = false
+                onDismiss()
+                onDelete()
+            }
+        )
+    }
+}
+
+/** One file chosen in the system picker, shown in the UI file
+ *  multi-select upload sheet before anything uploads. */
+private data class PickedUploadFile(val uri: Uri, val name: String, val size: Long)
+
+/**
+ * UI file pickUploadFiles sheet: title "Upload to <folder|Telegram>",
+ * sub "Tap files to select", quality badge + Select all/Clear all,
+ * rows with check circles (first file pre-selected), black pill
+ * "Upload N file(s)" or disabled "Select a file".
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UploadPickSheet(
+    title: String,
+    files: List<PickedUploadFile>,
+    originalQuality: Boolean,
+    onDismiss: () -> Unit,
+    onUpload: (List<PickedUploadFile>) -> Unit
+) {
+    var selected by remember(files) { mutableStateOf(setOf(0)) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+        containerColor = TcSheetNow,
+        scrimColor = Color.Black.copy(alpha = 0.45f),
+        dragHandle = { TcSheetGrab() }
+    ) {
+        TcWindowBackdropBlur()
+        Column(
+            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(title, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
+            Text(
+                "Tap files to select", fontSize = 15.5.sp, color = TcMutedNow,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OriginalQualityBadge(originalQuality)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (selected.size == files.size) "Clear all" else "Select all",
+                    color = TcMutedNow, fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable {
+                        selected = if (selected.size == files.size) {
+                            emptySet()
+                        } else files.indices.toSet()
+                    }.padding(horizontal = 6.dp, vertical = 6.dp)
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            files.forEachIndexed { index, picked ->
+                val isSelected = index in selected
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 54.dp)
+                        .clickable {
+                            selected = if (isSelected) {
+                                selected - index
+                            } else selected + index
+                        }
+                        .padding(horizontal = 2.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FileTypeBadge(picked.name, false, size = 42)
+                    Spacer(Modifier.width(15.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            picked.name, fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold, color = TcInkNow,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            fileKindOf(picked.name, false).label +
+                                if (picked.size > 0) {
+                                    " · " + tcFormatSize(picked.size)
+                                } else "",
+                            fontSize = 14.sp, color = TcMutedNow, maxLines = 1
+                        )
+                    }
+                    Box(
+                        Modifier.size(28.dp).clip(CircleShape)
+                            .background(
+                                if (isSelected) TcSelectedNow else Color.Transparent
+                            )
+                            .border(
+                                1.5.dp,
+                                if (isSelected) TcSelectedNow else TcFaintNow,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                Icons.Default.Check, "Selected",
+                                tint = TcSelectedFgNow,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+                if (index != files.lastIndex) {
+                    HorizontalDivider(color = TcDividerNow)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Box(
+                Modifier.fillMaxWidth().height(52.dp).clip(CircleShape)
+                    .background(
+                        if (selected.isEmpty()) {
+                            TcSelectedNow.copy(alpha = 0.45f)
+                        } else TcSelectedNow
+                    )
+                    .then(
+                        if (selected.isEmpty()) Modifier
+                        else Modifier.pressScaleClick(onClick = {
+                            onUpload(files.filterIndexed { index, _ ->
+                                index in selected
+                            })
+                        })
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when {
+                            selected.isEmpty() -> "Select a file"
+                            selected.size == 1 -> "Upload 1 file"
+                            else -> "Upload ${selected.size} files"
+                        },
+                        color = TcSelectedFgNow, fontSize = 16.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
 // ---------------- Files browser ----------------
 
 private enum class SortMode { Name, Date, Size, Type }
@@ -1530,6 +2335,8 @@ private fun LocalFilesScreen(
     onChooseFolder: () -> Unit,
     onNavigate: (Int) -> Unit,
     onOpen: (DocumentFile, List<DocumentFile>) -> Unit,
+    telegramConnected: Boolean = false,
+    onConnectTelegram: () -> Unit = {},
     onUploadSelected: (List<DocumentFile>) -> Unit
 ) {
     val context = LocalContext.current
@@ -1541,9 +2348,9 @@ private fun LocalFilesScreen(
     var showSortSheet by remember { mutableStateOf(false) }
     var searching by uiState::searching
     var query by uiState::query
-    var showHidden by remember { mutableStateOf(toolPrefs.getBoolean("show_hidden_browser", false)) }
+    val showHidden = remember { toolPrefs.getBoolean("show_hidden_browser", false) }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var selectedUris by uiState::selectedUris
+    var actionsDocument by remember { mutableStateOf<DocumentFile?>(null) }
     val sheetScope = rememberCoroutineScope()
     val current = folderStack.lastOrNull()
     LaunchedEffect(scrollTopSignal) {
@@ -1552,16 +2359,13 @@ private fun LocalFilesScreen(
             else listState.animateScrollToItem(0)
         }
     }
-    LaunchedEffect(current?.uri) { selectedUris = emptySet() }
-    // Back closes folder search first, then selection, before the
-    // folder stack or tab history is touched.
+    // Back closes folder search first, before the folder stack or
+    // tab history is touched.
     TcOverlayBack(enabled = searching) {
         searching = false
         query = ""
     }
-    TcOverlayBack(enabled = selectedUris.isNotEmpty()) {
-        selectedUris = emptySet()
-    }
+
 
     var documents by remember { mutableStateOf<List<DocumentFile>?>(null) }
     LaunchedEffect(current?.uri, refreshKey) {
@@ -1593,6 +2397,19 @@ private fun LocalFilesScreen(
             else list.sortedWith(comparator.reversed())
             if (foldersFirst) sorted.sortedByDescending { it.isDirectory } else sorted
         }
+
+    // UI file tap routing: folder descends, image/video opens the
+    // viewer, anything else opens the file actions sheet.
+    fun openFromFiles(doc: DocumentFile) {
+        val kind = fileKindOf(doc.name, doc.isDirectory)
+        if (doc.isDirectory || kind == FileKind.Images ||
+            kind == FileKind.Videos
+        ) {
+            onOpen(doc, visible)
+        } else {
+            actionsDocument = doc
+        }
+    }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 112.dp)) {
         Row(
@@ -1685,40 +2502,6 @@ private fun LocalFilesScreen(
                 )
             }
         }
-        if (selectedUris.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    "${selectedUris.size} selected", fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(onClick = { selectedUris = emptySet() }) { Text("Cancel") }
-                Box(
-                    Modifier.height(48.dp).clip(CircleShape).background(TcSelectedNow)
-                        .pressScaleClick(onClick = {
-                            val docs = visible.filter { it.uri.toString() in selectedUris }
-                            selectedUris = emptySet()
-                            onUploadSelected(docs)
-                        }).padding(horizontal = 18.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
-                            modifier = Modifier.size(19.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "Upload ${selectedUris.size} to cloud", color = TcSelectedFgNow,
-                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp
-                        )
-                    }
-                }
-            }
-        }
         if (error != null) {
             Text(error, color = Color(0xFFB3261E), fontSize = 14.sp, modifier = Modifier.padding(bottom = 10.dp))
         }
@@ -1749,30 +2532,11 @@ private fun LocalFilesScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(visible, key = { it.uri.toString() }) { doc ->
-                    val isSelected = doc.uri.toString() in selectedUris
                     Column(
                         Modifier.clip(RoundedCornerShape(22.dp))
                             .background(TcCardNow.copy(alpha = 0.75f))
-                            .then(
-                                if (isSelected) Modifier.border(2.dp, TcInkNow, RoundedCornerShape(22.dp))
-                                else Modifier
-                            )
-                            .combinedClickable(
-                                onClick = {
-                                    if (selectedUris.isNotEmpty() && !doc.isDirectory) {
-                                        selectedUris = if (isSelected) {
-                                            selectedUris - doc.uri.toString()
-                                        } else selectedUris + doc.uri.toString()
-                                    } else onOpen(doc, visible)
-                                },
-                                onLongClick = {
-                                    if (!doc.isDirectory) {
-                                        selectedUris = if (isSelected) {
-                                            selectedUris - doc.uri.toString()
-                                        } else selectedUris + doc.uri.toString()
-                                    }
-                                }
-                            ).padding(start = 8.dp, end = 8.dp, top = 20.dp, bottom = 14.dp),
+                            .clickable { openFromFiles(doc) }
+                            .padding(start = 8.dp, end = 8.dp, top = 20.dp, bottom = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
@@ -1807,27 +2571,8 @@ private fun LocalFilesScreen(
                     val dateFormat = remember {
                         SimpleDateFormat("d MMM yyyy", Locale.US)
                     }
-                    val isSelected = doc.uri.toString() in selectedUris
                     WhiteCard(
-                        Modifier.fillMaxWidth().then(
-                            if (isSelected) Modifier.border(2.dp, TcInkNow, RoundedCornerShape(24.dp))
-                            else Modifier
-                        ).combinedClickable(
-                            onClick = {
-                                if (selectedUris.isNotEmpty() && !doc.isDirectory) {
-                                    selectedUris = if (isSelected) {
-                                        selectedUris - doc.uri.toString()
-                                    } else selectedUris + doc.uri.toString()
-                                } else onOpen(doc, visible)
-                            },
-                            onLongClick = {
-                                if (!doc.isDirectory) {
-                                    selectedUris = if (isSelected) {
-                                        selectedUris - doc.uri.toString()
-                                    } else selectedUris + doc.uri.toString()
-                                }
-                            }
-                        ),
+                        Modifier.fillMaxWidth().clickable { openFromFiles(doc) },
                         radius = 24.dp
                     ) {
                         Row(
@@ -1865,27 +2610,16 @@ private fun LocalFilesScreen(
                                     color = TcMutedNow, fontSize = 12.5.sp, maxLines = 1
                                 )
                             }
-                            if (isSelected) {
-                                Box(
-                                    Modifier.size(28.dp).clip(CircleShape).background(TcSelectedNow),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Default.Check, "Selected", tint = TcSelectedFgNow,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-                            } else {
-                                Box(
-                                    Modifier.size(36.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Default.MoreVert, null,
-                                        tint = TcFaintNow,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
+                            Box(
+                                Modifier.size(36.dp).clip(CircleShape)
+                                    .clickable { actionsDocument = doc },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.MoreVert, "File actions",
+                                    tint = TcFaintNow,
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                         }
                     }
@@ -1971,45 +2705,21 @@ private fun LocalFilesScreen(
                         width = 58.dp, height = 34.dp, knobSize = 28.dp
                     )
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Show hidden files", modifier = Modifier.weight(1f), fontSize = 17.sp)
-                    TcSwitch(
-                        checked = showHidden,
-                        onCheckedChange = {
-                            showHidden = it
-                            toolPrefs.edit().putBoolean("show_hidden_browser", it).apply()
-                        },
-                        width = 58.dp, height = 34.dp, knobSize = 28.dp
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().clickable {
-                        showSortSheet = false; onChooseFolder()
-                    }.padding(vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.CreateNewFolder, null, tint = TcInkNow)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        if (hasFolder) "Change folder" else "Choose folder",
-                        fontSize = 16.sp
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().clickable {
-                        showSortSheet = false; refreshKey++
-                    }.padding(vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Refresh, null, tint = TcInkNow)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Refresh", fontSize = 16.sp)
-                }
             }
         }
+    }
+
+    actionsDocument?.let { doc ->
+        DeviceFileActionsSheet(
+            document = doc,
+            siblings = visible,
+            telegramConnected = telegramConnected,
+            onDismiss = { actionsDocument = null },
+            onOpen = onOpen,
+            onUpload = onUploadSelected,
+            onConnectTelegram = onConnectTelegram,
+            onChanged = { refreshKey++ }
+        )
     }
 }
 
@@ -2026,19 +2736,26 @@ private fun SearchFilesScreen(
     telegramConnected: Boolean,
     onChooseFolder: () -> Unit,
     onOpen: (DocumentFile, List<DocumentFile>) -> Unit,
-    onOpenCloudFile: (TelegramCloudFile, List<TelegramCloudFile>) -> Unit
+    onOpenCloudFile: (TelegramCloudFile, List<TelegramCloudFile>) -> Unit,
+    onDownloadCloudFile: (TelegramCloudFile) -> Unit = {},
+    onDeleteCloudFile: (TelegramCloudFile) -> Unit = {},
+    onUploadDeviceFiles: (List<DocumentFile>) -> Unit = {},
+    onConnectTelegram: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var query by uiState::query
     var chip by uiState::chip
     var results by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+    var actionsDocument by remember { mutableStateOf<DocumentFile?>(null) }
+    var actionsCloudFile by remember { mutableStateOf<TelegramCloudFile?>(null) }
     val chips = listOf("All", "Images", "Videos", "Audio", "Docs", "Apps", "Archives", "Folders")
     LaunchedEffect(scrollTopSignal) {
         if (scrollTopSignal > 0) listState.animateScrollToItem(0)
     }
 
-    LaunchedEffect(rootUri, query, chip) {
+    LaunchedEffect(rootUri, query, chip, refreshKey) {
         val term = query.trim()
         if (rootUri == null || (term.isBlank() && chip == "All")) {
             results = emptyList()
@@ -2164,7 +2881,10 @@ private fun SearchFilesScreen(
                             val item = hit.doc
                             WhiteCard(
                                 Modifier.fillMaxWidth().animateItem(),
-                                onClick = { onOpen(item, results) },
+                                onClick = {
+                                    if (item.isDirectory) onOpen(item, results)
+                                    else actionsDocument = item
+                                },
                                 radius = 20.dp
                             ) {
                                 Row(
@@ -2196,7 +2916,7 @@ private fun SearchFilesScreen(
                             val file = hit.file
                             WhiteCard(
                                 Modifier.fillMaxWidth().animateItem(),
-                                onClick = { onOpenCloudFile(file, cloudResults) },
+                                onClick = { actionsCloudFile = file },
                                 radius = 20.dp
                             ) {
                                 Row(
@@ -2240,6 +2960,27 @@ private fun SearchFilesScreen(
                 }
             }
         }
+    }
+    actionsDocument?.let { doc ->
+        DeviceFileActionsSheet(
+            document = doc,
+            siblings = results,
+            telegramConnected = telegramConnected,
+            onDismiss = { actionsDocument = null },
+            onOpen = onOpen,
+            onUpload = onUploadDeviceFiles,
+            onConnectTelegram = onConnectTelegram,
+            onChanged = { refreshKey++ }
+        )
+    }
+    actionsCloudFile?.let { file ->
+        CloudFileActionsSheet(
+            file = file,
+            onDismiss = { actionsCloudFile = null },
+            onOpenPreview = { onOpenCloudFile(file, cloudResults) },
+            onDownload = { onDownloadCloudFile(file) },
+            onDelete = { onDeleteCloudFile(file) }
+        )
     }
 }
 
@@ -2379,7 +3120,7 @@ private fun ConnectTelegramScreen(
             Modifier.fillMaxSize()
                 .padding(horizontal = 22.dp).padding(bottom = 104.dp)
         ) {
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(30.dp))
             Box(
                 Modifier.size(62.dp).clip(CircleShape).background(TcSelectedNow).riseIn(0),
                 contentAlignment = Alignment.Center
@@ -3264,6 +4005,10 @@ private data class CloudDetailTarget(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SavedMessagesScreen(
+    savedOpenSignal: Int = 0,
+    pendingFolder: TeleCloudFolder? = null,
+    onPendingFolderConsumed: () -> Unit = {},
+    onOpenCloudFile: (TelegramCloudFile, List<TelegramCloudFile>) -> Unit = { _, _ -> },
     scrollState: ScrollState,
     scrollTopSignal: Int,
     originalQuality: Boolean,
@@ -3302,6 +4047,13 @@ private fun SavedMessagesScreen(
     var editingFolder by remember { mutableStateOf<TeleCloudFolder?>(null) }
     var gridView by remember { mutableStateOf(false) }
     var sortBySize by remember { mutableStateOf(false) }
+    // Standalone Saved Messages screen (UI file data-screen="saved"),
+    // opened from the Cloud root row or the Overview tile.
+    var savedOpen by remember { mutableStateOf(false) }
+    var savedSearching by remember { mutableStateOf(false) }
+    var savedQuery by remember { mutableStateOf("") }
+    var actionsCloudFile by remember { mutableStateOf<TelegramCloudFile?>(null) }
+    var actionsSiblings by remember { mutableStateOf<List<TelegramCloudFile>>(emptyList()) }
 
     LaunchedEffect(scrollTopSignal) {
         if (scrollTopSignal > 0) scrollState.animateScrollTo(0)
@@ -3491,6 +4243,33 @@ private fun SavedMessagesScreen(
     // System Back inside a group/folder returns one level, never to
     // Home or tab history.
     TcOverlayBack(enabled = detail != null) { backFromDetail() }
+    // Saved Messages back returns to Cloud; its search bar closes
+    // first (registered last, popped first).
+    TcOverlayBack(enabled = savedOpen) {
+        savedOpen = false
+        savedSearching = false
+        savedQuery = ""
+        refreshStructure()
+    }
+    TcOverlayBack(enabled = savedOpen && savedSearching) {
+        savedSearching = false
+        savedQuery = ""
+    }
+    LaunchedEffect(savedOpenSignal) {
+        if (savedOpenSignal > 0) {
+            detail = null
+            savedOpen = true
+            loadSaved(0L)
+        }
+    }
+    LaunchedEffect(pendingFolder) {
+        val folder = pendingFolder
+        if (folder != null) {
+            savedOpen = false
+            openFolder(folder)
+            onPendingFolderConsumed()
+        }
+    }
 
     LaunchedEffect(Unit) {
         refreshStructure()
@@ -3626,7 +4405,12 @@ private fun SavedMessagesScreen(
                     items(shown, key = { it.messageId }) { file ->
                         Column(
                             Modifier.clip(RoundedCornerShape(20.dp))
-                                .background(TcCardNow).padding(12.dp),
+                                .background(TcCardNow)
+                                .clickable {
+                                    actionsCloudFile = file
+                                    actionsSiblings = shown
+                                }
+                                .padding(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             CloudFileThumb(
@@ -3664,7 +4448,13 @@ private fun SavedMessagesScreen(
             else -> {
                 Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     shown.forEach { file ->
-                        WhiteCard(Modifier.fillMaxWidth()) {
+                        WhiteCard(
+                            Modifier.fillMaxWidth(),
+                            onClick = {
+                                actionsCloudFile = file
+                                actionsSiblings = shown
+                            }
+                        ) {
                             Row(
                                 Modifier.fillMaxWidth().padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -3699,34 +4489,11 @@ private fun SavedMessagesScreen(
                                         )
                                     }
                                 }
-                                if (file.progress == 100 &&
-                                    file.downloadedPath.isNotBlank()
-                                ) {
-                                    IconButton(onClick = { onSaveToDevice(file) }) {
-                                        Icon(Icons.Default.SaveAlt, "Save to device")
-                                    }
-                                } else {
-                                    IconButton(
-                                        onClick = { onDownload(file.fileId) },
-                                        enabled = file.progress !in 1..99
-                                    ) {
-                                        Icon(
-                                            if (file.progress in 1..99) {
-                                                Icons.Default.Downloading
-                                            } else Icons.Default.Download,
-                                            "Download"
-                                        )
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { deleteFile(chatId, file, inSaved) }
-                                ) {
-                                    Icon(
-                                        Icons.Default.DeleteOutline,
-                                        "Delete from Telegram",
-                                        tint = Color(0xFFB3261E)
-                                    )
-                                }
+                                Icon(
+                                    Icons.Default.MoreVert, "File actions",
+                                    tint = TcFaintNow,
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                         }
                     }
@@ -3747,6 +4514,266 @@ private fun SavedMessagesScreen(
                 }
             }
         }
+    }
+
+    if (savedOpen) {
+        // UI file Saved Messages screen: back to Cloud, title with
+        // green dot and count, search toggle with inline bar, black
+        // wide Upload pill, message cards with Download/Saved pill.
+        val savedShown = savedFiles.filter {
+            savedQuery.isBlank() || it.name.contains(savedQuery, true)
+        }
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp).padding(bottom = 112.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BlackCircleButton(
+                    Icons.Default.ChevronLeft, "Back to Cloud",
+                    {
+                        savedOpen = false
+                        savedSearching = false
+                        savedQuery = ""
+                        refreshStructure()
+                    },
+                    size = 42
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    HandHeading("Saved Messages", size = 27)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(9.dp).clip(CircleShape)
+                                .background(TcGreen)
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            "${savedFiles.size} files · synced",
+                            color = TcMutedNow, fontSize = 13.sp, maxLines = 1
+                        )
+                    }
+                }
+                BlackCircleButton(
+                    Icons.Default.Search, "Search saved",
+                    {
+                        savedSearching = !savedSearching
+                        if (!savedSearching) savedQuery = ""
+                    },
+                    size = 42
+                )
+            }
+            AnimatedVisibility(
+                visible = savedSearching,
+                enter = fadeIn(tween(300, easing = TcScreenEase)) +
+                    slideInVertically(tween(300, easing = TcScreenEase)) { it / 3 },
+                exit = fadeOut(tween(180))
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 14.dp).height(48.dp)
+                        .clip(CircleShape).background(TcCardNow)
+                        .padding(start = 17.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.Search, null, tint = TcFaintNow,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    BasicTextField(
+                        value = savedQuery, onValueChange = { savedQuery = it },
+                        modifier = Modifier.weight(1f), singleLine = true,
+                        textStyle = TextStyle(color = TcInkNow, fontSize = 16.sp),
+                        cursorBrush = SolidColor(TcInkNow),
+                        decorationBox = { inner ->
+                            if (savedQuery.isEmpty()) {
+                                Text(
+                                    "Search Saved Messages", color = TcFaintNow,
+                                    fontSize = 16.sp
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                }
+            }
+            Box(
+                Modifier.fillMaxWidth().height(52.dp).clip(CircleShape)
+                    .background(TcSelectedNow)
+                    .pressScaleClick(onClick = { onUpload(null, null) }),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Upload to Saved Messages", color = TcSelectedFgNow,
+                        fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            if (savedLoading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = TcInkNow)
+                Spacer(Modifier.height(12.dp))
+            }
+            when {
+                savedShown.isEmpty() && savedLoading -> CloudSkeletonRows()
+                savedShown.isEmpty() && savedError.isNotBlank() -> {
+                    EmptyState(
+                        Icons.Default.CloudOff, "Could not load files", savedError
+                    )
+                    Box(
+                        Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        OutlinedButton(
+                            onClick = { loadSaved(0L) }, shape = CircleShape
+                        ) { Text("Retry", color = TcInkNow) }
+                    }
+                }
+                savedShown.isEmpty() && savedQuery.isNotBlank() -> EmptyState(
+                    Icons.Default.Search, "No matches",
+                    "Nothing in Saved Messages matches that."
+                )
+                savedShown.isEmpty() -> EmptyState(
+                    Icons.Default.Cloud, "No files in Saved Messages",
+                    "Upload a file to store it in your Telegram account."
+                )
+                else -> Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                    savedShown.forEach { file ->
+                        val downloaded = file.progress == 100 ||
+                            (file.downloadedPath.isNotBlank() &&
+                                File(file.downloadedPath).isFile)
+                        WhiteCard(Modifier.fillMaxWidth(), radius = 24.dp) {
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    FileTypeBadge(file.name, false, size = 48)
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            file.name, fontSize = 17.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            fileKindOf(file.name, false).label +
+                                                " · " + tcFormatSize(file.size),
+                                            color = TcMutedNow, fontSize = 14.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Box(
+                                        Modifier.clip(CircleShape)
+                                            .background(
+                                                if (downloaded) {
+                                                    Color(0xFF1F9D55)
+                                                        .copy(alpha = 0.14f)
+                                                } else TcSelectedNow
+                                            )
+                                            .pressScaleClick(onClick = {
+                                                if (downloaded) {
+                                                    onOpenCloudFile(
+                                                        file, savedShown
+                                                    )
+                                                } else if (file.progress !in 1..99) {
+                                                    onDownload(file.fileId)
+                                                }
+                                            })
+                                            .padding(
+                                                horizontal = 16.dp, vertical = 9.dp
+                                            )
+                                    ) {
+                                        Row(
+                                            verticalAlignment =
+                                                Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                if (downloaded) {
+                                                    Icons.Default.Check
+                                                } else Icons.Default.Download,
+                                                null,
+                                                tint = if (downloaded) {
+                                                    Color(0xFF0A6E3E)
+                                                } else TcSelectedFgNow,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(Modifier.width(7.dp))
+                                            Text(
+                                                if (downloaded) "Saved"
+                                                else "Download",
+                                                color = if (downloaded) {
+                                                    Color(0xFF0A6E3E)
+                                                } else TcSelectedFgNow,
+                                                fontSize = 14.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                                if (file.progress in 1..99) {
+                                    Spacer(Modifier.height(8.dp))
+                                    LinearProgressIndicator(
+                                        progress = { file.progress / 100f },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = TcInkNow
+                                    )
+                                }
+                                Spacer(Modifier.height(9.dp))
+                                Row(Modifier.fillMaxWidth()) {
+                                    Text(
+                                        "Saved Messages", color = TcMutedNow,
+                                        fontSize = 13.5.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    val whenText = if (downloaded &&
+                                        file.downloadedPath.isNotBlank()
+                                    ) {
+                                        val modified = File(file.downloadedPath)
+                                            .lastModified()
+                                        if (modified > 0) {
+                                            SimpleDateFormat(
+                                                "d MMM", Locale.US
+                                            ).format(Date(modified))
+                                        } else ""
+                                    } else ""
+                                    if (whenText.isNotBlank()) {
+                                        Text(
+                                            whenText, color = TcMutedNow,
+                                            fontSize = 13.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (savedCanLoadMore) {
+                        OutlinedButton(
+                            onClick = { loadSaved(savedNextFrom) },
+                            enabled = !savedLoading,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                if (savedLoading) "Loading older files"
+                                else "Load older files",
+                                color = TcInkNow
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 
     Column(
@@ -3858,35 +4885,6 @@ private fun SavedMessagesScreen(
                     Text("New folder", color = TcInkNow, fontWeight = FontWeight.SemiBold)
                 }
             }
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.clip(CircleShape)
-                    .background(
-                        if (originalQuality) Color(0xFF1F9D55).copy(alpha = 0.14f)
-                        else TcMutedNow.copy(alpha = 0.14f)
-                    )
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.HighQuality, null,
-                        tint = if (originalQuality) Color(0xFF0D7A4B) else TcMutedNow,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (originalQuality) "Original quality" else "Original quality off",
-                        color = if (originalQuality) Color(0xFF0D7A4B) else TcMutedNow,
-                        fontSize = 13.sp, fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-            Spacer(Modifier.width(10.dp))
-            Text(
-                "Select one or more files", color = TcMutedNow, fontSize = 13.sp
-            )
         }
         if (detail != null) {
             Spacer(Modifier.height(14.dp))
@@ -4184,18 +5182,45 @@ private fun SavedMessagesScreen(
             }
 
             SectionLabel("Saved Messages")
-            FileList(
-                files = savedFiles,
-                chatId = TelegramClientHub.get(context).savedMessagesChatIdOrZero,
-                loading = savedLoading,
-                error = savedError,
-                canLoadMore = savedCanLoadMore,
-                emptyTitle = "No files in Saved Messages",
-                emptySubtitle = "Upload a file to store it in your Telegram account.",
-                inSaved = true,
-                onRetry = { loadSaved(0L) },
-                onLoadMore = { loadSaved(savedNextFrom) }
-            )
+            WhiteCard(
+                Modifier.fillMaxWidth(),
+                onClick = {
+                    savedOpen = true
+                    loadSaved(0L)
+                }
+            ) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFFE3EEFF)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Send, null, tint = Color(0xFF2F6FE0),
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(13.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Saved Messages", fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "${savedFiles.size} files · synced",
+                            color = TcMutedNow, fontSize = 12.5.sp
+                        )
+                    }
+                    Icon(
+                        Icons.Default.ChevronRight, null, tint = TcFaintNow,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
         } else {
             if (subFolders.isNotEmpty()) {
                 Row(
@@ -4288,6 +5313,22 @@ private fun SavedMessagesScreen(
                 onLoadMore = { detail?.let { loadDetail(it, detailNextFrom) } }
             )
         }
+    }
+
+    actionsCloudFile?.let { file ->
+        val detailChatId = when {
+            detail?.kind == CloudDetailKind.FOLDER ->
+                detail?.folderId?.let { storage.folderMapping(it)?.roomChatId }
+                    ?: 0L
+            else -> detail?.chatId ?: 0L
+        }
+        CloudFileActionsSheet(
+            file = file,
+            onDismiss = { actionsCloudFile = null },
+            onOpenPreview = { onOpenCloudFile(file, actionsSiblings) },
+            onDownload = { onDownload(file.fileId) },
+            onDelete = { deleteFile(detailChatId, file, inSaved = false) }
+        )
     }
 
     if (showCreateFolder) {
@@ -4400,6 +5441,7 @@ private data class UploadUiState(
     val total: Int,
     val index: Int,
     val fileName: String,
+    val destination: String = "Saved Messages",
     /** Per-file percent 0..100, or -1 when the fallback path has none. */
     val percent: Int,
     val phase: UploadUiPhase,
@@ -4421,10 +5463,30 @@ private fun UploadCloudDialog(
     onRetry: () -> Unit
 ) {
     val dark = isSystemInDarkTheme()
+    val context = LocalContext.current
     var appeared by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { appeared = true }
     val done = state.phase == UploadUiPhase.Done
     val failed = state.phase == UploadUiPhase.Failed
+    // UI file beats: Processing / Almost there… 980ms, then Uploaded,
+    // auto-close 1650ms with the uploaded toast. No Done button.
+    var processing by remember { mutableStateOf(false) }
+    LaunchedEffect(done) {
+        if (done) {
+            processing = true
+            delay(if (animationsEnabled) 980 else 160)
+            processing = false
+            delay(if (animationsEnabled) 1650 else 400)
+            Toast.makeText(
+                context,
+                if (state.total > 1) {
+                    "Uploaded ${state.total} files to Telegram"
+                } else "Uploaded to Telegram",
+                Toast.LENGTH_SHORT
+            ).show()
+            onClose()
+        }
+    }
     val percentShown = when {
         done -> 100
         state.phase == UploadUiPhase.FileDone -> 100
@@ -4500,44 +5562,22 @@ private fun UploadCloudDialog(
             ) {
                 Text(
                     when {
-                        done -> "Upload complete"
-                        failed -> "Upload failed"
-                        state.total > 1 -> "Uploading ${state.index + 1} of ${state.total}"
-                        else -> "Uploading to your cloud"
+                        processing -> "Processing"
+                        done -> "Uploaded"
+                        failed -> "Connection dropped"
+                        else -> "Uploading"
                     },
                     fontSize = 19.sp, fontWeight = FontWeight.Bold,
                     color = if (dark) Color(0xFFEEF3FA) else TcInkNow,
                     textAlign = TextAlign.Center
                 )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    Modifier.clip(CircleShape)
-                        .background(
-                            if (state.originalQuality) {
-                                Color(0xFF1F9D55).copy(alpha = if (dark) 0.25f else 0.14f)
-                            } else TcMutedNow.copy(alpha = 0.16f)
-                        )
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.HighQuality, null,
-                            tint = if (state.originalQuality) {
-                                if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
-                            } else TcMutedNow,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (state.originalQuality) "Original quality"
-                            else "Original quality off",
-                            color = if (state.originalQuality) {
-                                if (dark) Color(0xFF7FE3AE) else Color(0xFF0D7A4B)
-                            } else TcMutedNow,
-                            fontSize = 13.sp, fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
+                Text(
+                    "to " + state.destination,
+                    color = if (dark) Color(0xFFC7D3E2) else TcMutedNow,
+                    fontSize = 15.sp, textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(4.dp))
+                OriginalQualityBadge(state.originalQuality)
 
                 // Stage: cloud on top, file card rising into its mouth
                 Box(
@@ -4752,12 +5792,7 @@ private fun UploadCloudDialog(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        when {
-                                            failed -> "Could not upload"
-                                            state.phase == UploadUiPhase.Preparing -> "Preparing"
-                                            state.total > 1 -> "File ${state.index + 1} of ${state.total}"
-                                            else -> "To your Telegram cloud"
-                                        },
+                                        fileKindOf(state.fileName, false).label,
                                         color = if (dark) Color(0xFFC7D3E2) else TcMutedNow,
                                         fontSize = 13.sp, maxLines = 1
                                     )
@@ -4787,13 +5822,21 @@ private fun UploadCloudDialog(
 
                 Text(
                     when {
-                        done -> state.message.ifBlank { "Saved to your Telegram cloud" }
-                        failed -> state.message.ifBlank {
-                            "Check your connection and try again."
+                        processing -> "Almost there…"
+                        done -> state.message.ifBlank {
+                            (if (state.total > 1) {
+                                "${state.total} files saved"
+                            } else "Saved") + " in your Telegram cloud" +
+                                if (state.originalQuality) {
+                                    " · Original quality"
+                                } else ""
                         }
-                        state.phase == UploadUiPhase.Preparing -> "Preparing your files"
-                        percentShown < 0 -> "Uploading to Saved Messages"
-                        else -> "Keep TeleCloud open while it uploads"
+                        failed -> state.fileName +
+                            " is back on this phone, nothing was lost."
+                        state.total > 1 ->
+                            "Uploading ${state.index + 1} of ${state.total} · " +
+                                state.fileName
+                        else -> "Uploading " + state.fileName + "…"
                     },
                     color = when {
                         done -> if (dark) Color(0xFF5FD598) else Color(0xFF0D7A4B)
@@ -4822,16 +5865,14 @@ private fun UploadCloudDialog(
                             modifier = Modifier.weight(1f).height(52.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
                         ) {
-                            Icon(Icons.Default.Refresh, null, tint = TcSelectedFgNow, modifier = Modifier.size(19.dp))
+                            Icon(Icons.Default.CloudUpload, null, tint = TcSelectedFgNow, modifier = Modifier.size(19.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Retry", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold)
                         }
                     } else if (done) {
-                        Button(
-                            onClick = onClose, shape = CircleShape,
-                            modifier = Modifier.fillMaxWidth().height(52.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                        ) { Text("Done", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
+                        // UI file: no actions while Uploaded shows;
+                        // the dialog auto-closes with the toast.
+                        Spacer(Modifier.fillMaxWidth().height(52.dp))
                     } else {
                         OutlinedButton(
                             onClick = onHide, shape = CircleShape,

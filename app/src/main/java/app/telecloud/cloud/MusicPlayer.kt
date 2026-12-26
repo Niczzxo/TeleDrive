@@ -94,6 +94,7 @@ class MusicController(private val appContext: Context) : PlaybackClient {
     val repeat: Boolean get() = repeatMode != 0
     var speed by mutableFloatStateOf(1f)
     var sleepMinutes by mutableIntStateOf(0)
+    var sleepAtEndOfSong by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var autoPlayNext by mutableStateOf(true)
     var abPointAMs: Long? = null
@@ -160,6 +161,15 @@ class MusicController(private val appContext: Context) : PlaybackClient {
                 }
                 setOnCompletionListener {
                     when {
+                        sleepAtEndOfSong -> {
+                            sleepAtEndOfSong = false
+                            this@MusicController.isPlaying = false
+                            Toast.makeText(
+                                appContext, "Sleep timer: playback stopped",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            PlaybackHub.refresh()
+                        }
                         repeatMode == 2 -> { it.seekTo(0); it.start() }
                         autoPlayNext || repeatMode == 1 -> next()
                         else -> {
@@ -360,7 +370,7 @@ private fun loadSongs(context: Context): List<Song> {
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idCol)
             val rawPath = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
-            val folder = rawPath.trim('/').substringAfterLast('/').ifBlank { "Music" }
+            val folder = rawPath.trim('/').ifBlank { "Music" }
             songs.add(
                 Song(
                     id = id,
@@ -535,7 +545,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     val all = songs.orEmpty()
     val sorted = when (sortBy) {
         "Artist" -> all.sortedBy { it.artist.lowercase() }
-        "Duration" -> all.sortedByDescending { it.durationMs }
+        "Duration" -> all.sortedBy { it.durationMs }
         else -> all.sortedBy { it.title.lowercase() }
     }
     val filtered = if (query.isBlank()) sorted else sorted.filter {
@@ -561,7 +571,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                HandHeading("Music", size = 32)
+                HandHeading("Music", size = 27)
                 Text("${all.size} songs", color = TcMutedNow, fontSize = 14.sp)
             }
             BlackCircleButton(Icons.Default.Search, "Search songs", { searching = !searching })
@@ -570,10 +580,22 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             Box {
                 BlackCircleButton(Icons.Default.Sort, "Sort", { sortMenu = true })
                 DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                    listOf("Title", "Artist", "Duration").forEach { option ->
+                    listOf(
+                        "Title" to "Title A-Z",
+                        "Artist" to "Artist",
+                        "Duration" to "Duration (short first)"
+                    ).forEach { (option, label) ->
                         DropdownMenuItem(
-                            text = { Text("Sort by $option") },
-                            onClick = { sortBy = option; sortMenu = false }
+                            text = { Text(label) },
+                            trailingIcon = {
+                                if (sortBy == option) Icon(Icons.Default.Check, null)
+                            },
+                            onClick = {
+                                sortBy = option; sortMenu = false
+                                Toast.makeText(
+                                    context, "Songs sorted", Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         )
                     }
                 }
@@ -659,7 +681,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                             Icon(Icons.Default.ArrowBack, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp)); Text("All $chip")
                         }
-                        Text(groupKey!!, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(groupKey!!.substringAfterLast('/'), fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
                 when {
@@ -766,8 +788,20 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                         }
                                         Spacer(Modifier.width(13.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(name, fontWeight = FontWeight.SemiBold, fontSize = 16.5.sp, color = TcInkNow, maxLines = 1)
-                                            Text("${groupSongs.size} songs", color = TcMutedNow, fontSize = 13.5.sp)
+                                            Text(
+                                                if (chip == "Folders") {
+                                                    name.substringAfterLast('/')
+                                                } else name,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 16.5.sp, color = TcInkNow, maxLines = 1
+                                            )
+                                            Text(
+                                                if (chip == "Folders") {
+                                                    "${groupSongs.size} songs · " +
+                                                        "Internal Storage/$name"
+                                                } else "${groupSongs.size} songs",
+                                                color = TcMutedNow, fontSize = 13.5.sp, maxLines = 1
+                                            )
                                         }
                                         Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                                     }
@@ -776,8 +810,8 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                         }
                     }
                     visibleSongs.isEmpty() -> EmptyState(
-                        Icons.Default.Search, "Nothing here",
-                        "No songs match this view."
+                        Icons.Default.Search, "No songs found",
+                        "Try another title or artist."
                     )
                     else -> {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -820,7 +854,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                             Icon(Icons.Default.MoreVert, "Song options", tint = TcMutedNow)
                                         }
                                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                            DropdownMenuItem(text = { Text("Play") }, onClick = {
+                                            DropdownMenuItem(text = { Text("Play now") }, onClick = {
                                                 menu = false; controller.playQueue(visibleSongs, i)
                                             })
                                             DropdownMenuItem(text = { Text("Play next") }, onClick = {
@@ -831,11 +865,8 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                                 menu = false; controller.addToQueue(song)
                                                 Toast.makeText(context, "Added to queue", Toast.LENGTH_SHORT).show()
                                             })
-                                            DropdownMenuItem(text = { Text("Add to playlist") }, onClick = {
-                                                menu = false; playlistTarget = song
-                                            })
                                             DropdownMenuItem(
-                                                text = { Text(if (song.id in favourites) "Remove favourite" else "Add favourite") },
+                                                text = { Text(if (song.id in favourites) "Remove favourite" else "Favourite") },
                                                 onClick = {
                                                     menu = false
                                                     val adding = song.id !in favourites
@@ -848,6 +879,32 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                                     ).show()
                                                 }
                                             )
+                                            DropdownMenuItem(text = { Text("Add to playlist") }, onClick = {
+                                                menu = false; playlistTarget = song
+                                            })
+                                            DropdownMenuItem(text = { Text("Share song") }, onClick = {
+                                                menu = false
+                                                try {
+                                                    val send = android.content.Intent(
+                                                        android.content.Intent.ACTION_SEND
+                                                    ).apply {
+                                                        type = "audio/*"
+                                                        putExtra(
+                                                            android.content.Intent.EXTRA_STREAM,
+                                                            song.uri
+                                                        )
+                                                        addFlags(
+                                                            android.content.Intent
+                                                                .FLAG_GRANT_READ_URI_PERMISSION
+                                                        )
+                                                    }
+                                                    context.startActivity(
+                                                        android.content.Intent.createChooser(
+                                                            send, "Share song"
+                                                        )
+                                                    )
+                                                } catch (_: Exception) { }
+                                            })
                                         }
                                     }
                                 }
@@ -881,7 +938,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                     }
                     OutlinedTextField(
                         value = newName, onValueChange = { newName = it.take(60) },
-                        label = { Text("New playlist name") }, singleLine = true,
+                        placeholder = { Text("e.g. Evening drive") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -906,13 +963,17 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
         AlertDialog(
             shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { creatingPlaylist = false },
-            title = { TcWindowBackdropBlur(); Text("Create playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
+            title = { TcWindowBackdropBlur(); Text("New playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
-                OutlinedTextField(
-                    value = newName, onValueChange = { newName = it.take(60) },
-                    label = { Text("Playlist name") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)
-                )
+                Column {
+                    Text("Name your playlist.", color = TcMutedNow, fontSize = 14.sp)
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = newName, onValueChange = { newName = it.take(60) },
+                        placeholder = { Text("e.g. Evening drive") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -1032,6 +1093,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         playerSettings = next
         controller.applySpeed(next.speed)
         controller.setSleepTimer(sleepTimerMinutes(next.sleepTimerLabel))
+        controller.sleepAtEndOfSong = next.sleepTimerLabel == "End of current song"
         controller.autoPlayNext = next.autoPlayNext
         controller.abPointAMs = next.abPointAMs
         controller.abPointBMs = next.abPointBMs
@@ -1047,15 +1109,27 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         while (true) { controller.refreshPosition(); delay(400) }
     }
 
-    // Now Playing is navy in the UI file in both themes, with plain
-    // (non-glass) 46dp buttons. Its sheets use the dark player sheet.
-    val darkTheme = true
-    val npInk = Color.White
-    val npMuted = Color(0xFF93A5BC)
-    val npGlass = Color.Transparent
-    val npGlassBorder = Color.Transparent
+    // Now Playing follows the theme in the UI file: pale surface with
+    // glass buttons in light mode, navy in dark mode. Its sheets use
+    // the same light or dark player sheet as the video player.
+    val darkTheme = LocalTcDarkTheme.current
+    val npInk = if (darkTheme) Color.White else Color(0xFF12171B)
+    val npMuted = if (darkTheme) Color(0xFFB7C6DA) else Color(0xFF4E5A68)
+    val npGlass = if (darkTheme) Color.Transparent else Color.White.copy(alpha = 0.65f)
+    val npGlassBorder = if (darkTheme) {
+        Color.Transparent
+    } else {
+        Color(0xFF12171B).copy(alpha = 0.12f)
+    }
+    val npHeartTint = if (darkTheme) Color(0xFFDBE4F0) else Color(0xFF333E4B)
+    val npControlTint = if (darkTheme) Color(0xFFE6EDF7) else Color(0xFF12171B)
+    val npBottomTint = if (darkTheme) Color(0xFFA9BCD4) else Color(0xFF333E4B)
     val npBackground = Brush.verticalGradient(
-        listOf(Color(0xFF101D38), Color(0xFF0A1428))
+        if (darkTheme) {
+            listOf(Color(0xFF0E1A33), Color(0xFF081020))
+        } else {
+            listOf(Color(0xFFEEF1F4), Color(0xFFD7DEE5))
+        }
     )
     Column(
         Modifier.fillMaxSize().background(npBackground)
@@ -1099,7 +1173,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             NpGlassButton(
                 icon = if (song.id in favourites) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                 description = "Favourite",
-                tint = if (song.id in favourites) Color(0xFFEC5F9E) else Color(0xFFDBE4F0),
+                tint = if (song.id in favourites) Color(0xFFEC5F9E) else npHeartTint,
                 glass = npGlass, border = npGlassBorder
             ) {
                 favourites = if (song.id in favourites) favourites - song.id else favourites + song.id
@@ -1107,15 +1181,26 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             }
             NpGlassButton(
                 icon = Icons.Default.PlaylistAdd, description = "Add to playlist",
-                tint = Color(0xFFDBE4F0), glass = npGlass, border = npGlassBorder
+                tint = npHeartTint, glass = npGlass, border = npGlassBorder
             ) { showAddPlaylist = true }
         }
         if (controller.queue.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "${controller.index + 1} of ${controller.queue.size}",
-                color = Color(0xFF71839C),
+                color = if (darkTheme) Color(0xFFA9BCD4) else Color(0xFF5B6672),
                 fontSize = 14.5.sp
+            )
+        }
+        if (controller.sleepAtEndOfSong || controller.sleepMinutes > 0) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (controller.sleepAtEndOfSong) {
+                    "Sleep timer: end of this song"
+                } else {
+                    "Sleep timer: stops in ${controller.sleepMinutes} min"
+                },
+                color = npMuted, fontSize = 14.5.sp
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -1130,9 +1215,13 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 scrubbing = null
             },
             colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = Color.White,
-                inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+                thumbColor = if (darkTheme) Color.White else Color(0xFF12171B),
+                activeTrackColor = if (darkTheme) Color.White else TcBlue,
+                inactiveTrackColor = if (darkTheme) {
+                    Color.White.copy(alpha = 0.22f)
+                } else {
+                    Color(0xFF12171B).copy(alpha = 0.18f)
+                }
             )
         )
         Row(Modifier.fillMaxWidth()) {
@@ -1147,7 +1236,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         ) {
             NpGlassButton(
                 Icons.Default.Shuffle, "Shuffle",
-                tint = if (controller.shuffle) TcBlue else Color(0xFFE6EDF7),
+                tint = if (controller.shuffle) TcBlue else npControlTint,
                 glass = npGlass, border = npGlassBorder
             ) {
                 controller.shuffle = !controller.shuffle
@@ -1158,11 +1247,11 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 ).show()
             }
             NpGlassButton(
-                Icons.Default.SkipPrevious, "Previous", tint = Color(0xFFE6EDF7),
+                Icons.Default.SkipPrevious, "Previous", tint = npControlTint,
                 glass = npGlass, border = npGlassBorder, iconSize = 29
             ) { controller.previous() }
             NpGlassButton(
-                Icons.Default.Replay10, "Back 10 seconds", tint = Color(0xFFE6EDF7),
+                Icons.Default.Replay10, "Back 10 seconds", tint = npControlTint,
                 glass = npGlass, border = npGlassBorder, iconSize = 28
             ) { controller.seekBy(-10_000) }
             Box(
@@ -1184,18 +1273,18 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 )
             }
             NpGlassButton(
-                Icons.Default.Forward10, "Forward 10 seconds", tint = Color(0xFFE6EDF7),
+                Icons.Default.Forward10, "Forward 10 seconds", tint = npControlTint,
                 glass = npGlass, border = npGlassBorder, iconSize = 28
             ) { controller.seekBy(10_000) }
             NpGlassButton(
-                Icons.Default.SkipNext, "Next", tint = Color(0xFFE6EDF7),
+                Icons.Default.SkipNext, "Next", tint = npControlTint,
                 glass = npGlass, border = npGlassBorder, iconSize = 29
             ) { controller.next() }
             NpGlassButton(
                 if (controller.repeatMode == 2) Icons.Default.RepeatOne
                 else Icons.Default.Repeat,
                 "Repeat",
-                tint = if (controller.repeat) TcBlue else Color(0xFFE6EDF7),
+                tint = if (controller.repeat) TcBlue else npControlTint,
                 glass = npGlass, border = npGlassBorder
             ) {
                 controller.repeatMode = (controller.repeatMode + 1) % 3
@@ -1218,7 +1307,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         ) {
             Box(
                 Modifier.size(46.dp).clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
+                    .background(if (darkTheme) Color.White.copy(alpha = 0.12f) else Color(0xFF12171B).copy(alpha = 0.08f))
                     .pressScaleClick(onClick = {
                         // UI file: tap cycles 0.75 / 1 / 1.25 / 1.5 / 2.
                         // The full speed sheet stays in More.
@@ -1234,25 +1323,25 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "${formatSpeed(controller.speed)}×", color = Color.White,
+                    "${formatSpeed(controller.speed)}×", color = npInk,
                     fontWeight = FontWeight.Bold, fontSize = 14.sp
                 )
             }
             NpGlassButton(
-                Icons.Default.GraphicEq, "Equalizer", tint = Color(0xFFA9BCD4),
+                Icons.Default.GraphicEq, "Equalizer", tint = npBottomTint,
                 glass = npGlass, border = npGlassBorder
             ) { showEqualizer = true }
             NpGlassButton(
                 Icons.Default.Bedtime, "Sleep timer",
-                tint = if (controller.sleepMinutes > 0) TcBlue else Color(0xFFA9BCD4),
+                tint = if (controller.sleepMinutes > 0 || controller.sleepAtEndOfSong) TcBlue else npBottomTint,
                 glass = npGlass, border = npGlassBorder
             ) { showSleep = true }
             NpGlassButton(
-                Icons.Default.QueueMusic, "Queue", tint = Color(0xFFA9BCD4),
+                Icons.Default.QueueMusic, "Queue", tint = npBottomTint,
                 glass = npGlass, border = npGlassBorder
             ) { showQueue = true }
             NpGlassButton(
-                Icons.Default.MoreVert, "More", tint = Color(0xFFA9BCD4),
+                Icons.Default.MoreVert, "More", tint = npBottomTint,
                 glass = npGlass, border = npGlassBorder
             ) { showAudioMore = true }
         }
@@ -1262,8 +1351,15 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         AlertDialog(
             shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
             onDismissRequest = { showQueue = false },
-            title = { TcWindowBackdropBlur(); Text("Queue (${controller.queue.size})") },
+            title = { TcWindowBackdropBlur(); Text("Queue") },
             text = {
+                Column {
+                Text(
+                    "${controller.queue.size} songs" +
+                        if (controller.shuffle) " · shuffle on" else "",
+                    color = TcMutedNow, fontSize = 14.sp
+                )
+                Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     itemsIndexed(controller.queue, key = { _, s -> s.id }) { i, queued ->
                         Row(
@@ -1282,6 +1378,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                             Text(formatDuration(queued.durationMs), color = TcMutedNow, fontSize = 12.sp)
                         }
                     }
+                }
                 }
             },
             confirmButton = { TextButton(onClick = { showQueue = false }) { Text("Close") } }
@@ -1349,7 +1446,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                     }
                     OutlinedTextField(
                         value = newName, onValueChange = { newName = it.take(60) },
-                        label = { Text("New playlist name") }, singleLine = true,
+                        placeholder = { Text("e.g. Evening drive") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }

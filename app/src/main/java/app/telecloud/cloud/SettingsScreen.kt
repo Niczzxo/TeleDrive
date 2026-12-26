@@ -48,7 +48,7 @@ class AppSettings(context: Context) {
         set(value) = prefs.edit().putString("theme", value).apply()
     // Mode: Light, Dark or System default (Theme sheet in Settings).
     var themeMode: String
-        get() = prefs.getString("theme_mode", "System default") ?: "System default"
+        get() = prefs.getString("theme_mode", "Light") ?: "Light"
         set(value) = prefs.edit().putString("theme_mode", value).apply()
     var dynamicColours: Boolean
         get() = prefs.getBoolean("dynamic_colours", false)
@@ -137,7 +137,7 @@ fun SettingsScreen(
     var themeSheetOpen by remember { mutableStateOf(false) }
     var infoPage by remember { mutableStateOf<String?>(null) }
     var cacheSize by remember { mutableLongStateOf(-1L) }
-    // App lock PIN flow: null, "set" or "confirm".
+    // App lock PIN flow: null, "set", "confirm" or "off".
     var pinStep by remember { mutableStateOf<String?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var firstPin by remember { mutableStateOf("") }
@@ -262,7 +262,7 @@ fun SettingsScreen(
             dynamicColours
         ) {
             dynamicColours = it; settings.dynamicColours = it; onAppearanceChanged()
-            toast(if (it) "Dynamic colours on" else "Dynamic colours off")
+            toast(if (it) "Dynamic colours on, wallpaper palette applied" else "Dynamic colours off")
         }
         SettingsToggleRow(
             Icons.Default.AutoAwesome, "Animations",
@@ -280,7 +280,7 @@ fun SettingsScreen(
         ) {
             showHidden = it
             toolPrefs.edit().putBoolean("show_hidden_browser", it).apply()
-            toast(if (it) "Hidden files shown" else "Hidden files hidden")
+            toast(if (it) "Hidden files now show in Files" else "Hidden files hidden in Files")
         }
         SettingsToggleRow(
             Icons.Default.SortByAlpha, "Show file extensions",
@@ -297,7 +297,7 @@ fun SettingsScreen(
             useRecycleBin = it
             toolPrefs.edit().putBoolean("use_recycle_bin", it).apply()
             toast(
-                if (it) "Recycle bin on, deleted files are kept for 30 days"
+                if (it) "Deleted files go to the recycle bin"
                 else "Recycle bin off, deletes are permanent"
             )
         }
@@ -307,7 +307,7 @@ fun SettingsScreen(
         ) {
             confirmDeleting = it
             toolPrefs.edit().putBoolean("confirm_before_deleting", it).apply()
-            toast(if (it) "Delete confirmation on" else "Delete confirmation off")
+            toast(if (it) "TeleCloud will ask before deleting" else "Delete confirmation off")
         }
 
         SettingsLabel("Security")
@@ -319,8 +319,8 @@ fun SettingsScreen(
             if (turningOn) {
                 pinEntry = ""; firstPin = ""; pinStep = "set"
             } else {
-                appLock = false; settings.appLock = false; settings.setAppLockPin(null)
-                toast("App lock off")
+                // Turning app lock off asks for the PIN first (UI file).
+                pinEntry = ""; firstPin = ""; pinStep = "off"
             }
         }
         SettingsGlassRow(
@@ -332,7 +332,7 @@ fun SettingsScreen(
         SettingsLabel("Sharing")
         SettingsGlassRow(
             icon = Icons.Default.Link, title = "File links",
-            subtitle = if (telegramConnected) "Create links people can open"
+            subtitle = if (telegramConnected) "Links you created: copy, see downloads, or turn them off"
             else "Connect Telegram to create file links",
             onClick = { infoPage = "filelinks" }
         )
@@ -344,7 +344,7 @@ fun SettingsScreen(
         ) {
             wifiOnly = it
             toolPrefs.edit().putBoolean("upload_wifi_only", it).apply()
-            toast(if (it) "Uploads on Wi-Fi only" else "Uploads can use mobile data")
+            toast(if (it) "Uploads on Wi-Fi only" else "Uploads allowed on mobile data")
         }
         SettingsToggleRow(
             Icons.Default.HighQuality, "Original quality",
@@ -352,20 +352,20 @@ fun SettingsScreen(
             originalQuality
         ) {
             originalQuality = it; settings.originalQuality = it
-            toast(if (it) "Original quality on" else "Original quality off")
+            toast(if (it) "Original quality on, no compression" else "Original quality off, uploads compressed")
         }
 
         SettingsLabel("Folder sync")
         SettingsGlassRow(
             icon = Icons.Default.Sync, title = "Assign a folder to sync",
-            subtitle = if (telegramConnected) "Back up a folder automatically to Telegram."
+            subtitle = if (telegramConnected) "Keep a device folder backed up automatically."
             else "Connect Telegram to back up a folder automatically.",
             onClick = onChooseSyncFolder
         )
-        SectionLabel("Backup")
+        SettingsLabel("Backup")
         AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
 
-        SectionLabel("TeleCloud storage in Telegram")
+        SettingsLabel("TeleCloud storage in Telegram")
         TeleCloudStorageSetupCard(
             telegramConnected = telegramConnected,
             onConnectTelegram = onConnectTelegram
@@ -377,9 +377,13 @@ fun SettingsScreen(
             subtitle = when {
                 cacheSize < 0 -> "Measuring…"
                 cacheSize == 0L -> "No downloaded cloud files on this phone yet."
-                else -> "${tcFormatSize(cacheSize)} in cache"
+                else -> "Using ${tcFormatSize(cacheSize)} · Opened cloud files kept on this phone. Your files stay safe in Telegram."
             },
             onClick = {
+                if (cacheSize == 0L) {
+                    toast("Download cache is already empty")
+                    return@SettingsGlassRow
+                }
                 scope.launch {
                     val freed = withContext(Dispatchers.IO) {
                         val before = directorySize(context.cacheDir)
@@ -422,21 +426,11 @@ fun SettingsScreen(
             onClick = { infoPage = "about" },
             tileContent = { TeleCloudLogo(Modifier.size(47.dp)) }
         )
-
-        SettingsLabel("Account")
+        Spacer(Modifier.height(10.dp))
         if (telegramConnected) {
-            SettingsGlassRow(
-                icon = Icons.Default.Send,
-                title = accountName.ifBlank { "Telegram connected" },
-                subtitle = "Files live in your own Telegram account",
-                onClick = null,
-                trailing = {
-                    Box(Modifier.size(10.dp).clip(CircleShape).background(TcGreen))
-                }
-            )
             Box(
                 Modifier.fillMaxWidth().heightIn(min = 58.dp)
-                    .border(1.5.dp, TcRed, CircleShape)
+                    .border(1.5.dp, TcRed.copy(alpha = 0.42f), CircleShape)
                     .tcPressableGlass(
                         CircleShape, onSignOut,
                         fillColors = listOf(
@@ -449,8 +443,8 @@ fun SettingsScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "Sign out of Telegram", color = TcRed, fontSize = 16.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    "Sign out of Telegram", color = TcRed, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         } else {
@@ -571,14 +565,23 @@ fun SettingsScreen(
             onDismissRequest = { pinStep = null; pinEntry = ""; firstPin = "" },
             title = {
                 TcWindowBackdropBlur()
-                Text(if (confirming) "Confirm your PIN" else "Set an app lock PIN")
+                Text(
+                    when {
+                        pinStep == "off" -> "Turn off app lock"
+                        confirming -> "Confirm your PIN"
+                        else -> "Set an app lock PIN"
+                    }
+                )
             },
             text = {
                 Column {
                     Text(
-                        if (confirming) "Enter the same PIN again to turn app lock on."
-                        else "Choose a PIN of at least 4 digits. TeleCloud will " +
-                            "also ask for fingerprint, face or screen lock when it opens.",
+                        when {
+                            pinStep == "off" -> "Enter your PIN to confirm."
+                            confirming -> "Enter the same PIN again to turn app lock on."
+                            else -> "Choose a PIN of at least 4 digits. TeleCloud will " +
+                                "also ask for fingerprint, face or screen lock when it opens."
+                        },
                         fontSize = 14.sp, lineHeight = 20.sp
                     )
                     Spacer(Modifier.height(14.dp))
@@ -598,6 +601,17 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     when {
+                        pinStep == "off" -> {
+                            if (settings.checkAppLockPin(pinEntry)) {
+                                appLock = false; settings.appLock = false
+                                settings.setAppLockPin(null)
+                                pinStep = null; pinEntry = ""; firstPin = ""
+                                toast("App lock off")
+                            } else {
+                                toast("Wrong PIN, try again")
+                                pinEntry = ""
+                            }
+                        }
                         pinEntry.length < 4 -> toast("PIN must be at least 4 digits")
                         !confirming -> {
                             firstPin = pinEntry; pinEntry = ""; pinStep = "confirm"
@@ -613,7 +627,7 @@ fun SettingsScreen(
                             toast("App lock is on")
                         }
                     }
-                }) { Text(if (confirming) "Turn on" else "Continue") }
+                }) { Text(when { pinStep == "off" -> "Turn off"; confirming -> "Turn on"; else -> "Continue" }) }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -642,27 +656,37 @@ private fun SettingsInfoPage(
         "support" -> "Contact support"
         else -> "File links"
     }
+    val subtitle = when (page) {
+        "privacy" -> "How TeleCloud handles your data"
+        "about" -> "Version $appVersion"
+        "support" -> "Replies appear in the app"
+        else -> "Anyone with the link can download"
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp).padding(bottom = 184.dp)
     ) {
-        Box(Modifier.padding(top = 18.dp)) {
-            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack, size = 52)
+        Row(
+            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                HandHeading(title, size = 27)
+                Text(subtitle, color = palette.muted, fontSize = 13.5.sp)
+            }
         }
-        Text(
-            title,
-            fontWeight = FontWeight.ExtraBold, fontSize = 42.sp,
-            lineHeight = 44.sp, letterSpacing = (-0.84).sp, color = palette.ink,
-            modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 22.dp)
-        )
         when (page) {
             "privacy" -> Text(
-                "Your files live in your own Telegram account and on this device. " +
-                    "TeleCloud has no server storing your files, photos or face data. " +
-                    "Face detection and photo sync run on this device; synced photos go " +
-                    "to the TeleCloud All Backup group in your Telegram once storage " +
-                    "setup is done, or to Saved Messages until then. The setup card " +
-                    "in Settings shows exactly which groups and topics exist.",
+                "Your files stay in your Telegram account. TeleCloud organises " +
+                    "them into folders, but does not keep copies on its own servers.\n\n" +
+                    "Face grouping happens on this phone. Face data never leaves " +
+                    "the device and is not uploaded.\n\n" +
+                    "Private Vault files are encrypted on-device before upload. " +
+                    "Only your PIN or recovery key can open them.\n\n" +
+                    "File links only work while you keep them turned on. Turn one " +
+                    "off and downloads stop immediately.",
                 fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
             )
             "about" -> {
@@ -674,8 +698,14 @@ private fun SettingsInfoPage(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "TeleCloud keeps your files in your own Telegram account and on " +
-                        "this device. There is no TeleCloud server storing your files.",
+                    "TeleCloud turns your Telegram account into a cloud drive: " +
+                        "folders, search, gallery, music and automatic photo backup, " +
+                        "free, with no storage cap from us.",
+                    fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Version: $appVersion\nStorage: your own Telegram account",
                     fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
                 )
                 Spacer(Modifier.height(22.dp))
@@ -687,7 +717,7 @@ private fun SettingsInfoPage(
             }
             "support" -> {
                 Text(
-                    "Message the developer · replies appear in the app",
+                    "Message the developer. Include what you tapped and what happened, screenshots help.",
                     fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
                 )
                 Spacer(Modifier.height(16.dp))
@@ -895,7 +925,7 @@ private fun SettingsToggleRow(
 private fun SettingsSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
     val palette = tcCurrentPalette()
     val knobOffset by animateDpAsState(
-        if (checked) 32.dp else 3.dp,
+        if (checked) 30.dp else 3.dp,
         tween(200, easing = TcEase), label = "settingsSwitchKnob"
     )
     Box(

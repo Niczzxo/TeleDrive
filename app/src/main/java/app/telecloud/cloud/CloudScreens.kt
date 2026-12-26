@@ -54,7 +54,7 @@ private fun cloudKind(file: TelegramCloudFile): FileKind = when {
 @Composable
 fun CloudSkeletonRows() {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        repeat(5) {
+        repeat(4) {
             WhiteCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).tcShimmer())
@@ -200,7 +200,7 @@ fun CloudOverviewScreen(
             Spacer(Modifier.height(10.dp))
             Text(tcFormatSize(knownBytes), color = Color.White, fontSize = 38.sp, fontWeight = FontWeight.Bold)
             Text(
-                "${files.size} files loaded",
+                "${files.size} files",
                 color = Color(0xFFA7B4C4), fontSize = 15.5.sp
             )
             Spacer(Modifier.height(13.dp))
@@ -213,11 +213,6 @@ fun CloudOverviewScreen(
                 LinearProgressIndicator(Modifier.fillMaxWidth(), color = Color.White)
             }
         }
-
-        SectionLabel("TeleCloud storage in Telegram")
-        TeleCloudStorageSetupCard(
-            telegramConnected = state.stage == TelegramAuthUiState.Stage.AUTHORIZED
-        )
 
         Spacer(Modifier.height(14.dp))
         WhiteCard(Modifier.fillMaxWidth()) {
@@ -286,7 +281,7 @@ fun CloudOverviewScreen(
                                 kindLabels[kind] ?: kind.label,
                                 fontWeight = FontWeight.SemiBold, fontSize = 18.sp
                             )
-                            Text("$count · $percent%", color = TcMutedNow, fontSize = 14.sp)
+                            Text("$count files · $percent%", color = TcMutedNow, fontSize = 14.sp)
                         }
                         Text(tcFormatSize(bytes), fontSize = 15.sp)
                         Spacer(Modifier.width(6.dp))
@@ -296,7 +291,7 @@ fun CloudOverviewScreen(
             }
         }
 
-        OvSectionLabel("Your folders")
+        OvSectionLabel("Largest folders")
         WhiteCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
                 if (localFolders.isEmpty()) {
@@ -306,7 +301,7 @@ fun CloudOverviewScreen(
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
-                    localFolders.take(4).forEach { folder ->
+                    localFolders.take(2).forEach { folder ->
                         Row(
                             Modifier.fillMaxWidth()
                                 .pressScaleClick(onClick = onOpenCloud)
@@ -390,6 +385,8 @@ fun CloudOverviewScreen(
                             )
                         }
                         Text(tcFormatSize(file.size), fontSize = 15.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.Default.ChevronRight, null, tint = TcMutedNow)
                     }
                 }
             }
@@ -401,8 +398,7 @@ fun CloudOverviewScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     StructureTile("Uploaded this week", "No data", Modifier.weight(1f))
                     StructureTile(
-                        "Uploaded this month · ${tcFormatSize(knownBytes)} loaded",
-                        "No data", Modifier.weight(1f)
+                        "Uploaded this month", "No data", Modifier.weight(1f)
                     )
                 }
             }
@@ -455,7 +451,7 @@ fun CloudOverviewScreen(
                         )
                         Box(
                             Modifier.clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
+                                .background(TcSelectedFgNow.copy(alpha = 0.14f))
                                 .padding(horizontal = 13.dp, vertical = 5.dp)
                         ) {
                             Text(
@@ -756,14 +752,14 @@ fun TeleCloudStorageSetupCard(
             Spacer(Modifier.height(14.dp))
             Box(
                 Modifier.fillMaxWidth().height(52.dp).clip(CircleShape)
-                    .background(if (running) TcSegmentTrack else TcInkNow)
+                    .background(if (running) TcSegmentTrackNow else TcSelectedNow)
                     .pressScaleClick(enabled = !running, onClick = { runSetup() }),
                 contentAlignment = Alignment.Center
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         if (failureMessage.isNotBlank()) Icons.Default.Refresh else Icons.Default.CloudUpload,
-                        null, tint = if (running) TcMutedNow else Color.White,
+                        null, tint = if (running) TcMutedNow else TcSelectedFgNow,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
@@ -782,7 +778,7 @@ fun TeleCloudStorageSetupCard(
                             readyGroups > 0 -> "Finish TeleCloud storage setup"
                             else -> "Set up TeleCloud storage"
                         },
-                        color = if (running) TcMutedNow else Color.White,
+                        color = if (running) TcMutedNow else TcSelectedFgNow,
                         fontWeight = FontWeight.SemiBold, fontSize = 15.sp
                     )
                 }
@@ -1053,11 +1049,11 @@ private fun StructureTile(
 ) {
     Column(
         modifier.clip(RoundedCornerShape(17.dp))
-            .background(Color(0xFFE9EEF4))
+            .background(TcSegmentTrackNow)
             .then(if (onClick != null) Modifier.pressScaleClick(onClick = onClick) else Modifier)
             .padding(horizontal = 14.dp, vertical = 13.dp)
     ) {
-        Text(value, fontWeight = FontWeight.Bold, fontSize = 21.sp)
+        Text(value, color = TcInkNow, fontWeight = FontWeight.Bold, fontSize = 21.sp)
         Text(label, color = TcMutedNow, fontSize = 13.5.sp)
     }
 }
@@ -1191,7 +1187,7 @@ fun CloudGalleryScreen(
             state.cloudLoading && media.isEmpty() -> CloudSkeletonRows()
             media.isEmpty() -> EmptyState(
                 Icons.Default.PhotoLibrary, "No cloud media yet",
-                "Photos and videos in Saved Messages will appear here."
+                "Photos and videos from your Telegram cloud will appear here."
             )
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
@@ -1203,7 +1199,7 @@ fun CloudGalleryScreen(
                     val position = media.indexOf(file)
                     Box(
                         Modifier.aspectRatio(1f).clip(RoundedCornerShape(14.dp))
-                            .background(TcSkeleton)
+                            .background(TcSkeletonNow)
                             .pressScaleClick(onClick = { viewerIndex = position }),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1221,8 +1217,6 @@ fun CloudGalleryScreen(
                                     Icons.Default.PlayArrow, null, tint = Color.White,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(Modifier.width(3.dp))
-                                Text("Video", color = Color.White, fontSize = 12.5.sp)
                             }
                         }
                     }
@@ -1404,7 +1398,10 @@ fun CloudSearchScreen(
     state: TelegramAuthUiState,
     folders: List<TeleCloudFolder>,
     onBack: () -> Unit,
-    onDownload: (Int) -> Unit
+    onDownload: (Int) -> Unit,
+    // Folder result destination. Optional so existing callers keep
+    // compiling; wire it in MainActivity to open that cloud folder.
+    onOpenFolder: (TeleCloudFolder) -> Unit = {}
 ) {
     var query by remember { mutableStateOf("") }
     var chip by remember { mutableStateOf("All") }
@@ -1422,7 +1419,7 @@ fun CloudSearchScreen(
     }
     val folderResults = folders.filter { query.isNotBlank() && it.name.contains(query, true) }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(12.dp))
@@ -1463,7 +1460,7 @@ fun CloudSearchScreen(
             )
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
                 items(folderResults, key = { "folder-${it.id}" }) { folder ->
-                    WhiteCard(Modifier.fillMaxWidth()) {
+                    WhiteCard(Modifier.fillMaxWidth(), onClick = { onOpenFolder(folder) }) {
                         Row(
                             Modifier.fillMaxWidth().padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1489,7 +1486,10 @@ fun CloudSearchScreen(
                     }
                 }
                 items(results, key = { it.messageId }) { file ->
-                    WhiteCard(Modifier.fillMaxWidth()) {
+                    WhiteCard(
+                        Modifier.fillMaxWidth(),
+                        onClick = { onDownload(file.fileId) }
+                    ) {
                         Row(
                             Modifier.fillMaxWidth().padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1516,12 +1516,12 @@ fun CloudSearchScreen(
 private fun EqualPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
         modifier.height(42.dp).clip(CircleShape)
-            .background(if (selected) TcInkNow else TcCardNow)
+            .background(if (selected) TcSelectedNow else TcCardNow)
             .pressScaleClick(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
-            label, color = if (selected) Color.White else TcInkNow,
+            label, color = if (selected) TcSelectedFgNow else TcInkNow,
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
         )
     }

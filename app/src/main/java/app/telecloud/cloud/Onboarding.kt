@@ -13,8 +13,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -36,7 +36,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -87,6 +89,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -148,11 +151,14 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
         page = next
     }
 
-    TeleCloudBackground(dark = palette.dark) {
+    val density = LocalDensity.current
+    val statusTop = with(density) { WindowInsets.statusBars.getTop(this).toDp() }
+    val topPad = (54.dp - statusTop).coerceAtLeast(0.dp)
+    val content: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize()) {
             Column(
-                Modifier.fillMaxSize().statusBarsPadding()
-                    .padding(horizontal = 24.dp).padding(top = 18.dp)
+                Modifier.fillMaxSize()
+                    .padding(horizontal = 24.dp).padding(top = topPad)
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TeleCloudLogo(Modifier.size(27.dp))
@@ -185,19 +191,20 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                         Text(
                             if (page < 4) "Skip" else "Not now",
                             fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp,
-                            color = if (palette.dark) palette.muted else Color(0xFF333E4B)
+                            color = if (palette.dark) Color(0xFFDBE7F5) else Color(0xFF333E4B)
                         )
                     }
                 }
+                Spacer(Modifier.height(2.dp))
 
                 AnimatedContent(
                     targetState = page,
                     transitionSpec = {
                         if (animationsEnabled) {
+                            val slidePx = with(density) { 10.dp.roundToPx() }
                             (fadeIn(tween(280, easing = TcEase)) +
-                                slideInHorizontally(tween(380, easing = TcEase)) { 16 }) togetherWith
-                                (fadeOut(tween(200, easing = TcEase)) +
-                                    slideOutHorizontally(tween(280, easing = TcEase)) { -16 })
+                                slideInVertically(tween(280, easing = TcEase)) { slidePx }) togetherWith
+                                fadeOut(tween(280, easing = TcEase))
                         } else {
                             fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                         }
@@ -236,6 +243,15 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                                 Modifier.height(8.dp).width(dotWidth)
                                     .clip(CircleShape)
                                     .background(if (i == page) palette.dotOn else palette.dot)
+                                    .then(
+                                        if (i != page && !palette.dark) {
+                                            Modifier.border(
+                                                1.dp,
+                                                Color(0xFF5A697A).copy(alpha = 0.18f),
+                                                CircleShape
+                                            )
+                                        } else Modifier
+                                    )
                                     .pressScaleClick(pressedScale = 0.9f) { goTo(i) }
                             )
                         }
@@ -243,7 +259,8 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                     Spacer(Modifier.weight(1f))
                     BlackCircleButton(
                         Icons.Default.ArrowForward, "Next",
-                        { goTo(page + 1) }, size = 58
+                        { goTo(page + 1) }, size = 58,
+                        iconSize = 24, iconShiftOnPress = true
                     )
                 }
             } else {
@@ -267,6 +284,12 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                 )
             }
         }
+    }
+    if (palette.dark) {
+        // UI file dark onboarding/primer: plain gradient, no colour glows.
+        Box(Modifier.fillMaxSize().background(TcDarkGradient)) { content() }
+    } else {
+        TeleCloudBackground(dark = false) { content() }
     }
 }
 
@@ -339,38 +362,53 @@ private fun OnboardingText(
     heading: String,
     body: String,
     animationsEnabled: Boolean,
-    headingTop: Int = 30
+    headingTop: Int = 32,
+    primerStyle: Boolean = false
 ) {
     val palette = tcCurrentPalette()
     var entered by remember { mutableStateOf(!animationsEnabled) }
     LaunchedEffect(Unit) { entered = true }
     val headProgress by animateFloatAsState(
         if (entered) 1f else 0f,
-        tween(if (animationsEnabled) 380 else 0, delayMillis = 50, easing = TcEase),
+        tween(
+            if (animationsEnabled) 380 else 0,
+            delayMillis = if (primerStyle) 100 else 50, easing = TcEase
+        ),
         label = "obHeading"
     )
     val subProgress by animateFloatAsState(
         if (entered) 1f else 0f,
-        tween(if (animationsEnabled) 380 else 0, delayMillis = 130, easing = TcEase),
+        tween(
+            if (animationsEnabled) 380 else 0,
+            delayMillis = if (primerStyle) 180 else 130, easing = TcEase
+        ),
         label = "obSubcopy"
     )
     Spacer(Modifier.height(headingTop.dp))
     Text(
         heading,
         fontWeight = FontWeight.ExtraBold, fontSize = 34.sp,
-        lineHeight = 39.sp, letterSpacing = (-0.68).sp, color = palette.ink,
+        lineHeight = 38.8.sp, letterSpacing = (-0.68).sp, color = palette.ink,
         modifier = Modifier.graphicsLayer {
             alpha = headProgress
-            translationX = (1f - headProgress) * 16f
+            if (primerStyle) {
+                translationY = (1f - headProgress) * 14f
+            } else {
+                translationX = (1f - headProgress) * 16f
+            }
         }
     )
     Spacer(Modifier.height(10.dp))
     Text(
-        body, color = palette.muted, fontSize = 15.sp, lineHeight = 22.sp,
+        body, color = palette.muted, fontSize = 15.sp, lineHeight = 22.5.sp,
         fontWeight = FontWeight.Medium,
         modifier = Modifier.widthIn(max = 330.dp).graphicsLayer {
             alpha = subProgress
-            translationX = (1f - subProgress) * 16f
+            if (primerStyle) {
+                translationY = (1f - subProgress) * 14f
+            } else {
+                translationX = (1f - subProgress) * 16f
+            }
         }
     )
 }
@@ -396,6 +434,8 @@ private fun MockRow(
     alpha: Float = 1f,
     skeleton: Boolean = false,
     highlight: String? = null,
+    progress: Float? = null,
+    iconScale: Float = 1f,
     trailing: @Composable () -> Unit = {}
 ) {
     val palette = tcCurrentPalette()
@@ -405,7 +445,9 @@ private fun MockRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            Modifier.size(40.dp)
+            Modifier.size(36.dp).graphicsLayer {
+                scaleX = iconScale; scaleY = iconScale
+            }
                 .tcGlassSurface(
                     RoundedCornerShape(12.dp), small = true,
                     fillColors = if (skeleton) {
@@ -417,7 +459,7 @@ private fun MockRow(
             contentAlignment = Alignment.Center
         ) {
             if (!skeleton) {
-                Icon(icon, null, tint = tileFg, modifier = Modifier.size(20.dp))
+                Icon(icon, null, tint = tileFg, modifier = Modifier.size(18.dp))
             }
         }
         Spacer(Modifier.width(11.dp))
@@ -450,7 +492,20 @@ private fun MockRow(
                     fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.ink,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
-                Text(detail, color = palette.muted, fontSize = 12.sp)
+                Text(detail, color = palette.muted, fontSize = 12.5.sp)
+                if (progress != null) {
+                    Spacer(Modifier.height(7.dp))
+                    Box(
+                        Modifier.fillMaxWidth().height(4.dp)
+                            .clip(CircleShape).background(Color(0xFFE0E7EF))
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth(progress.coerceIn(0f, 1f))
+                                .height(4.dp).clip(CircleShape)
+                                .background(palette.ink)
+                        )
+                    }
+                }
             }
         }
         trailing()
@@ -494,7 +549,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(contentAlignment = Alignment.Center) {
                 Box(
-                    Modifier.size(158.dp)
+                    Modifier.size(134.dp)
                         .tcGlassSurface(
                             CircleShape,
                             strong = complete,
@@ -514,16 +569,16 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         }
                     )
                 }
-                Canvas(Modifier.size(164.dp)) {
+                Canvas(Modifier.size(140.dp)) {
                     if (ringProgress > 0f) {
                         drawArc(
                             color = palette.ink.copy(alpha = ringAlpha),
                             startAngle = -90f,
                             sweepAngle = 360f * ringProgress,
                             useCenter = false,
-                            topLeft = Offset(4.dp.toPx(), 4.dp.toPx()),
+                            topLeft = Offset(6.dp.toPx(), 6.dp.toPx()),
                             size = androidx.compose.ui.geometry.Size(
-                                size.width - 8.dp.toPx(), size.height - 8.dp.toPx()
+                                size.width - 12.dp.toPx(), size.height - 12.dp.toPx()
                             ),
                             style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                         )
@@ -559,7 +614,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         )
                     )
                     Box(
-                        Modifier.offset(y = (98 + chipY).dp)
+                        Modifier.offset(y = (86 + chipY).dp)
                             .size(30.dp)
                             .graphicsLayer {
                                 alpha = chipAlpha
@@ -578,15 +633,9 @@ private fun BackupPage(animationsEnabled: Boolean) {
                 }
             }
         }
+        Spacer(Modifier.height(16.dp))
         Box(
             Modifier.fillMaxWidth()
-                .layout { measurable, constraints ->
-                    val placeable = measurable.measure(constraints)
-                    val overlap = 38.dp.roundToPx()
-                    layout(placeable.width, (placeable.height - overlap).coerceAtLeast(0)) {
-                        placeable.placeRelative(0, -overlap)
-                    }
-                }
                 .graphicsLayer { alpha = mockAlpha },
             contentAlignment = Alignment.Center
         ) {
@@ -602,49 +651,55 @@ private fun BackupPage(animationsEnabled: Boolean) {
                 Spacer(Modifier.height(2.dp))
                 val samples = listOf(
                     Triple(Icons.Default.Image, "Trip.jpg", "2.4 MB") to
-                        (Color(0xFFE2F4EA) to Color(0xFF178A4C)),
+                        (Color(0xFFE2F4EA) to Color(0xFF1F9D55)),
                     Triple(Icons.Default.Description, "Notes.pdf", "310 KB") to
-                        (Color(0xFFECE7FF) to Color(0xFF5B3ED6)),
+                        (Color(0xFFECE7FF) to Color(0xFF6D4FE0)),
                     Triple(Icons.Default.Videocam, "Clip.mp4", "48 MB") to
-                        (Color(0xFFFFE9E3) to Color(0xFFD95436))
+                        (Color(0xFFFFE9E3) to Color(0xFFEE6C4D))
                 )
                 samples.forEachIndexed { index, (sample, tile) ->
                     val (icon, name, size) = sample
                     val isDone = index < done
                     val isActive = index == active
                     Column {
-                        MockRow(icon, tile.first, tile.second, name, size) {
+                        MockRow(
+                            icon, tile.first, tile.second, name, size,
+                            progress = if (isActive) activeProgress else null,
+                            iconScale = if (isActive) 1.07f else 1f
+                        ) {
                             when {
-                                isDone -> Box(
-                                    Modifier.size(27.dp).clip(CircleShape)
-                                        .background(TcGreen),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Default.Check, null, tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
+                                isDone -> {
+                                    val pop = if (animationsEnabled) {
+                                        progressBetween(
+                                            t, starts[index] + 1000,
+                                            starts[index] + 1380
+                                        )
+                                    } else 1f
+                                    val tickScale = keyframe(
+                                        pop,
+                                        listOf(0f to 0.3f, 0.6f to 1.28f, 1f to 1f)
                                     )
+                                    Box(
+                                        Modifier.size(23.dp).graphicsLayer {
+                                            alpha = pop
+                                            scaleX = tickScale; scaleY = tickScale
+                                        }.clip(CircleShape)
+                                            .background(TcGreen),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Check, null, tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
                                 }
                                 isActive -> Text(
                                     "${(activeProgress * 100).toInt()}%",
-                                    color = palette.ink, fontSize = 12.sp,
+                                    color = palette.ink, fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 else -> Text(
-                                    "Waiting", color = palette.faint, fontSize = 12.sp
-                                )
-                            }
-                        }
-                        if (isActive) {
-                            Box(
-                                Modifier.padding(start = 51.dp, bottom = 4.dp)
-                                    .fillMaxWidth(0.8f).height(4.dp)
-                                    .clip(CircleShape).background(TcSegmentTrackNow)
-                            ) {
-                                Box(
-                                    Modifier.fillMaxWidth(activeProgress)
-                                        .height(4.dp).clip(CircleShape)
-                                        .background(palette.ink)
+                                    "Waiting", color = palette.faint, fontSize = 12.5.sp
                                 )
                             }
                         }
@@ -695,7 +750,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
             .padding(bottom = 116.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(30.dp))
+        Spacer(Modifier.height(24.dp))
         Row(
             Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f).height(52.dp)
                 .tcGlassSurface(CircleShape, strong = true, pressed = true, small = true)
@@ -711,7 +766,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
             Text(
                 query + if (caretOn) "|" else "",
                 color = if (effectivePhase == 0) palette.faint else palette.ink,
-                fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1
+                fontSize = 15.5.sp, fontWeight = FontWeight.Medium, maxLines = 1
             )
         }
         Spacer(Modifier.height(11.dp))
@@ -734,7 +789,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
                     ).show()
                 },
                 modifier = Modifier.fillMaxWidth(),
-                height = 36.dp, gap = 6.dp, fontSize = 13,
+                height = 36.dp, gap = 6.dp, fontSize = 13, fontSizeSp = 13.5f,
                 enabled = chipsVisible
             )
         }
@@ -742,7 +797,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
         MockCard {
             val skeleton = effectivePhase < 2
             MockRow(
-                Icons.Default.Folder, Color(0xFFFDF0D2), Color(0xFFB7791F),
+                Icons.Default.Folder, Color(0xFFFDF0D2), Color(0xFFD99A16),
                 "Holiday 2024", "Folder · 128 items",
                 alpha = if (effectivePhase == 3) 0.38f else 1f,
                 skeleton = skeleton, highlight = if (skeleton) null else "holiday"
@@ -754,7 +809,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
                 highlight = if (skeleton) null else "holiday"
             )
             MockRow(
-                Icons.Default.Description, Color(0xFFECE7FF), Color(0xFF5B3ED6),
+                Icons.Default.Description, Color(0xFFECE7FF), Color(0xFF6D4FE0),
                 "holiday_tickets.pdf", "PDF · 420 KB",
                 alpha = if (effectivePhase == 3) 0.38f else 1f,
                 skeleton = skeleton, highlight = if (skeleton) null else "holiday"
@@ -767,7 +822,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
             )
             Text(
                 "1 photo matches \u201Choliday\u201D",
-                color = palette.muted, fontSize = 14.sp,
+                color = palette.muted, fontSize = 14.5.sp,
                 modifier = Modifier.padding(top = 5.dp, bottom = 3.dp)
                     .graphicsLayer { alpha = if (effectivePhase == 3) 1f else 0f }
             )
@@ -787,7 +842,9 @@ private fun SearchPage(animationsEnabled: Boolean) {
 
 // ------------------------------------------- page 3: every file, one cloud
 
-private data class OrbitTile(val label: String, val icon: ImageVector, val color: Color)
+private data class OrbitTile(
+    val label: String, val icon: ImageVector, val color: Color, val iconSize: Int = 33
+)
 
 @Composable
 private fun FileTypesPage(animationsEnabled: Boolean) {
@@ -795,12 +852,12 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
     val popElapsed = rememberOnceElapsed(animationsEnabled, capMs = 1400)
     val loopElapsed = rememberLoopElapsed(animationsEnabled, periodMs = 4600, endValue = 2600)
     val tiles = listOf(
-        OrbitTile("Photos", Icons.Default.Image, Color(0xFF178A4C)),
-        OrbitTile("Videos", Icons.Default.Videocam, Color(0xFF5B3ED6)),
-        OrbitTile("Documents", Icons.Default.Description, Color(0xFFD63A36)),
-        OrbitTile("APK", Icons.Default.Android, Color(0xFF2E8B3E)),
-        OrbitTile("ZIP", Icons.Default.Archive, Color(0xFF96690F)),
-        OrbitTile("Music", Icons.Default.MusicNote, Color(0xFF0B8577))
+        OrbitTile("Photos", Icons.Default.Image, Color(0xFF1F9D55)),
+        OrbitTile("Videos", Icons.Default.Videocam, Color(0xFF6D4FE0)),
+        OrbitTile("Documents", Icons.Default.Description, Color(0xFFEE4440)),
+        OrbitTile("APK", Icons.Default.Android, Color(0xFF2E8B3E), iconSize = 36),
+        OrbitTile("ZIP", Icons.Default.Archive, Color(0xFFB07A1F)),
+        OrbitTile("Music", Icons.Default.MusicNote, Color(0xFF0EA393))
     )
 
     Column(
@@ -910,7 +967,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
                             ) {
                                 Icon(
                                     tile.icon, null, tint = tile.color,
-                                    modifier = Modifier.size(33.dp)
+                                    modifier = Modifier.size(tile.iconSize.dp)
                                 )
                             }
                             Text(
@@ -946,7 +1003,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
             body = "Photos, videos, music and documents stay in step, " +
                 "share anything, it travels with you.",
             animationsEnabled = animationsEnabled,
-            headingTop = 8
+            headingTop = 0
         )
     }
 }
@@ -1051,13 +1108,14 @@ private fun PrivatePage(animationsEnabled: Boolean) {
             "Nothing kept on our servers"
         )
         Column(
+            Modifier.width(IntrinsicSize.Max),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             benefits.forEachIndexed { index, text ->
                 val progress = progressBetween(elapsed, 620 + index * 160, 1070 + index * 160)
                 Row(
-                    Modifier.height(40.dp)
+                    Modifier.fillMaxWidth().height(40.dp)
                         .graphicsLayer {
                             alpha = progress
                             translationY = (1f - progress) * 12f
@@ -1090,7 +1148,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     body = "Your files stay in your Telegram account, not on " +
                         "our servers, the keys stay with you.",
                     animationsEnabled = animationsEnabled,
-                    headingTop = 36
+                    headingTop = 38
                 )
             }
         }
@@ -1139,7 +1197,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                 Modifier.size(width = 252.dp, height = 212.dp)
                     .layout { measurable, constraints ->
                         val placeable = measurable.measure(constraints)
-                        val shrink = 25.dp.roundToPx()
+                        val shrink = 24.dp.roundToPx()
                         layout(placeable.width, (placeable.height - shrink).coerceAtLeast(0)) {
                             placeable.placeRelative(0, 0)
                         }
@@ -1288,14 +1346,15 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                 "TeleCloud needs access to your storage. You can change " +
                 "this anytime in Settings.",
             animationsEnabled = animationsEnabled,
-            headingTop = 48
+            headingTop = 72,
+            primerStyle = true
         )
     }
 }
 
 /**
- * Primer Allow pill per the UI file: full width, about 58dp high
- * (9dp padding around a 40dp white badge), text and badge centred as
+ * Primer Allow pill per the UI file final: full width, 52dp high
+ * with a 36dp white badge, text and badge centred as
  * one group with an 18dp gap, press scale .975 with the badge
  * nudging right, fadeup entrance at .26s.
  */
@@ -1326,7 +1385,7 @@ private fun PrimerAllowPill(
         label = "primerAllowBadge"
     )
     Box(
-        modifier.heightIn(min = 58.dp)
+        modifier.heightIn(min = 52.dp)
             .tcGlassSurface(CircleShape, pressed = pressed, darkSurface = true, small = true)
             .graphicsLayer {
                 alpha = entrance
@@ -1334,7 +1393,7 @@ private fun PrimerAllowPill(
                 scaleX = scale; scaleY = scale
             }
             .clickable(interactionSource = interaction, indication = null) { onClick() }
-            .padding(9.dp),
+            .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -1348,13 +1407,13 @@ private fun PrimerAllowPill(
             )
             Spacer(Modifier.width(18.dp))
             Box(
-                Modifier.offset(x = badgeShift).size(40.dp).clip(CircleShape)
+                Modifier.offset(x = badgeShift).size(36.dp).clip(CircleShape)
                     .background(palette.selectedBadge),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     Icons.Default.ArrowForward, null,
-                    tint = palette.selectedBadgeFg, modifier = Modifier.size(20.dp)
+                    tint = palette.selectedBadgeFg, modifier = Modifier.size(18.dp)
                 )
             }
         }

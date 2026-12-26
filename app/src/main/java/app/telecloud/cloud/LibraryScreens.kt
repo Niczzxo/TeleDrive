@@ -293,7 +293,10 @@ fun GalleryScreen(onBack: () -> Unit) {
     fun shareSelected() {
         val uris = items.orEmpty()
             .filter { "${it.isVideo}-${it.id}" in selectedIds }.map { it.uri }
-        if (uris.isEmpty()) return
+        if (uris.isEmpty()) {
+            Toast.makeText(context, "Select items to share first", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val send = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
                 type = "*/*"
@@ -323,8 +326,45 @@ fun GalleryScreen(onBack: () -> Unit) {
         }
     }
 
+    var confirmDeleteSelected by remember { mutableStateOf(false) }
     fun deleteSelected() {
-        deleteItems(items.orEmpty().filter { "${it.isVideo}-${it.id}" in selectedIds })
+        if (selectedIds.isEmpty()) {
+            Toast.makeText(context, "Select items to delete first", Toast.LENGTH_SHORT).show()
+        } else {
+            confirmDeleteSelected = true
+        }
+    }
+    if (confirmDeleteSelected) {
+        AlertDialog(
+            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            onDismissRequest = { confirmDeleteSelected = false },
+            title = {
+                TcWindowBackdropBlur()
+                Text(
+                    "Delete ${selectedIds.size} items?",
+                    fontWeight = FontWeight.Bold, color = TcInkNow
+                )
+            },
+            text = {
+                Text(
+                    "They move to the recycle bin for 30 days.",
+                    color = TcMutedNow
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteSelected = false
+                    deleteItems(
+                        items.orEmpty().filter { "${it.isVideo}-${it.id}" in selectedIds }
+                    )
+                }) { Text("Delete", color = Color(0xFFB3261E), fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteSelected = false }) {
+                    Text("Cancel", color = TcMutedNow)
+                }
+            }
+        )
     }
 
     LaunchedEffect(granted) {
@@ -468,7 +508,7 @@ fun GalleryScreen(onBack: () -> Unit) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                HandHeading("Gallery", size = 32)
+                HandHeading("Gallery", size = 27)
                 Text(
                     when {
                         selectMode -> "${selectedIds.size} selected"
@@ -702,8 +742,7 @@ fun GalleryScreen(onBack: () -> Unit) {
             }
             visible.isEmpty() -> EmptyState(
                 Icons.Default.PhotoLibrary, "Nothing here yet",
-                if (starredOnly) "No photos match this filter."
-                else "No ${segment.lowercase()} were found on this device."
+                "No photos match this filter."
             )
             else -> {
                 val dateFormat = remember {
@@ -777,14 +816,20 @@ fun GalleryScreen(onBack: () -> Unit) {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        label, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                                        label, fontWeight = FontWeight.Bold, fontSize = 20.sp,
                                         color = TcInkNow, modifier = Modifier.weight(1f)
                                     )
                                     TextButton(onClick = {
-                                        selectMode = true
-                                        selectedIds = selectedIds +
-                                            sectionItems.map { "${it.isVideo}-${it.id}" }.toSet()
-                                    }) { Text("Select", color = TcMutedNow, fontSize = 15.sp) }
+                                        // UI file: Select toggles selecting,
+                                        // the label becomes Done while selecting.
+                                        selectMode = !selectMode
+                                        if (!selectMode) selectedIds = emptySet()
+                                    }) {
+                                        Text(
+                                            if (selectMode) "Done" else "Select",
+                                            color = TcMutedNow, fontSize = 16.sp
+                                        )
+                                    }
                                 }
                             }
                             item(key = "grid-$label") {
@@ -1104,7 +1149,7 @@ fun PeopleScreen(onBack: () -> Unit) {
             SkyCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                HandHeading("People", size = 32)
+                HandHeading("People", size = 27)
                 Text(
                     when {
                         scanning && groups.isNullOrEmpty() -> "Finding people…"
@@ -1192,13 +1237,6 @@ fun PeopleScreen(onBack: () -> Unit) {
                     )
                     Spacer(Modifier.height(12.dp))
                 }
-                Text(
-                    "Grouping is automatic and can make mistakes. Faces too unclear " +
-                        "to place go in Uncertain. Merge and Not this person " +
-                        "corrections are saved on this device and kept when photos " +
-                        "are rescanned.",
-                    color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
-                )
                 scanError?.let {
                     Spacer(Modifier.height(6.dp))
                     Text(it, color = Color(0xFFB3261E), fontSize = 13.sp)
@@ -1208,7 +1246,7 @@ fun PeopleScreen(onBack: () -> Unit) {
                     EmptyState(
                         Icons.Default.People, "No people found",
                         if (query.isNotBlank()) "No people match your search."
-                        else "Face grouping will find people in your photos."
+                        else "Scan your photos to group people by face."
                     )
                     if (query.isBlank()) {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1216,7 +1254,7 @@ fun PeopleScreen(onBack: () -> Unit) {
                                 onClick = { scope.launch { runScan(force = false) } },
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                            ) { Text("Check for new photos", color = TcSelectedFgNow) }
+                            ) { Text("Scan again", color = TcSelectedFgNow) }
                         }
                     }
                 } else {
@@ -1425,7 +1463,7 @@ private fun PersonDetail(
                 PersonActionRow(Icons.Default.VisibilityOff, "Not this person", "Remove photos that do not belong") {
                     sheet = "not"
                 }
-                PersonActionRow(Icons.Default.Share, "Share photos", "Share these photos") {
+                PersonActionRow(Icons.Default.Share, "Share photos", "Create a share link") {
                     sheet = null
                     try {
                         val send = android.content.Intent(
@@ -1661,7 +1699,7 @@ private fun FaceGroupingSettingsScreen(
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             WhiteCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
-            HandHeading("Face Grouping", size = 32)
+            HandHeading("Face Grouping", size = 27)
         }
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp))
@@ -1707,7 +1745,7 @@ private fun FaceGroupingSettingsScreen(
                     )
                     Text(
                         if (scanned == 0) "Rebuild the index to look for faces on this device."
-                        else "$scanned photos scanned · $withFaces with faces · up to date",
+                        else "$scanned photos scanned · up to date",
                         color = TcMutedNow, fontSize = 13.5.sp
                     )
                 }
@@ -1719,7 +1757,7 @@ private fun FaceGroupingSettingsScreen(
             modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = CircleShape,
             colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-        ) { Text("Rebuild index", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
+        ) { Text("Rescan photos", color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold) }
         Spacer(Modifier.height(14.dp))
         OutlinedButton(
             onClick = { confirmClear = true },
@@ -1739,18 +1777,6 @@ private fun FaceGroupingSettingsScreen(
                 color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
             )
         }
-        Spacer(Modifier.height(14.dp))
-        Row(verticalAlignment = Alignment.Top) {
-            Icon(Icons.Default.Info, null, tint = TcMutedNow, modifier = Modifier.size(19.dp))
-            Spacer(Modifier.width(9.dp))
-            Text(
-                "Grouping is automatic and can make mistakes. Faces too unclear " +
-                    "to place go in Uncertain. Use Merge and Not this person to " +
-                    "correct it. Corrections are saved on this device and kept " +
-                    "when photos are rescanned.",
-                color = TcMutedNow, fontSize = 13.sp, lineHeight = 19.sp
-            )
-        }
     }
     if (confirmClear) {
         AlertDialog(
@@ -1764,7 +1790,7 @@ private fun FaceGroupingSettingsScreen(
                     prefs.edit().clear().apply()
                     scanned = 0; withFaces = 0; peopleCount = 0
                     onClearResults()
-                }) { Text("Clear", color = Color(0xFFB3261E)) }
+                }) { Text("Clear results", color = Color(0xFFB3261E)) }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } }
         )

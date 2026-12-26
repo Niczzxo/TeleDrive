@@ -1,7 +1,6 @@
 package app.telecloud.cloud
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -148,7 +147,7 @@ fun VideoPlayerMoreSheet(
     onRotateScreen: () -> Unit = {},
     onLoadSubtitleFile: () -> Unit = {},
     trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerMoreSheet(
         isVideo = true,
@@ -195,7 +194,7 @@ fun AudioPlayerMoreSheet(
     audioSessionId: Int = 0,
     equalizerController: EqualizerController? = null,
     trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerMoreSheet(
         isVideo = false,
@@ -364,7 +363,7 @@ fun PlaybackSpeedSheet(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         PlaybackSpeedContent(state, onStateChange, colors)
@@ -378,7 +377,7 @@ fun QualitySheet(
     onDismiss: () -> Unit,
     sampleQualityLabel: String = "1080p · 30 fps · 8.0 Mbps",
     trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         QualityContent(state, onStateChange, colors, sampleQualityLabel, trackOptions)
@@ -392,7 +391,7 @@ fun SubtitlesSheet(
     onDismiss: () -> Unit,
     onLoadSubtitleFile: () -> Unit = {},
     trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         SubtitlesContent(state, onStateChange, colors, onLoadSubtitleFile, trackOptions)
@@ -405,7 +404,7 @@ fun AudioTrackSheet(
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
     trackOptions: PlayerTrackOptions = PlayerTrackOptions(),
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         AudioTrackContent(state, onStateChange, colors, trackOptions)
@@ -418,7 +417,7 @@ fun SleepTimerSheet(
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
     isVideo: Boolean = true,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         SleepTimerContent(
@@ -433,7 +432,7 @@ fun AspectRatioSheet(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         AspectRatioContent(state, onStateChange, colors)
@@ -444,7 +443,7 @@ fun AspectRatioSheet(
 fun PlayerFileInfoSheet(
     fileInfo: PlayerFileInfo,
     onDismiss: () -> Unit,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         FileInfoContent(fileInfo, colors)
@@ -456,7 +455,7 @@ fun PlayerSettingsSheet(
     state: PlayerSettingsState,
     onStateChange: (PlayerSettingsState) -> Unit,
     onDismiss: () -> Unit,
-    darkTheme: Boolean = isSystemInDarkTheme()
+    darkTheme: Boolean = LocalTcDarkTheme.current
 ) {
     PlayerSheetScaffold(darkTheme, onDismiss) { colors ->
         PlayerSettingsContent(state, onStateChange, colors)
@@ -581,13 +580,15 @@ private fun SubtitlesContent(
             onStateChange(state.copy(subtitleTrack = option))
         }
     }
-    Text(
-        trackOptions.subtitleNote,
-        color = colors.subText,
-        fontSize = 14.5.sp,
-        lineHeight = 21.sp,
-        modifier = Modifier.padding(vertical = 6.dp)
-    )
+    if (trackOptions.subtitleNote.isNotBlank()) {
+        Text(
+            trackOptions.subtitleNote,
+            color = colors.subText,
+            fontSize = 14.5.sp,
+            lineHeight = 21.sp,
+            modifier = Modifier.padding(vertical = 6.dp)
+        )
+    }
     Row(
         Modifier.fillMaxWidth()
             .clickable { onLoadSubtitleFile() }

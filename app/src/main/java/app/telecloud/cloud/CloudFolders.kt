@@ -198,7 +198,11 @@ fun CloudFoldersScreen(
         vaultKey = null
         val appContext = context.applicationContext
         vaultScope.launch(Dispatchers.IO) { wipeVaultOpenCache(appContext) }
+        val wasOpen = vaultStage == 3
         vaultStage = 0
+        if (wasOpen) {
+            Toast.makeText(context, "Vault locked", Toast.LENGTH_SHORT).show()
+        }
         onVaultClosed()
     }
     fun openVault() {
@@ -342,7 +346,7 @@ fun CloudFoldersScreen(
     }
 
     LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 20.dp),
+        Modifier.fillMaxSize().padding(horizontal = 16.dp),
         contentPadding = PaddingValues(bottom = 184.dp)
     ) {
         if (currentFolder == null) {
@@ -459,7 +463,7 @@ fun CloudFoldersScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Default.CreateNewFolder, null, tint = Color.White, modifier = Modifier.size(20.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Folder", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("New folder", color = Color.White, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                             Box(
@@ -697,10 +701,10 @@ fun CloudFoldersScreen(
                 }
                 when {
                     folderFilesLoading && sortedFiles.isEmpty() -> {
-                        Text("Syncing...", color = TcMutedNow, fontSize = 15.sp)
+                        Text("Syncing\u2026", color = TcMutedNow, fontSize = 15.sp)
                         Spacer(Modifier.height(12.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            repeat(2) {
+                            repeat(4) {
                                 Box(
                                     Modifier.fillMaxWidth().height(74.dp)
                                         .clip(RoundedCornerShape(14.dp)).tcShimmer()
@@ -730,12 +734,12 @@ fun CloudFoldersScreen(
                     sortedFiles.isEmpty() && visible.isEmpty() -> {
                         EmptyState(
                             Icons.Default.FolderOpen, "Empty folder",
-                            "No files in this folder yet. Upload a file to this cloud folder."
+                            "Upload a file to this cloud folder."
                         )
                     }
                     sortedFiles.isEmpty() -> {
                         Text(
-                            "No files in this folder yet. Upload a file to this cloud folder.",
+                            "Upload a file to this cloud folder.",
                             color = TcMutedNow, fontSize = 14.sp
                         )
                     }
@@ -798,10 +802,13 @@ fun CloudFoldersScreen(
                                                 } else TcMutedNow
                                             )
                                         }
-                                        Icon(
-                                            Icons.Default.MoreVert, null, tint = TcMutedNow,
-                                            modifier = Modifier.size(20.dp)
-                                        )
+                                        IconButton(onClick = { onOpenCloudFile(file) }) {
+                                            Icon(
+                                                Icons.Default.MoreVert, "File options",
+                                                tint = TcMutedNow,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1022,7 +1029,13 @@ fun CloudFoldersScreen(
             } else {
                 VaultPinPad(
                     onCancel = { vaultStage = 0; onVaultClosed() },
-                    onUnlocked = { key -> vaultKey = key; vaultStage = 3 }
+                    onUnlocked = { key ->
+                        vaultKey = key
+                        vaultStage = 3
+                        Toast.makeText(
+                            context, "Vault unlocked", Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 )
             }
         }
@@ -1044,8 +1057,7 @@ fun CloudFoldersScreen(
             initialName = "",
             initialColor = FolderPalette[folders.size % FolderPalette.size],
             confirmLabel = "Create",
-            initialCategory = if (parentCategory != null) null
-                else preselectedCategory.name.lowercase(),
+            initialCategory = preselectedCategory.name.lowercase(),
             onDismiss = { showCreate = false },
             onConfirm = { name, color, pickedCategory ->
                 // The picked (or inherited) category is stored on the
@@ -1523,7 +1535,11 @@ internal fun FolderEditDialog(
 ) {
     var name by remember { mutableStateOf(initialName) }
     var color by remember { mutableStateOf(initialColor) }
-    var category by remember { mutableStateOf(initialCategory) }
+    var category by remember {
+        mutableStateOf(
+            initialCategory ?: if (confirmLabel == "Create") "photos" else null
+        )
+    }
     AlertDialog(
         shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
         onDismissRequest = onDismiss,
@@ -1545,7 +1561,7 @@ internal fun FolderEditDialog(
                     label = { Text("Folder name") },
                     placeholder = { Text("Folder name") }
                 )
-                if (initialCategory != null) {
+                if (category != null) {
                     Spacer(Modifier.height(16.dp))
                     Text(
                         "What will you keep in this folder?",
@@ -1835,8 +1851,10 @@ private fun VaultIntro(onDone: () -> Unit) {
         delay(410); step = 6
         delay(850); onDone()
     }
+    val introBackground =
+        if (LocalTcDarkTheme.current) Color(0xFF0E1622) else Color(0xFFEDF1F5)
     Column(
-        Modifier.fillMaxSize().background(Color(0xFFEDF1F5))
+        Modifier.fillMaxSize().background(introBackground)
             .clickable { onDone() }
             .padding(horizontal = 30.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2101,8 +2119,8 @@ private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: (ByteArray) -> Unit) {
                         } else {
                             Box(
                                 Modifier.size(60.dp).clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.65f))
-                                    .border(1.dp, Color(0xFFD5DDE6), CircleShape)
+                                    .background(TcPaleNow)
+                                    .border(1.dp, TcDividerNow, CircleShape)
                                     .pressScaleClick(enabled = !unlocking, onClick = { press(key) }),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -2131,12 +2149,18 @@ private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: (ByteArray) -> Unit) {
 
 /** Fade-up stagger after unlock (UI file: 420ms, delays 170/240/310/360ms). */
 @Composable
-private fun VaultStagger(index: Int, content: @Composable () -> Unit) {
+private fun VaultStagger(
+    index: Int, delayMs: Long? = null, content: @Composable () -> Unit
+) {
     val animationsEnabled = LocalTcAnimationsEnabled.current
     var shown by remember { mutableStateOf(!animationsEnabled) }
     LaunchedEffect(Unit) {
         if (animationsEnabled) {
-            delay(when (index) { 0 -> 170L; 1 -> 240L; 2 -> 310L; else -> 360L })
+            delay(
+                delayMs ?: when (index) {
+                    0 -> 170L; 1 -> 240L; 2 -> 310L; else -> 360L
+                }
+            )
             shown = true
         }
     }
@@ -2312,7 +2336,8 @@ private fun VaultScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+        VaultStagger(0, 0L) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Lock vault", onClose)
             Spacer(Modifier.width(14.dp))
@@ -2330,7 +2355,9 @@ private fun VaultScreen(
                 BlackCircleButton(Icons.Default.Lock, "Lock now", onClose)
             }
         }
+        }
         // Equal Add / Lock now pills, as in the UI file
+        VaultStagger(0, 70L) {
         Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             Box(
                 Modifier.weight(1f).height(52.dp).clip(CircleShape).background(TcSelectedNow)
@@ -2356,6 +2383,8 @@ private fun VaultScreen(
                 }
             }
         }
+        }
+        VaultStagger(0, 130L) {
         Row(
             Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 11.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -2365,6 +2394,7 @@ private fun VaultScreen(
                 modifier = Modifier.weight(1f)
             )
             Text("${entries.size}", color = TcMutedNow, fontSize = 16.sp)
+        }
         }
         if (entries.isEmpty()) {
             EmptyState(
