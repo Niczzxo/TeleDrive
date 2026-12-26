@@ -25,10 +25,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
@@ -412,8 +413,8 @@ fun PhotoViewerScreen(
         val chromeSlidePx = with(LocalDensity.current) { 14.dp.roundToPx() }
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { -chromeSlidePx },
-            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { -chromeSlidePx },
+            enter = fadeIn(tween(250, easing = TcEase)) + slideInVertically(tween(250, easing = TcEase)) { -chromeSlidePx },
+            exit = fadeOut(tween(250, easing = TcEase)) + slideOutVertically(tween(250, easing = TcEase)) { -chromeSlidePx },
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Row(
@@ -603,10 +604,11 @@ fun PhotoViewerScreen(
         // Time and location caption over the photo, bottom-left like the
         // UI file, sitting above the footer actions. Hides with chrome.
         if (currentItem.dateAddedMs > 0L || currentItem.location.isNotBlank()) {
+            val captionSlidePx = with(LocalDensity.current) { 8.dp.roundToPx() }
             AnimatedVisibility(
                 visible = chromeVisible,
-                enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { chromeSlidePx },
-                exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { chromeSlidePx },
+                enter = fadeIn(tween(250, easing = TcEase)) + slideInVertically(tween(250, easing = TcEase)) { captionSlidePx },
+                exit = fadeOut(tween(250, easing = TcEase)) + slideOutVertically(tween(250, easing = TcEase)) { captionSlidePx },
                 modifier = Modifier.align(Alignment.BottomStart)
             ) {
                 Column(
@@ -673,8 +675,8 @@ fun PhotoViewerScreen(
 
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { chromeSlidePx },
-            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { chromeSlidePx },
+            enter = fadeIn(tween(250, easing = TcEase)) + slideInVertically(tween(250, easing = TcEase)) { chromeSlidePx },
+            exit = fadeOut(tween(250, easing = TcEase)) + slideOutVertically(tween(250, easing = TcEase)) { chromeSlidePx },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Row(
@@ -731,7 +733,7 @@ private fun ViewerBottomAction(
     Column(
         modifier.height(64.dp)
             .clip(RoundedCornerShape(18.dp))
-            .pressScaleClick(onClick = onClick)
+            .pressScaleClick(pressedScale = 0.97f, onClick = onClick)
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -790,7 +792,8 @@ private fun ZoomablePhoto(
     val offset = Offset(offsetXAnim.value, offsetYAnim.value)
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     val zoomScope = rememberCoroutineScope()
-    val zoomEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+    // .viewer-media transition: transform .38s var(--ease) (HTML:2861)
+    val zoomEase = TcEase
 
     fun clampedOffset(candidate: Offset, forScale: Float): Offset {
         val maxX = containerSize.width * (forScale - 1f) / 2f
@@ -812,9 +815,9 @@ private fun ZoomablePhoto(
                     onDoubleTap = { tap ->
                         zoomScope.launch {
                             if (scaleAnim.value > 1.01f) {
-                                launch { scaleAnim.animateTo(1f, tween(300, easing = zoomEase)) }
-                                launch { offsetXAnim.animateTo(0f, tween(300, easing = zoomEase)) }
-                                offsetYAnim.animateTo(0f, tween(300, easing = zoomEase))
+                                launch { scaleAnim.animateTo(1f, tween(380, easing = zoomEase)) }
+                                launch { offsetXAnim.animateTo(0f, tween(380, easing = zoomEase)) }
+                                offsetYAnim.animateTo(0f, tween(380, easing = zoomEase))
                             } else {
                                 val target = 2.5f
                                 val centre = Offset(
@@ -827,9 +830,9 @@ private fun ZoomablePhoto(
                                     ),
                                     target
                                 )
-                                launch { scaleAnim.animateTo(target, tween(300, easing = zoomEase)) }
-                                launch { offsetXAnim.animateTo(targetOffset.x, tween(300, easing = zoomEase)) }
-                                offsetYAnim.animateTo(targetOffset.y, tween(300, easing = zoomEase))
+                                launch { scaleAnim.animateTo(target, tween(380, easing = zoomEase)) }
+                                launch { offsetXAnim.animateTo(targetOffset.x, tween(380, easing = zoomEase)) }
+                                offsetYAnim.animateTo(targetOffset.y, tween(380, easing = zoomEase))
                             }
                         }
                     }
@@ -2055,8 +2058,12 @@ fun VideoViewerScreen(
         // Centre HUD pill.
         AnimatedVisibility(
             visible = hudLabel != null,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
+            // .viewer-hud transition opacity/transform .18s
+            // var(--ease), scale .94->1 (HTML:2934-2935,3128-3129)
+            enter = fadeIn(tween(180, easing = TcEase)) +
+                scaleIn(tween(180, easing = TcEase), initialScale = 0.94f),
+            exit = fadeOut(tween(180, easing = TcEase)) +
+                scaleOut(tween(180, easing = TcEase), targetScale = 0.94f),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Row(
@@ -2124,8 +2131,8 @@ fun VideoViewerScreen(
 
         AnimatedVisibility(
             visible = chromeVisible && !locked && !inPip,
-            enter = fadeIn(tween(250)),
-            exit = fadeOut(tween(250))
+            enter = fadeIn(tween(250, easing = TcEase)),
+            exit = fadeOut(tween(250, easing = TcEase))
         ) {
             Column(Modifier.fillMaxSize()) {
                 Row(
@@ -2243,7 +2250,7 @@ fun VideoViewerScreen(
                         Modifier.size(86.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.30f))
-                            .clickable { togglePlay() },
+                            .pressScaleClick(pressedScale = 0.94f, onClick = { togglePlay() }),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(

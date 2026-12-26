@@ -15,6 +15,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1853,6 +1854,10 @@ private fun VaultIntro(onDone: () -> Unit) {
     }
     val introBackground =
         if (LocalTcDarkTheme.current) Color(0xFF0E1622) else Color(0xFFEDF1F5)
+    // HTML fadeup rise is translateY(14px).
+    val risePx = with(androidx.compose.ui.platform.LocalDensity.current) {
+        14.dp.roundToPx()
+    }
     Column(
         Modifier.fillMaxSize().background(introBackground)
             .clickable { onDone() }
@@ -1861,12 +1866,37 @@ private fun VaultIntro(onDone: () -> Unit) {
         verticalArrangement = Arrangement.Center
     ) {
         Box(Modifier.size(136.dp), contentAlignment = Alignment.Center) {
-            val ring by animateFloatAsState(
-                if (step >= 1) 1.3f else 0.94f, tween(1500), label = "vaultRing"
+            // HTML vi-pulse: two rings, 1.5s ease-out, delays
+            // 1.02s (ink .34) and 1.38s (green .4), scale .94 -> 1.3,
+            // opacity .6 -> 0 by 70%.
+            var ringStep by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) {
+                delay(1020); ringStep = 1
+                delay(360); ringStep = 2
+            }
+            val ring1 by animateFloatAsState(
+                if (ringStep >= 1) 1.3f else 0.94f,
+                tween(1500, easing = TcEase), label = "vaultRing1"
+            )
+            val ring2 by animateFloatAsState(
+                if (ringStep >= 2) 1.3f else 0.94f,
+                tween(1500, easing = TcEase), label = "vaultRing2"
             )
             Box(
-                Modifier.size(122.dp).graphicsLayer { scaleX = ring; scaleY = ring }
-                    .border(2.dp, TcGreen.copy(alpha = if (step >= 1) 0f else 0.4f), CircleShape)
+                Modifier.size(122.dp).graphicsLayer {
+                    scaleX = ring1; scaleY = ring1
+                    alpha = if (ringStep >= 1) {
+                        (1f - (ring1 - 0.94f) / 0.36f).coerceIn(0f, 1f) * 0.6f
+                    } else 0f
+                }.border(2.dp, TcInkNow.copy(alpha = 0.34f), CircleShape)
+            )
+            Box(
+                Modifier.size(122.dp).graphicsLayer {
+                    scaleX = ring2; scaleY = ring2
+                    alpha = if (ringStep >= 2) {
+                        (1f - (ring2 - 0.94f) / 0.36f).coerceIn(0f, 1f) * 0.6f
+                    } else 0f
+                }.border(2.dp, TcGreen.copy(alpha = 0.4f), CircleShape)
             )
             Box(
                 Modifier.size(122.dp).clip(CircleShape).background(TcCardNow)
@@ -1875,16 +1905,30 @@ private fun VaultIntro(onDone: () -> Unit) {
             ) {
                 Icon(Icons.Default.Shield, null, tint = TcInkNow, modifier = Modifier.size(94.dp))
             }
-            Box(
-                Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 9.dp)
-                    .size(36.dp).clip(CircleShape).background(TcGreen),
-                contentAlignment = Alignment.Center
-            ) { Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
+            // HTML vi-badge: .45s spring, delay 1.12s, scale .4 rotate -18.
+            var badgeShown by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { delay(1120); badgeShown = true }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = badgeShown,
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 4.dp, bottom = 9.dp),
+                enter = fadeIn(tween(450, easing = TcSpringEasing)) +
+                    scaleIn(tween(450, easing = TcSpringEasing), initialScale = 0.4f)
+            ) {
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape).background(TcGreen),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.Lock, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
+            }
         }
         Spacer(Modifier.height(22.dp))
         listOf("AES-256 encrypted", "PIN protected", "Only you can open it")
             .forEachIndexed { index, label ->
-                AnimatedVisibility(visible = step > index, enter = fadeIn(tween(420))) {
+                AnimatedVisibility(
+                    visible = step > index,
+                    enter = fadeIn(tween(420, easing = TcSpringEasing)) +
+                        slideInVertically(tween(420, easing = TcSpringEasing)) { risePx }
+                ) {
                     Row(
                         Modifier.height(40.dp).clip(CircleShape).background(TcCardNow)
                             .padding(start = 10.dp, end = 18.dp),
@@ -1900,19 +1944,31 @@ private fun VaultIntro(onDone: () -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
-        AnimatedVisibility(visible = step >= 4, enter = fadeIn(tween(420))) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Private Vault", fontSize = 34.sp, fontWeight = FontWeight.Medium, color = TcInkNow)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Encrypted on this phone, only your PIN opens it. Never stored on our servers.",
-                    color = TcMutedNow, fontSize = 14.5.sp, lineHeight = 21.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                )
-            }
+        AnimatedVisibility(
+            visible = step >= 4,
+            enter = fadeIn(tween(420, easing = TcEase)) +
+                slideInVertically(tween(420, easing = TcEase)) { risePx }
+        ) {
+            Text("Private Vault", fontSize = 34.sp, fontWeight = FontWeight.Medium, color = TcInkNow)
+        }
+        Spacer(Modifier.height(8.dp))
+        AnimatedVisibility(
+            visible = step >= 5,
+            enter = fadeIn(tween(420, easing = TcEase)) +
+                slideInVertically(tween(420, easing = TcEase)) { risePx }
+        ) {
+            Text(
+                "Encrypted on this phone, only your PIN opens it. Never stored on our servers.",
+                color = TcMutedNow, fontSize = 14.5.sp, lineHeight = 21.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
         }
         Spacer(Modifier.height(28.dp))
-        AnimatedVisibility(visible = step >= 6, enter = fadeIn(tween(400))) {
+        AnimatedVisibility(
+            visible = step >= 6,
+            enter = fadeIn(tween(400, easing = TcEase)) +
+                slideInVertically(tween(400, easing = TcEase)) { risePx }
+        ) {
             Text("Tap to continue", color = TcMutedNow, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
         }
     }
@@ -2034,17 +2090,18 @@ private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: (ByteArray) -> Unit) {
 
     val lockBg by animateColorAsState(
         if (unlocking) TcGreen else TcDarkCard,
-        tween(if (animationsEnabled) 380 else 0), label = "vaultLockBg"
+        tween(if (animationsEnabled) 380 else 0, easing = TcEase), label = "vaultLockBg"
     )
     val ringScale by animateFloatAsState(
         if (unlocking) 1.22f else 0.92f,
-        tween(if (animationsEnabled) 580 else 0), label = "vaultLockRing"
+        tween(if (animationsEnabled) 580 else 0, easing = TcEase), label = "vaultLockRing"
     )
 
     AnimatedVisibility(
         visible = true,
         enter = if (animationsEnabled) {
-            slideInVertically(tween(520)) { it / 3 } + fadeIn(tween(320))
+            slideInVertically(tween(520, easing = TcSpringEasing)) { it / 3 } +
+                fadeIn(tween(520, easing = TcSpringEasing))
         } else fadeIn(tween(0))
     ) {
         Box(
@@ -2071,10 +2128,31 @@ private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: (ByteArray) -> Unit) {
                     Modifier.size(56.dp).clip(RoundedCornerShape(19.dp)).background(lockBg),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        if (unlocking) Icons.Default.LockOpen else Icons.Default.Lock,
-                        null, tint = Color.White, modifier = Modifier.size(27.dp)
+                    val unlockAlpha by animateFloatAsState(
+                        if (unlocking) 1f else 0f,
+                        tween(if (animationsEnabled) 380 else 0, easing = TcSpringEasing),
+                        label = "vaultLockIcon"
                     )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Lock, null, tint = Color.White,
+                            modifier = Modifier.size(27.dp).graphicsLayer {
+                                alpha = 1f - unlockAlpha
+                                rotationZ = unlockAlpha * 14f
+                                val sc = 1f - unlockAlpha * 0.28f
+                                scaleX = sc; scaleY = sc
+                            }
+                        )
+                        Icon(
+                            Icons.Default.LockOpen, null, tint = Color.White,
+                            modifier = Modifier.size(27.dp).graphicsLayer {
+                                alpha = unlockAlpha
+                                rotationZ = (1f - unlockAlpha) * -16f
+                                val sc = 0.72f + unlockAlpha * 0.28f
+                                scaleX = sc; scaleY = sc
+                            }
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -2092,8 +2170,15 @@ private fun VaultPinPad(onCancel: () -> Unit, onUnlocked: (ByteArray) -> Unit) {
                 val dots = maxOf(4, pin.length)
                 repeat(dots) { index ->
                     val full = index < pin.length
+                    val dotScale by animateFloatAsState(
+                        if (full) 1.12f else 1f,
+                        tween(if (animationsEnabled) 180 else 0, easing = TcEase),
+                        label = "vaultPinDot"
+                    )
                     Box(
-                        Modifier.size(13.dp).clip(CircleShape)
+                        Modifier.size(13.dp)
+                            .graphicsLayer { scaleX = dotScale; scaleY = dotScale }
+                            .clip(CircleShape)
                             .background(
                                 when {
                                     full && unlocking -> TcGreen
@@ -2165,9 +2250,14 @@ private fun VaultStagger(
         }
     }
     val alpha by animateFloatAsState(
-        if (shown) 1f else 0f, tween(if (animationsEnabled) 420 else 0), label = "vaultStagger"
+        if (shown) 1f else 0f,
+        tween(if (animationsEnabled) 420 else 0, easing = TcEase),
+        label = "vaultStagger"
     )
-    Box(Modifier.graphicsLayer { this.alpha = alpha; translationY = (1f - alpha) * 24f }) {
+    val risePx = with(androidx.compose.ui.platform.LocalDensity.current) { 14.dp.toPx() }
+    Box(Modifier.graphicsLayer {
+        this.alpha = alpha; translationY = (1f - alpha) * risePx
+    }) {
         content()
     }
 }

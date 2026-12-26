@@ -6,7 +6,12 @@ import android.media.audiofx.LoudnessEnhancer
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,8 +38,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -45,6 +49,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -328,18 +334,29 @@ internal fun PlayerSheetChip(
     fontSize: TextUnit = 14.sp,
     onClick: () -> Unit
 ) {
+    // .ps-chip transition background/color .18s (CSS ease),
+    // :active scale(.96) (HTML:3045-3047)
+    val chipEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+    val chipBg by animateColorAsState(
+        if (selected) TcBlue else colors.chip, tween(180, easing = chipEase),
+        label = "psChipBg"
+    )
+    val chipFg by animateColorAsState(
+        if (selected) Color.White else colors.text, tween(180, easing = chipEase),
+        label = "psChipFg"
+    )
     Box(
         modifier
             .alpha(if (enabled) 1f else 0.45f)
             .clip(CircleShape)
-            .background(if (selected) TcBlue else colors.chip)
-            .clickable(enabled = enabled) { onClick() }
+            .background(chipBg)
+            .pressScaleClick(enabled = enabled, pressedScale = 0.96f, onClick = onClick)
             .padding(horizontal = horizontalPadding, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            color = if (selected) Color.White else colors.text,
+            color = chipFg,
             fontSize = fontSize,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
@@ -412,18 +429,41 @@ internal fun PlayerSheetToggleRow(
             }
         }
         Spacer(Modifier.width(16.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = TcBlue,
-                checkedBorderColor = TcBlue,
-                uncheckedThumbColor = colors.toggleOffThumb,
-                uncheckedTrackColor = colors.toggleOffTrack,
-                uncheckedBorderColor = colors.toggleOffBorder
-            )
+        // .ps-toggle 56x32, knob 20, left 4->28, background/border
+        // .22s, knob left .22s cubic-bezier(.32,.72,.24,1)
+        // (HTML:3056-3062). Material Switch timing/size differ.
+        val toggleEase = CubicBezierEasing(0.32f, 0.72f, 0.24f, 1f)
+        val knobLeft by animateDpAsState(
+            if (checked) 28.dp else 4.dp, tween(220, easing = toggleEase),
+            label = "psToggleKnob"
         )
+        val trackColor by animateColorAsState(
+            if (checked) TcBlue else colors.toggleOffTrack,
+            tween(220, easing = toggleEase), label = "psToggleTrack"
+        )
+        val borderColor by animateColorAsState(
+            if (checked) TcBlue else colors.toggleOffBorder,
+            tween(220, easing = toggleEase), label = "psToggleBorder"
+        )
+        val knobColor by animateColorAsState(
+            if (checked) Color.White else colors.toggleOffThumb,
+            tween(220, easing = toggleEase), label = "psToggleKnobColor"
+        )
+        Box(
+            Modifier.size(width = 56.dp, height = 32.dp)
+                .clip(CircleShape)
+                .background(trackColor)
+                .border(2.dp, borderColor, CircleShape)
+                .toggleable(value = checked, role = Role.Switch) { onCheckedChange(it) }
+        ) {
+            Box(
+                Modifier.offset(x = knobLeft, y = 4.dp)
+                    .size(20.dp)
+                    .shadow(1.dp, CircleShape, clip = false)
+                    .clip(CircleShape)
+                    .background(knobColor)
+            )
+        }
     }
 }
 
@@ -578,7 +618,6 @@ internal fun EqualizerSheetContent(
                 label = name,
                 selected = state.enabled && state.preset == name,
                 colors = colors,
-                modifier = Modifier.alpha(if (state.enabled) 1f else 0.45f),
                 onClick = {
                     if (!state.enabled) {
                         Toast.makeText(

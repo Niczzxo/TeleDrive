@@ -9,6 +9,7 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloat
@@ -166,6 +167,27 @@ val TcDarkGradient = Brush.verticalGradient(
     0f to Color(0xFF131C2A),
     1f to Color(0xFF0A111E)
 )
+
+/**
+ * Top padding below the system status bar for a screen header.
+ *
+ * Inset model (do not re-derive per screen): the app is NOT
+ * edge-to-edge — MainActivity never calls enableEdgeToEdge and the
+ * theme is not translucent, so the system already places all content
+ * below the status bar and above the navigation bar, and Compose
+ * WindowInsets.statusBars / navigationBars report 0 inside the
+ * activity. The UI file's 54px screen top padding is measured from
+ * the phone's top edge and includes its 46px mock status bar
+ * (HTML:59,1619), so adding 54dp — or 54dp minus a statusBars inset
+ * that reads 0 — on top of the system inset double-counts it and
+ * leaves a ~54dp blank band under the real status bar (onboarding
+ * device bug, v0.4.5). Screens therefore use this flat 18dp below
+ * the status bar, matching every existing header (Home, Files,
+ * Gallery, Settings, Tools all sit at 18-20dp). If edge-to-edge is
+ * ever enabled, every screen must gain statusBarsPadding() in the
+ * same change; until then no screen may add it or a 54dp top pad.
+ */
+val TcScreenTopPadding = 18.dp
 
 /** Card corner radii from the UI file. */
 val TcCardRadius = 26.dp     // .card
@@ -752,7 +774,8 @@ fun Modifier.tcPressableGlass(
     fillColors: List<Color>? = null,
     borderColor: Color? = null,
     pressedScale: Float = 0.965f,
-    interactionSource: MutableInteractionSource? = null
+    interactionSource: MutableInteractionSource? = null,
+    shadowScale: Float = 1f
 ): Modifier {
     val ownInteraction = remember { MutableInteractionSource() }
     val interaction = interactionSource ?: ownInteraction
@@ -766,7 +789,8 @@ fun Modifier.tcPressableGlass(
         .tcGlassSurface(
             shape = shape, dark = dark, strong = strong, small = small,
             pressed = pressed && enabled, darkSurface = darkSurface,
-            fillColors = fillColors, borderColor = borderColor
+            fillColors = fillColors, borderColor = borderColor,
+            shadowScale = shadowScale
         )
         .graphicsLayer { scaleX = scale; scaleY = scale }
         .clickable(
@@ -792,14 +816,15 @@ fun Modifier.pressScaleClick(
         .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onClick() }
 }
 
-/** Skeleton shimmer sweep; static when animations are off. */
+/** Skeleton shimmer sweep (UI file .skel: shimmer 1.3s linear
+ *  infinite); static when animations are off. */
 @Composable
 fun Modifier.tcShimmer(): Modifier {
     if (!LocalTcAnimationsEnabled.current) return this.background(TcSkeletonNow)
     val transition = rememberInfiniteTransition(label = "tcShimmer")
     val progress by transition.animateFloat(
         initialValue = 0f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
         label = "tcShimmerProgress"
     )
     return this.drawBehind {
@@ -1223,7 +1248,7 @@ fun TcConnectPill(
 )
 
 /** Plain primary pill (no badge), UI file .blackpill 18px, press
- *  scale 0.97. [white] is the glass-white variant used on dark cards.
+ *  scale 0.965 (HTML .blackpill:active). [white] is the glass-white variant used on dark cards.
  *  [cornerRadius] 18dp + height 56dp + fontSize 16.5f is the phone
  *  Send code button, whose disabled fill is #ccd4de / #7c8794. */
 @Composable
@@ -1244,7 +1269,7 @@ fun TcBlackPill(
             .then(
                 if (enabled) Modifier.tcPressableGlass(
                     shape, onClick, enabled = true,
-                    darkSurface = !white, strong = white, small = true, pressedScale = 0.97f
+                    darkSurface = !white, strong = white, small = true, pressedScale = 0.965f
                 ) else Modifier.tcGlassSurface(
                     shape, small = true, shadowScale = 0f,
                     fillColors = listOf(Color(0xFFCCD4DE), Color(0xFFCCD4DE)),
@@ -1272,15 +1297,30 @@ fun TcBlackPill(
 fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val palette = tcCurrentPalette()
     val animationsEnabled = LocalTcAnimationsEnabled.current
+    // UI file chip/button: background-color, color and border all
+    // transition .2s --ease; nothing snaps on select.
+    val chipTween = tween<Color>(if (animationsEnabled) 200 else 0, easing = TcEase)
     val fg by animateColorAsState(
-        if (selected) palette.selectedFg else palette.ink,
-        tween(if (animationsEnabled) 200 else 0), label = "chipFg"
+        if (selected) palette.selectedFg else palette.ink, chipTween, label = "chipFg"
+    )
+    val fillTop by animateColorAsState(
+        if (selected) palette.selected[0] else palette.glass[0], chipTween, label = "chipFillTop"
+    )
+    val fillBottom by animateColorAsState(
+        if (selected) palette.selected[1] else palette.glass[1], chipTween, label = "chipFillBottom"
+    )
+    val chipBorder by animateColorAsState(
+        if (selected) {
+            if (palette.dark) Color.White.copy(alpha = 0.95f) else palette.darkLine
+        } else palette.glassLine,
+        chipTween, label = "chipBorder"
     )
     Box(
         Modifier.height(37.dp)
             .tcPressableGlass(
                 CircleShape, onClick, darkSurface = selected, small = true,
-                pressedScale = 0.94f
+                pressedScale = 0.94f,
+                fillColors = listOf(fillTop, fillBottom), borderColor = chipBorder
             )
             .padding(horizontal = 15.dp),
         contentAlignment = Alignment.Center
@@ -1313,18 +1353,44 @@ fun TcEqualPillGroup(
     ) {
         labels.forEachIndexed { index, label ->
             val selected = index == selectedIndex
+            // UI file .ob-chips .chip: background-color/color .28s
+            // --ease, press transform .16s (tcPressableGlass).
+            val animationsEnabled = LocalTcAnimationsEnabled.current
+            val pillTween = tween<Color>(
+                if (animationsEnabled) 280 else 0, easing = TcEase
+            )
+            val pillFg by animateColorAsState(
+                if (selected) palette.selectedFg else palette.ink,
+                pillTween, label = "equalPillFg"
+            )
+            val pillFillTop by animateColorAsState(
+                if (selected) palette.selected[0] else palette.glass[0],
+                pillTween, label = "equalPillFillTop"
+            )
+            val pillFillBottom by animateColorAsState(
+                if (selected) palette.selected[1] else palette.glass[1],
+                pillTween, label = "equalPillFillBottom"
+            )
+            val pillBorder by animateColorAsState(
+                if (selected) {
+                    if (palette.dark) Color.White.copy(alpha = 0.95f) else palette.darkLine
+                } else palette.glassLine,
+                pillTween, label = "equalPillBorder"
+            )
             Box(
                 Modifier.weight(1f).height(height)
                     .tcPressableGlass(
                         CircleShape, { onSelect(index) }, enabled = enabled,
-                        darkSurface = selected, small = true, pressedScale = 0.94f
+                        darkSurface = selected, small = true, pressedScale = 0.94f,
+                        fillColors = listOf(pillFillTop, pillFillBottom),
+                        borderColor = pillBorder
                     )
                     .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     label,
-                    color = if (selected) palette.selectedFg else palette.ink,
+                    color = pillFg,
                     fontSize = (fontSizeSp ?: fontSize.toFloat()).sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center
@@ -1352,20 +1418,39 @@ fun TcSegmentedTabs(
     ) {
         labels.forEachIndexed { index, label ->
             val selected = index == selectedIndex
+            // UI file .segtabs button: transition .25s; the selected
+            // surface fades in/out instead of snapping.
+            val animationsEnabled = LocalTcAnimationsEnabled.current
+            val segTween = tween<Color>(
+                if (animationsEnabled) 250 else 0, easing = TcEase
+            )
+            val segFg by animateColorAsState(
+                if (selected) palette.selectedFg else palette.navUnselected,
+                segTween, label = "segFg"
+            )
+            val segFillTop by animateColorAsState(
+                if (selected) palette.selected[0] else Color.Transparent,
+                segTween, label = "segFillTop"
+            )
+            val segFillBottom by animateColorAsState(
+                if (selected) palette.selected[1] else Color.Transparent,
+                segTween, label = "segFillBottom"
+            )
             Box(
                 Modifier.weight(1f).fillMaxHeight()
-                    .then(
-                        if (selected) Modifier.tcPressableGlass(
-                            CircleShape, { onSelect(index) },
-                            darkSurface = true, small = true, pressedScale = 0.96f
-                        ) else Modifier.pressScaleClick(pressedScale = 0.96f) { onSelect(index) }
+                    .tcPressableGlass(
+                        CircleShape, { onSelect(index) },
+                        darkSurface = selected, small = true, pressedScale = 0.96f,
+                        fillColors = listOf(segFillTop, segFillBottom),
+                        borderColor = Color.Transparent,
+                        shadowScale = if (selected) 1f else 0f
                     )
                     .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     label,
-                    color = if (selected) palette.selectedFg else palette.navUnselected,
+                    color = segFg,
                     fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
@@ -1422,19 +1507,22 @@ fun TcSwitch(
         tween(if (animationsEnabled) 300 else 0, easing = TcSpringEasing),
         label = "switchKnob"
     )
+    // UI file .switch: background-color .25s --ease, knob left .3s
+    // --spring (above). Track colour fades, never snaps.
+    val switchTween = tween<Color>(if (animationsEnabled) 250 else 0, easing = TcEase)
+    val offTrack = Color(0xFF94A3B6).copy(alpha = if (palette.dark) 0.35f else 0.60f)
+    val trackTop by animateColorAsState(
+        if (checked) palette.selected[0] else offTrack, switchTween, label = "switchTrackTop"
+    )
+    val trackBottom by animateColorAsState(
+        if (checked) palette.selected[1] else offTrack, switchTween, label = "switchTrackBottom"
+    )
     Box(
         modifier.size(width = width, height = height)
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .then(
-                if (checked) Modifier.tcGlassSurface(
-                    CircleShape, darkSurface = true, pressed = true, small = true
-                ) else Modifier.tcGlassSurface(
-                    CircleShape, pressed = true, small = true,
-                    fillColors = listOf(
-                        Color(0xFF94A3B6).copy(alpha = if (palette.dark) 0.35f else 0.60f),
-                        Color(0xFF94A3B6).copy(alpha = if (palette.dark) 0.35f else 0.60f)
-                    )
-                )
+            .tcGlassSurface(
+                CircleShape, darkSurface = checked, pressed = true, small = true,
+                fillColors = listOf(trackTop, trackBottom)
             )
             .pressScaleClick(enabled = enabled, pressedScale = 0.94f) {
                 onCheckedChange(!checked)
@@ -1466,8 +1554,8 @@ data class TcNavItem(
  * (460ms cubic-bezier(.32,.9,.26,1.05)) with the ink pill and its
  * 14.5px label revealed by animated max-width (400ms) and opacity.
  * Icon 22dp, centre plane 25dp and never a label; its selected state
- * is the 52dp sliding pill as a circle, with the 9dp green connected
- * dot. Press scale 0.93. Place with 12dp side/bottom margins.
+ * is the 52dp sliding pill as a circle, with the 10dp dot on the
+ * plane (grey disconnected, green connected). Press scale 0.93. Place with 12dp side/bottom margins.
  * [iconsOnly] is the UI file tg-icons mode on the telegram/phone
  * screens: no label ever expands. Place over the content; hide it on NO_NAV screens (onboarding,
  * primer, code, twofa, nowplaying, viewer, docviewer) at the call
@@ -1495,6 +1583,9 @@ fun TcFloatingBottomNav(
         )
         animated
     }
+    // UI file final nav: flex .46s cubic-bezier(.32,.9,.26,1.05)
+    // (weights above), label max-width .4s cubic-bezier(.32,.9,.26,1)
+    // with opacity .3s --ease, button colour .28s --ease.
     val labelProgress = items.mapIndexed { index, item ->
         val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) 1f else 0f
         val animated by animateFloatAsState(
@@ -1504,6 +1595,28 @@ fun TcFloatingBottomNav(
                 easing = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1f)
             ),
             label = "navLabel"
+        )
+        animated
+    }
+    val labelAlpha = items.mapIndexed { index, item ->
+        val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) 1f else 0f
+        val animated by animateFloatAsState(
+            target,
+            tween(if (animationsEnabled) 300 else 0, easing = TcEase),
+            label = "navLabelAlpha"
+        )
+        animated
+    }
+    val iconTints = items.mapIndexed { index, item ->
+        val selected = index == selectedIndex
+        val animated by animateColorAsState(
+            when {
+                selected -> palette.selectedFg
+                item.isCentre && !palette.dark -> TcInk
+                else -> palette.navUnselected
+            },
+            tween(if (animationsEnabled) 280 else 0, easing = TcEase),
+            label = "navIconTint"
         )
         animated
     }
@@ -1585,20 +1698,28 @@ fun TcFloatingBottomNav(
                             Box(contentAlignment = Alignment.TopEnd) {
                                 Icon(
                                     item.icon, null,
-                                    tint = when {
-                                        selected -> palette.selectedFg
-                                        item.isCentre && !palette.dark -> TcInk
-                                        else -> palette.navUnselected
-                                    },
+                                    tint = iconTints[index],
                                     modifier = Modifier.size(
                                         if (item.isCentre) 25.dp else 22.dp
                                     )
                                 )
-                                if (item.showDot) {
+                                if (item.isCentre) {
+                                    // UI file final .gdot: always
+                                    // shown, 10px, grey #8494a7 when
+                                    // disconnected, green when
+                                    // connected (showDot), top 7px.
+                                    val dotColor by animateColorAsState(
+                                        if (item.showDot) TcGreen else Color(0xFF8494A7),
+                                        tween(
+                                            if (animationsEnabled) 280 else 0,
+                                            easing = TcEase
+                                        ),
+                                        label = "navDotColor"
+                                    )
                                     Box(
-                                        Modifier.offset(x = 5.dp, y = (-4).dp)
-                                            .size(9.dp).clip(CircleShape)
-                                            .background(TcGreen)
+                                        Modifier.offset(x = 8.dp, y = (-7).dp)
+                                            .size(10.dp).clip(CircleShape)
+                                            .background(dotColor)
                                             .border(
                                                 2.dp,
                                                 when {
@@ -1616,7 +1737,7 @@ fun TcFloatingBottomNav(
                                 Box(
                                     Modifier.widthIn(max = (92f * labelProgress[index]).dp)
                                         .clip(androidx.compose.ui.graphics.RectangleShape)
-                                        .graphicsLayer { alpha = labelProgress[index] }
+                                        .graphicsLayer { alpha = labelAlpha[index] }
                                 ) {
                                     Text(
                                         item.label, color = palette.selectedFg,

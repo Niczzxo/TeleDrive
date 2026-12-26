@@ -1,18 +1,24 @@
 package app.telecloud.cloud
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,9 +27,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -206,14 +213,34 @@ private data class MediaViewerState(
     val isVideo: Boolean
 )
 
-// UI-file motion curves: --ease cubic-bezier(.22,1,.36,1),
-// screen/nav cubic-bezier(.32,.72,.24,1), --spring cubic-bezier(.34,1.45,.4,1).
+// UI-file motion curves: --ease cubic-bezier(.22,1,.36,1) (= TcEase
+// in UiTheme), screen/nav cubic-bezier(.32,.72,.24,1), --spring
+// cubic-bezier(.34,1.45,.4,1). Final HTML overrides: .screen.active
+// .34s var(--ease), .rise fadeup .5s var(--ease).
 private val TcScreenEase = CubicBezierEasing(0.32f, 0.72f, 0.24f, 1f)
 private val TcSpringEase = CubicBezierEasing(0.34f, 1.45f, 0.4f, 1f)
 private val TcNavEase = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1.05f)
+// CSS ease-in-out (upload gulp/cough/pop keyframes).
+private val TcEaseInOut = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+// Upload tick pop cubic-bezier(.32,.9,.26,1.3); file returning
+// cubic-bezier(.32,.9,.26,1.15).
+private val TcPopEase = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1.3f)
+private val TcReturnEase = CubicBezierEasing(0.32f, 0.9f, 0.26f, 1.15f)
+// OTP JS tween easings, exact: otpEaseOut 1-(1-t)^3, otpEaseInOut
+// cubic, otpEaseIn t^2, otpBack(s) overshoot.
+private val OtpEaseOut = Easing { t -> 1f - (1f - t) * (1f - t) * (1f - t) }
+private val OtpEaseInOut = Easing { t ->
+    if (t < 0.5f) 4f * t * t * t
+    else 1f - (-2f * t + 2f).let { it * it * it } / 2f
+}
+private val OtpEaseIn = Easing { t -> t * t }
+private fun otpBack(s: Float) = Easing { t ->
+    val u = t - 1f
+    1f + (s + 1f) * u * u * u + s * u * u
+}
 
-/** UI-file .rise: fade-up 14dp over 450ms, staggered by [delayMs]
- *  (d1..d5 = 60..300ms). Static when animations are off. */
+/** UI-file .rise (final override): fadeup .5s var(--ease), 14dp,
+ *  staggered by [delayMs] (d1..d5 = 60..300ms). Static when off. */
 @Composable
 private fun Modifier.riseIn(delayMs: Int = 0): Modifier {
     val enabled = LocalTcAnimationsEnabled.current
@@ -221,7 +248,7 @@ private fun Modifier.riseIn(delayMs: Int = 0): Modifier {
     LaunchedEffect(enabled) {
         if (enabled) {
             delay(delayMs.toLong())
-            progress.animateTo(1f, tween(450, easing = TcScreenEase))
+            progress.animateTo(1f, tween(500, easing = TcEase))
         } else progress.snapTo(1f)
     }
     return this.graphicsLayer {
@@ -708,17 +735,24 @@ private fun TeleCloudApp() {
         pendingExportSize = 0L
     }
 
+    // Files browses Internal Storage directly by default, like a file
+    // manager (UI file root title). The persisted SAF tree_uri is only
+    // a secondary/fallback root for Search/Tools scanning and for a
+    // folder the user explicitly picks; it never gates the Files tab.
     var rootUri by remember { mutableStateOf(prefs.getString("tree_uri", null)?.let(Uri::parse)) }
-    var folderStack by remember { mutableStateOf<List<DocumentFile>>(emptyList()) }
+    var folderStack by remember {
+        mutableStateOf<List<DocumentFile>>(listOf(internalStorageRoot()))
+    }
     var storageError by remember { mutableStateOf<String?>(null) }
 
     fun resetFolderStack(uri: Uri?) {
         val root = uri?.let { DocumentFile.fromTreeUri(context, it) }
         if (uri != null && (root == null || !root.isDirectory)) {
-            storageError = "The selected folder is no longer available. Please choose it again."
-            folderStack = emptyList()
+            storageError = "The selected folder is no longer available. " +
+                "Showing Internal Storage instead."
+            folderStack = listOf(internalStorageRoot())
         } else {
-            folderStack = if (root == null) emptyList() else listOf(root)
+            folderStack = listOf(root ?: internalStorageRoot())
             storageError = null
         }
     }
@@ -754,7 +788,9 @@ private fun TeleCloudApp() {
         }
     }
 
-    LaunchedEffect(rootUri) { resetFolderStack(rootUri) }
+    // No LaunchedEffect(rootUri) reset: on launch Files stays on
+    // Internal Storage even if an old SAF folder is persisted. The
+    // picker above resets the stack itself when a folder is chosen.
 
     val telegramConnected = telegramAuthState.value.stage == TelegramAuthUiState.Stage.AUTHORIZED
     LaunchedEffect(telegramConnected) {
@@ -868,7 +904,14 @@ private fun TeleCloudApp() {
         }
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(document.uri, context.contentResolver.getType(document.uri) ?: "*/*")
+                // Internal Storage files carry file:// uris, which
+                // ContentResolver cannot type; derive from extension.
+                val mime = context.contentResolver.getType(document.uri)
+                    ?: document.name?.substringAfterLast('.', "")
+                        ?.lowercase()
+                        ?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
+                    ?: "*/*"
+                setDataAndType(document.uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(intent)
@@ -1067,6 +1110,7 @@ private fun TeleCloudApp() {
                             libraryPage != null -> "Library:$libraryPage"
                             else -> selected.name
                         }
+                        val routeDensity = LocalDensity.current
                         AnimatedContent(
                             targetState = route,
                             transitionSpec = {
@@ -1082,12 +1126,18 @@ private fun TeleCloudApp() {
                                 }
                                 val forward = order(targetState) >= order(initialState)
                                 if (animationsEnabled) {
-                                    (slideInHorizontally(tween(340, easing = TcScreenEase)) {
-                                        (if (forward) it / 11 else -it / 11)
-                                    } + fadeIn(tween(340, easing = TcScreenEase))) togetherWith
-                                        (slideOutHorizontally(tween(220, easing = TcScreenEase)) {
-                                            (if (forward) -it / 16 else it / 16)
-                                        } + fadeOut(tween(200)))
+                                    // Final HTML: screen-in .34s
+                                    // --ease, translateX 34px, from
+                                    // the left for earlier tabs; the
+                                    // old screen is display:none, so
+                                    // no exit slide/fade at all.
+                                    val slidePx = with(routeDensity) {
+                                        34.dp.roundToPx()
+                                    }
+                                    (slideInHorizontally(tween(340, easing = TcEase)) {
+                                        if (forward) slidePx else -slidePx
+                                    } + fadeIn(tween(340, easing = TcEase))) togetherWith
+                                        fadeOut(tween(0))
                                 } else {
                                     fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                                 }
@@ -1288,7 +1338,6 @@ private fun TeleCloudApp() {
                                         gridState = filesGridState,
                                         scrollTopSignal = scrollTopSignals[Tab.Files] ?: 0,
                                         folderStack = folderStack,
-                                        hasFolder = rootUri != null,
                                         error = storageError,
                                         onChooseFolder = { folderPicker.launch(rootUri) },
                                         onNavigate = { index ->
@@ -1425,7 +1474,6 @@ private fun TeleCloudApp() {
                                         rootUri = rootUri,
                                         cloudState = telegramAuthState.value,
                                         telegramConnected = telegramConnected,
-                                        onChooseFolder = { folderPicker.launch(rootUri) },
                                         onOpen = { doc, siblings -> openDocument(doc, siblings) },
                                         onOpenCloudFile = { file, siblings ->
                                             val kind = fileKindOf(file.name, false)
@@ -1511,13 +1559,16 @@ private fun TeleCloudApp() {
                     tcBackStack.navHiddenCount > 0
                 AnimatedVisibility(
                     visible = !hideNav,
+                    // UI file .bottomnav transition: transform
+                    // .38s cubic-bezier(.32,.72,.24,1), opacity .3s
+                    // (CSS ease). Keyboard hide uses the same slide.
                     enter = if (animationsEnabled) {
                         slideInVertically(tween(380, easing = TcScreenEase)) { it } +
-                            fadeIn(tween(300))
+                            fadeIn(tween(300, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)))
                     } else fadeIn(tween(0)),
                     exit = if (animationsEnabled) {
                         slideOutVertically(tween(380, easing = TcScreenEase)) { it } +
-                            fadeOut(tween(300))
+                            fadeOut(tween(300, easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)))
                     } else fadeOut(tween(0)),
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
@@ -1566,6 +1617,23 @@ private fun TeleCloudApp() {
                                 onOpen = { nowPlayingOpen = true }
                             )
                         }
+                        // Nav highlight follows the UI file TAB_OF
+                        // section of the open screen, not just the
+                        // underlying tab: overview / cloud gallery /
+                        // cloud search belong to Telegram even when
+                        // opened from Home, and library pages
+                        // (Gallery, Music, People, Starred) and
+                        // Settings belong to Home even when opened
+                        // from Tools or Cloud. `selected` itself is
+                        // untouched, so Back/origin restore is as
+                        // before; tapping the highlighted tab still
+                        // clears the overlay via selectTab.
+                        val navSelectedTab = when {
+                            overviewOpen || cloudGalleryOpen ||
+                                cloudSearchOpen -> Tab.Telegram
+                            libraryPage != null || settingsOpen -> Tab.Home
+                            else -> selected
+                        }
                         TcFloatingBottomNav(
                             items = listOf(
                                 TcNavItem("Home", Icons.Default.Home),
@@ -1577,7 +1645,7 @@ private fun TeleCloudApp() {
                                 TcNavItem("Search", Icons.Default.Search),
                                 TcNavItem("Tools", Icons.Default.GridView)
                             ),
-                            selectedIndex = selected.ordinal,
+                            selectedIndex = navSelectedTab.ordinal,
                             onSelect = { selectTab(Tab.entries[it]) },
                             // tg-icons mode on telegram/phone screens.
                             iconsOnly = selected == Tab.Telegram && !telegramConnected
@@ -1830,11 +1898,20 @@ private fun TcConfirmDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         TcWindowBackdropBlur()
+        // UI file .dialog dialog-in .36s --spring, scale .92 -> 1.
+        AnimatedVisibility(
+            visible = appeared,
+            enter = fadeIn(tween(360, easing = TcSpringEase)) +
+                scaleIn(tween(360, easing = TcSpringEase), initialScale = 0.92f),
+            exit = fadeOut(tween(0))
+        ) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp)
                 .clip(RoundedCornerShape(27.dp)).background(TcSheetNow)
@@ -1860,6 +1937,7 @@ private fun TcConfirmDialog(
                     )
                 }
             }
+        }
         }
     }
 }
@@ -2322,6 +2400,21 @@ private fun UploadPickSheet(
 
 private enum class SortMode { Name, Date, Size, Type }
 
+/** Internal Storage root as a [DocumentFile] over java.io.File, so
+ *  the whole Files stack (list/grid/sort/search/actions/upload) keeps
+ *  one type whether the root is Internal Storage or a SAF folder. */
+private fun internalStorageRoot(): DocumentFile =
+    DocumentFile.fromFile(Environment.getExternalStorageDirectory())
+
+/** True when File listing of shared storage is unrestricted: all-files
+ *  access on Android 11+, legacy read permission below that. Without
+ *  it Android hides most entries, so Files must say so honestly. */
+private fun hasFullStorageAccess(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+    else ContextCompat.checkSelfPermission(
+        context, Manifest.permission.READ_EXTERNAL_STORAGE
+    ) == PackageManager.PERMISSION_GRANTED
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun LocalFilesScreen(
@@ -2330,7 +2423,6 @@ private fun LocalFilesScreen(
     gridState: LazyGridState,
     scrollTopSignal: Int,
     folderStack: List<DocumentFile>,
-    hasFolder: Boolean,
     error: String?,
     onChooseFolder: () -> Unit,
     onNavigate: (Int) -> Unit,
@@ -2340,6 +2432,7 @@ private fun LocalFilesScreen(
     onUploadSelected: (List<DocumentFile>) -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val toolPrefs = remember { context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE) }
     var gridView by uiState::gridView
     var sortMode by uiState::sortMode
@@ -2372,6 +2465,54 @@ private fun LocalFilesScreen(
         documents = if (current == null) emptyList() else withContext(Dispatchers.IO) {
             try { current.listFiles().toList() } catch (_: Exception) { emptyList() }
         }
+    }
+
+    // Storage permission flow. Internal Storage (file://) listing is
+    // unrestricted only with all-files access (Android 11+) or the
+    // legacy read permission; READ_MEDIA_* alone lets Android show
+    // media entries but hides documents/other folders, so it is the
+    // secondary option, never presented as full access. A SAF folder
+    // (content://) needs none of this. Returning from Settings or the
+    // runtime dialog bumps refreshKey so the listing reloads in place.
+    val fullAccess = remember(refreshKey, current?.uri) {
+        hasFullStorageAccess(context)
+    }
+    val limitedAccess = !fullAccess && current?.uri?.scheme == "file"
+    val allFilesSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { refreshKey++ }
+    fun openAllFilesSettings() {
+        val perApp = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:" + context.packageName)
+        )
+        try {
+            allFilesSettingsLauncher.launch(perApp)
+        } catch (_: Exception) {
+            try {
+                allFilesSettingsLauncher.launch(
+                    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                )
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context,
+                    "Open Settings › Apps › TeleCloud › All files access.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { refreshKey++ }
+    fun requestMediaAccess() {
+        mediaPermissionLauncher.launch(
+            if (Build.VERSION.SDK_INT >= 33) arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            ) else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        )
     }
 
     val showExtensions = remember { toolPrefs.getBoolean("show_extensions", true) }
@@ -2424,8 +2565,9 @@ private fun LocalFilesScreen(
                 Spacer(Modifier.width(10.dp))
             }
             HandHeading(
-                if (folderStack.size <= 1) "Internal Storage"
-                else current?.name ?: "Folder",
+                if (folderStack.size > 1) current?.name ?: "Folder"
+                else if (current?.uri?.scheme == "file") "Internal Storage"
+                else current?.name ?: "Internal Storage",
                 modifier = Modifier.weight(1f),
                 size = 25
             )
@@ -2459,7 +2601,9 @@ private fun LocalFilesScreen(
                         Text("›", color = TcMutedNow, fontSize = 16.5.sp)
                     }
                     Text(
-                        if (index == 0) "Internal Storage" else folder.name ?: "Folder",
+                        if (index == 0 && folder.uri.scheme == "file") {
+                            "Internal Storage"
+                        } else folder.name ?: "Folder",
                         color = if (index == folderStack.lastIndex) TcInkNow else TcMutedNow,
                         fontWeight = if (index == folderStack.lastIndex) FontWeight.Bold else FontWeight.Normal,
                         fontSize = 16.5.sp,
@@ -2468,11 +2612,15 @@ private fun LocalFilesScreen(
                 }
             }
         }
+        // HTML .foldersearch.show: fadeup .3s var(--ease) both
+        // (translateY 14px -> 0); hiding is display:none, no exit.
         AnimatedVisibility(
             visible = searching,
-            enter = fadeIn(tween(300, easing = TcScreenEase)) +
-                slideInVertically(tween(300, easing = TcScreenEase)) { it / 3 },
-            exit = fadeOut(tween(180))
+            enter = fadeIn(tween(300, easing = TcEase)) +
+                slideInVertically(tween(300, easing = TcEase)) {
+                    with(density) { 14.dp.roundToPx() }
+                },
+            exit = fadeOut(tween(0))
         ) {
             Row(
                 Modifier.fillMaxWidth().padding(bottom = 14.dp).height(48.dp)
@@ -2505,20 +2653,68 @@ private fun LocalFilesScreen(
         if (error != null) {
             Text(error, color = Color(0xFFB3261E), fontSize = 14.sp, modifier = Modifier.padding(bottom = 10.dp))
         }
+        if (limitedAccess && documents?.isNotEmpty() == true) {
+            // Partial listing is real but incomplete; say so instead
+            // of presenting it as the whole folder.
+            Text(
+                "Limited access — Android may hide some files here. " +
+                    "Tap to allow full storage access.",
+                color = TcMutedNow, fontSize = 13.5.sp,
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(TcCardNow.copy(alpha = 0.75f))
+                    .clickable {
+                        if (Build.VERSION.SDK_INT >= 30) openAllFilesSettings()
+                        else requestMediaAccess()
+                    }
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            )
+            Spacer(Modifier.height(10.dp))
+        }
         when {
-            !hasFolder -> {
+            documents == null -> LoadingState("Loading files…")
+            limitedAccess && visible.isEmpty() && query.isBlank() -> {
                 EmptyState(
-                    Icons.Default.FolderOpen, "Choose a folder to get started",
-                    "Pick a folder on this device and TeleCloud will browse it here."
+                    Icons.Default.FolderOpen, "Allow storage access",
+                    "TeleCloud browses Internal Storage like a file " +
+                        "manager, but Android hides its files until " +
+                        "storage access is allowed."
                 )
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Button(
-                        onClick = onChooseFolder, shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                    ) { Text("Choose folder", color = TcSelectedFgNow) }
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        Button(
+                            onClick = { openAllFilesSettings() },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TcSelectedNow
+                            )
+                        ) {
+                            Text(
+                                "Allow all files access",
+                                color = TcSelectedFgNow
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { requestMediaAccess() },
+                        shape = CircleShape
+                    ) {
+                        Text(
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                "Allow media access only"
+                            } else "Allow storage access",
+                            color = TcInkNow
+                        )
+                    }
+                    TextButton(onClick = onChooseFolder) {
+                        Text("Choose a folder instead", color = TcMutedNow)
+                    }
                 }
             }
-            documents == null -> LoadingState("Loading files…")
             visible.isEmpty() -> EmptyState(
                 Icons.Default.FolderOpen,
                 "No matches here",
@@ -2535,7 +2731,10 @@ private fun LocalFilesScreen(
                     Column(
                         Modifier.clip(RoundedCornerShape(22.dp))
                             .background(TcCardNow.copy(alpha = 0.75f))
-                            .clickable { openFromFiles(doc) }
+                            // HTML .gtile:active scale(.94), .16s --ease.
+                            .pressScaleClick(pressedScale = 0.94f) {
+                                openFromFiles(doc)
+                            }
                             .padding(start = 8.dp, end = 8.dp, top = 20.dp, bottom = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
@@ -2571,8 +2770,11 @@ private fun LocalFilesScreen(
                     val dateFormat = remember {
                         SimpleDateFormat("d MMM yyyy", Locale.US)
                     }
+                    // onClick gives HTML .filerow:active press scale
+                    // (.982 via tcPressableGlass, .16s --ease).
                     WhiteCard(
-                        Modifier.fillMaxWidth().clickable { openFromFiles(doc) },
+                        Modifier.fillMaxWidth(),
+                        onClick = { openFromFiles(doc) },
                         radius = 24.dp
                     ) {
                         Row(
@@ -2734,7 +2936,6 @@ private fun SearchFilesScreen(
     rootUri: Uri?,
     cloudState: TelegramAuthUiState,
     telegramConnected: Boolean,
-    onChooseFolder: () -> Unit,
     onOpen: (DocumentFile, List<DocumentFile>) -> Unit,
     onOpenCloudFile: (TelegramCloudFile, List<TelegramCloudFile>) -> Unit,
     onDownloadCloudFile: (TelegramCloudFile) -> Unit = {},
@@ -2757,14 +2958,17 @@ private fun SearchFilesScreen(
 
     LaunchedEffect(rootUri, query, chip, refreshKey) {
         val term = query.trim()
-        if (rootUri == null || (term.isBlank() && chip == "All")) {
+        if (term.isBlank() && chip == "All") {
             results = emptyList()
             scanning = false
         } else {
             scanning = true
             results = withContext(Dispatchers.IO) {
                 val found = mutableListOf<DocumentFile>()
-                val root = DocumentFile.fromTreeUri(context, rootUri)
+                // Device search scans Internal Storage by default;
+                // a SAF folder, if one was picked, is the root.
+                val root = rootUri?.let { DocumentFile.fromTreeUri(context, it) }
+                    ?: internalStorageRoot()
                 fun walk(folder: DocumentFile, depth: Int) {
                     if (depth > 12 || found.size >= 300) return
                     folder.listFiles().forEach { item ->
@@ -2776,7 +2980,7 @@ private fun SearchFilesScreen(
                         if (item.isDirectory && found.size < 300) walk(item, depth + 1)
                     }
                 }
-                if (root != null) walk(root, 0)
+                walk(root, 0)
                 found
             }
             scanning = false
@@ -2855,14 +3059,6 @@ private fun SearchFilesScreen(
                         "Files, photos, music and folders on this device. Connect Telegram to search your cloud too."
                     }
                 )
-                if (rootUri == null) {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Button(
-                            onClick = onChooseFolder, shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                        ) { Text("Choose a device folder", color = TcSelectedFgNow) }
-                    }
-                }
             }
             else -> LazyColumn(
                 state = listState,
@@ -2880,7 +3076,7 @@ private fun SearchFilesScreen(
                         is SearchHit.Device -> {
                             val item = hit.doc
                             WhiteCard(
-                                Modifier.fillMaxWidth().animateItem(),
+                                Modifier.fillMaxWidth(),
                                 onClick = {
                                     if (item.isDirectory) onOpen(item, results)
                                     else actionsDocument = item
@@ -2915,7 +3111,7 @@ private fun SearchFilesScreen(
                         is SearchHit.Cloud -> {
                             val file = hit.file
                             WhiteCard(
-                                Modifier.fillMaxWidth().animateItem(),
+                                Modifier.fillMaxWidth(),
                                 onClick = { actionsCloudFile = file },
                                 radius = 20.dp
                             ) {
@@ -2942,18 +3138,6 @@ private fun SearchFilesScreen(
                                         )
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-                if (rootUri == null) {
-                    item(key = "choose-folder") {
-                        Box(
-                            Modifier.fillMaxWidth().padding(top = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            OutlinedButton(onClick = onChooseFolder, shape = CircleShape) {
-                                Text("Choose a device folder to search it too", color = TcInkNow)
                             }
                         }
                     }
@@ -3605,7 +3789,7 @@ private fun ConnectTelegramScreen(
 }
 
 /** Country picker: left-aligned flag + name, dial code right,
- *  Cancel bottom-right, dialog fade + scale in (340ms). */
+ *  Cancel bottom-right, dialog-in .36s --spring scale .92. */
 @Composable
 private fun CountryPickerDialog(
     onDismiss: () -> Unit,
@@ -3732,28 +3916,29 @@ private fun TwofoldOtpField(
     val rightCount = (code.length - 3).coerceIn(0, 3)
     val leftInk by animateFloatAsState(
         if (leftCount >= 3) 1f else 0f,
-        tween(if (animationsEnabled) 220 else 0, easing = TcEase), label = "otpLeftInk"
+        tween(if (animationsEnabled) 220 else 0, easing = OtpEaseInOut), label = "otpLeftInk"
     )
     val rightInk by animateFloatAsState(
         if (rightCount >= 3) 1f else 0f,
-        tween(if (animationsEnabled) 220 else 0, easing = TcEase), label = "otpRightInk"
+        tween(if (animationsEnabled) 220 else 0, easing = OtpEaseInOut), label = "otpRightInk"
     )
     val join by animateFloatAsState(
         if (checking || verified) 1f else 0f,
-        tween(if (animationsEnabled) 280 else 0, easing = TcEase), label = "otpJoin"
+        tween(if (animationsEnabled) 280 else 0, easing = OtpEaseInOut), label = "otpJoin"
     )
     val leftTip = remember { Animatable(0f) }
     val rightTip = remember { Animatable(0f) }
     LaunchedEffect(leftCount >= 3) {
         if (leftCount >= 3 && animationsEnabled) {
-            leftTip.animateTo(4.5f, tween(160, easing = TcEase))
-            leftTip.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 180f))
+            // HTML otpTip: angle 4.5 in .16s easeOut, settle .62s back(2.4).
+            leftTip.animateTo(4.5f, tween(160, easing = OtpEaseOut))
+            leftTip.animateTo(0f, tween(620, easing = otpBack(2.4f)))
         }
     }
     LaunchedEffect(rightCount >= 3) {
         if (rightCount >= 3 && animationsEnabled && !checking) {
-            rightTip.animateTo(4.5f, tween(160, easing = TcEase))
-            rightTip.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 180f))
+            rightTip.animateTo(4.5f, tween(160, easing = OtpEaseOut))
+            rightTip.animateTo(0f, tween(620, easing = otpBack(2.4f)))
         }
     }
     val wind = remember { Animatable(0f) }
@@ -3762,10 +3947,11 @@ private fun TwofoldOtpField(
             var notch = 0
             while (true) {
                 notch = (notch % 3) + 1
-                wind.animateTo(-notch.toFloat(), tween(210, easing = TcEase))
-                delay(140)
-                wind.animateTo(0f, tween(200, easing = TcEase))
-                delay(120)
+                // HTML checking wind: notch every .34s, angle
+                // -min(3,n) in .14s back(2.2).
+                wind.animateTo(-notch.toFloat(), tween(140, easing = otpBack(2.2f)))
+                delay(60)
+                wind.animateTo(0f, tween(140, easing = OtpEaseOut))
             }
         } else wind.snapTo(0f)
     }
@@ -3774,9 +3960,18 @@ private fun TwofoldOtpField(
     LaunchedEffect(verified) {
         if (verified) {
             if (animationsEnabled) {
-                fold.animateTo(1f, tween(980, easing = TcSpringEase))
-            } else fold.snapTo(1f)
-            ring.animateTo(1f, tween(900, easing = TcEase))
+                // HTML success: fold .98s back(1.12) delay .04;
+                // ring .9s easeOut starting at seat+.5s, parallel.
+                launch {
+                    delay(540)
+                    ring.animateTo(1f, tween(900, easing = OtpEaseOut))
+                }
+                delay(40)
+                fold.animateTo(1f, tween(980, easing = otpBack(1.12f)))
+            } else {
+                fold.snapTo(1f)
+                ring.snapTo(1f)
+            }
         } else {
             fold.snapTo(0f)
             ring.snapTo(0f)
@@ -3786,12 +3981,17 @@ private fun TwofoldOtpField(
     val shake = remember { Animatable(0f) }
     LaunchedEffect(failed) {
         if (failed && animationsEnabled) {
-            launch { failProgress.animateTo(1f, tween(420, easing = TcSpringEase)) }
-            shake.animateTo(-9f, tween(65))
-            shake.animateTo(8f, tween(70))
-            shake.animateTo(-5f, tween(70))
-            shake.animateTo(4f, tween(70))
-            shake.animateTo(0f, tween(85))
+            // HTML fail: apart .55s back(1.3); shake otp-shake
+            // .36s var(--ease), keyframes 18/38/58/78%.
+            launch {
+                delay(40)
+                failProgress.animateTo(1f, tween(550, easing = otpBack(1.3f)))
+            }
+            shake.animateTo(-9f, tween(65, easing = TcEase))
+            shake.animateTo(8f, tween(72, easing = TcEase))
+            shake.animateTo(-5f, tween(72, easing = TcEase))
+            shake.animateTo(4f, tween(72, easing = TcEase))
+            shake.animateTo(0f, tween(79, easing = TcEase))
         } else {
             failProgress.snapTo(if (failed) 1f else 0f)
             shake.snapTo(0f)
@@ -3801,8 +4001,9 @@ private fun TwofoldOtpField(
     LaunchedEffect(Unit) {
         if (animationsEnabled) {
             while (true) {
-                caretAlpha.animateTo(0.15f, tween(525))
-                caretAlpha.animateTo(1f, tween(525))
+                // HTML otp-caret 1.05s ease-in-out infinite.
+                caretAlpha.animateTo(0.15f, tween(525, easing = TcEaseInOut))
+                caretAlpha.animateTo(1f, tween(525, easing = TcEaseInOut))
             }
         }
     }
@@ -4203,7 +4404,8 @@ private fun SavedMessagesScreen(
                 detail = target
                 detailLoading = false
                 if (target.chatId == 0L) {
-                    detailError = (ensured as? StorageResult.Failure)?.message
+                    detailError = (ensured as? StorageResult.Failure)
+                        ?.message?.let { SetupErrorText.short(it) }
                         ?: "The $title group is not set up yet."
                 } else {
                     loadDetail(target, 0L)
@@ -4373,8 +4575,15 @@ private fun SavedMessagesScreen(
         when {
             shown.isEmpty() && loading -> CloudSkeletonRows()
             shown.isEmpty() && error.isNotBlank() -> {
-                EmptyState(Icons.Default.CloudOff, "Could not load files", error)
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EmptyState(
+                    Icons.Default.CloudOff, "Could not load files",
+                    SetupErrorText.short(error)
+                )
+                // Bottom padding: Retry stays fully above the nav bar.
+                Box(
+                    Modifier.fillMaxWidth().padding(bottom = 96.dp),
+                    contentAlignment = Alignment.Center
+                ) {
                     OutlinedButton(
                         onClick = onRetry, enabled = !loading, shape = CircleShape
                     ) { Text("Retry", color = TcInkNow) }
@@ -5503,15 +5712,35 @@ private fun UploadCloudDialog(
     LaunchedEffect(state.index, state.phase) {
         if (!animationsEnabled) return@LaunchedEffect
         when (state.phase) {
-            UploadUiPhase.FileDone, UploadUiPhase.Done -> {
-                gulpX.animateTo(1.06f, tween(150)); gulpY.animateTo(0.91f, tween(150))
-                gulpX.animateTo(0.975f, tween(140)); gulpY.animateTo(1.04f, tween(140))
-                gulpX.animateTo(1f, tween(160)); gulpY.animateTo(1f, tween(160))
+            // HTML keyframes, ease-in-out, X/Y in parallel:
+            // gulp .5s 30/55/78%, pop .66s 28/55/78%, cough .42s 30/60%.
+            UploadUiPhase.FileDone -> {
+                launch { gulpY.animateTo(0.91f, tween(150, easing = TcEaseInOut)) }
+                gulpX.animateTo(1.06f, tween(150, easing = TcEaseInOut))
+                launch { gulpY.animateTo(1.04f, tween(125, easing = TcEaseInOut)) }
+                gulpX.animateTo(0.975f, tween(125, easing = TcEaseInOut))
+                launch { gulpY.animateTo(0.99f, tween(115, easing = TcEaseInOut)) }
+                gulpX.animateTo(1.01f, tween(115, easing = TcEaseInOut))
+                launch { gulpY.animateTo(1f, tween(110, easing = TcEaseInOut)) }
+                gulpX.animateTo(1f, tween(110, easing = TcEaseInOut))
+            }
+            UploadUiPhase.Done -> {
+                launch { gulpY.animateTo(0.87f, tween(185, easing = TcEaseInOut)) }
+                gulpX.animateTo(1.09f, tween(185, easing = TcEaseInOut))
+                launch { gulpY.animateTo(1.07f, tween(178, easing = TcEaseInOut)) }
+                gulpX.animateTo(0.95f, tween(178, easing = TcEaseInOut))
+                launch { gulpY.animateTo(0.985f, tween(152, easing = TcEaseInOut)) }
+                gulpX.animateTo(1.02f, tween(152, easing = TcEaseInOut))
+                launch { gulpY.animateTo(1f, tween(145, easing = TcEaseInOut)) }
+                gulpX.animateTo(1f, tween(145, easing = TcEaseInOut))
             }
             UploadUiPhase.Failed -> {
-                gulpX.animateTo(0.95f, tween(130)); gulpY.animateTo(1.07f, tween(130))
-                gulpX.animateTo(1.04f, tween(140)); gulpY.animateTo(0.97f, tween(140))
-                gulpX.animateTo(1f, tween(150)); gulpY.animateTo(1f, tween(150))
+                launch { gulpY.animateTo(1.07f, tween(126, easing = TcEaseInOut)) }
+                gulpX.animateTo(0.95f, tween(126, easing = TcEaseInOut))
+                launch { gulpY.animateTo(0.97f, tween(126, easing = TcEaseInOut)) }
+                gulpX.animateTo(1.04f, tween(126, easing = TcEaseInOut))
+                launch { gulpY.animateTo(1f, tween(168, easing = TcEaseInOut)) }
+                gulpX.animateTo(1f, tween(168, easing = TcEaseInOut))
             }
             else -> Unit
         }
@@ -5519,18 +5748,26 @@ private fun UploadCloudDialog(
     val doneProgress = remember { Animatable(0f) }
     LaunchedEffect(done) {
         if (done) {
-            doneProgress.animateTo(1f, tween(if (animationsEnabled) 1100 else 0, easing = TcEase))
+            doneProgress.animateTo(1f, tween(if (animationsEnabled) 1100 else 0, easing = TcPopEase))
         } else doneProgress.snapTo(0f)
     }
     val wave = remember { Animatable(0f) }
     LaunchedEffect(state.phase) {
         if (animationsEnabled && !done && !failed) {
             while (true) {
-                wave.animateTo((2 * PI).toFloat(), tween(1600, easing = TcEase))
+                // HTML wavePhase += .55 per 50ms tick: full cycle ~570ms.
+                wave.animateTo((2 * PI).toFloat(), tween(570, easing = LinearEasing))
                 wave.snapTo(0f)
             }
         }
     }
+    // HTML processing/done cloud glide: translateY(30px) scale(1.13),
+    // transition .64s cubic-bezier(.32,.72,.24,1).
+    val cloudGlide by animateFloatAsState(
+        targetValue = if (processing || done) 1f else 0f,
+        animationSpec = tween(if (animationsEnabled) 640 else 0, easing = TcScreenEase),
+        label = "uploadCloudGlide"
+    )
     val fileRise by animateFloatAsState(
         targetValue = when {
             failed -> 0f
@@ -5538,7 +5775,7 @@ private fun UploadCloudDialog(
             percentShown < 0 -> 0.45f
             else -> (percentShown / 100f).coerceIn(0f, 1f)
         },
-        animationSpec = tween(if (animationsEnabled) 720 else 0, easing = TcNavEase),
+        animationSpec = tween(if (animationsEnabled) 720 else 0, easing = TcReturnEase),
         label = "uploadFileRise"
     )
 
@@ -5549,9 +5786,10 @@ private fun UploadCloudDialog(
         TcWindowBackdropBlur()
         AnimatedVisibility(
             visible = appeared,
-            enter = fadeIn(tween(340, easing = TcScreenEase)) +
-                scaleIn(tween(340, easing = TcScreenEase), initialScale = 0.92f),
-            exit = fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 0.95f)
+            // HTML .dialog dialog-in .36s var(--spring) scale .92.
+            enter = fadeIn(tween(360, easing = TcSpringEase)) +
+                scaleIn(tween(360, easing = TcSpringEase), initialScale = 0.92f),
+            exit = fadeOut(tween(0)) + scaleOut(tween(0), targetScale = 0.95f)
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 28.dp)
@@ -5587,9 +5825,9 @@ private fun UploadCloudDialog(
                     Box(
                         Modifier.width(212.dp).height(140.dp)
                             .graphicsLayer {
-                                scaleX = gulpX.value * if (done) 1.08f else 1f
-                                scaleY = gulpY.value * if (done) 1.08f else 1f
-                                translationY = if (done) 18.dp.toPx() else 0f
+                                scaleX = gulpX.value * (1f + 0.13f * cloudGlide)
+                                scaleY = gulpY.value * (1f + 0.13f * cloudGlide)
+                                translationY = 30.dp.toPx() * cloudGlide
                                 transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
                             },
                         contentAlignment = Alignment.Center

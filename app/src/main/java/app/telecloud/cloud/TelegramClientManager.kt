@@ -536,9 +536,17 @@ class TelegramClientManager(
         if (activeClient == null) { publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Connect Telegram before creating a folder.")); return }
         publish(TelegramAuthUiState(TelegramAuthUiState.Stage.AUTHORIZED, "Creating private Telegram forum group...", cloudFiles = latestCloudFiles, cloudLoading = true))
         val args = ForumGroupCreation.args(title, "Private file storage created by TeleCloud")
-        val create = TdApi.CreateNewSupergroupChat(
-            args.title, args.isForum, args.isChannel, args.description, null, 0, false
-        )
+        // Named fields only, never positional booleans: the pinned
+        // TDLib build created channels from the documented order.
+        val create = TdApi.CreateNewSupergroupChat().apply {
+            this.title = args.title
+            isForum = args.isForum
+            isChannel = args.isChannel
+            description = args.description
+            location = null
+            messageAutoDeleteTime = 0
+            forImport = false
+        }
         activeClient.send(create) { result ->
             when (result) {
                 is TdApi.Error -> publish(TelegramAuthUiState(

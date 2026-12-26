@@ -4,13 +4,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
- * Regression guard for the v0.4.3 bug: TeleCloud rooms were created
- * with CreateNewSupergroupChat(title, true, false, ...), which is
- * isChannel = true, isForum = false, so Telegram made channels with
- * no topics instead of groups, and setup failed before creating the
- * TeleCloud tab.
+ * Regression guard for the v0.4.3/v0.4.5 bug: TeleCloud rooms were
+ * created with the two booleans passed positionally, and Telegram
+ * made channels with no topics instead of groups (again in v0.4.5,
+ * from the order current TDLib docs list, on the pinned TDLib build).
+ * Positional order is never trusted: both creation sites use the
+ * no-arg constructor plus named field assignment.
  *
  * Every TeleCloud room and folder group is built from
  * [ForumGroupCreation.args]; these tests pin its values so a channel
@@ -63,5 +65,65 @@ class TeleCloudGroupCreationTest {
     fun storageRoutingSelfCheckPasses() {
         // Includes the ForumGroupCreation guard cases.
         assertEquals(emptyList<String>(), StorageRouting.selfCheck())
+    }
+
+    @Test
+    fun tdApiFieldsExistAndTakeNamedAssignment() {
+        // Reflection on the generated TdApi of the pinned TDLib: the
+        // field names both creation sites assign must exist and hold
+        // isForum=true / isChannel=false after named assignment.
+        val clazz = Class.forName("org.drinkless.tdlib.TdApi\$CreateNewSupergroupChat")
+        val request = clazz.getDeclaredConstructor().newInstance()
+        val args = ForumGroupCreation.args("TeleCloud Photos", "description")
+        clazz.getField("title").set(request, args.title)
+        clazz.getField("isForum").setBoolean(request, args.isForum)
+        clazz.getField("isChannel").setBoolean(request, args.isChannel)
+        clazz.getField("description").set(request, args.description)
+        clazz.getField("location").set(request, null)
+        clazz.getField("messageAutoDeleteTime").setInt(request, 0)
+        clazz.getField("forImport").setBoolean(request, false)
+        assertTrue(clazz.getField("isForum").getBoolean(request))
+        assertFalse(clazz.getField("isChannel").getBoolean(request))
+        assertEquals("TeleCloud Photos", clazz.getField("title").get(request))
+    }
+
+    @Test
+    fun noPositionalSupergroupConstructorRemains() {
+        // Source scan: every CreateNewSupergroupChat in main sources
+        // must be the no-arg constructor with named fields.
+        val roots = listOf(
+            File("src/main/java/app/telecloud/cloud"),
+            File("app/src/main/java/app/telecloud/cloud")
+        )
+        val dir = roots.firstOrNull { it.isDirectory }
+            ?: throw AssertionError("main sources not found from " +
+                File(".").absolutePath)
+        var sites = 0
+        dir.listFiles { f -> f.extension == "kt" }?.forEach { file ->
+            val text = file.readText()
+            Regex("CreateNewSupergroupChat\\(").findAll(text).forEach { m ->
+                sites++
+                assertTrue(
+                    "${file.name}: positional CreateNewSupergroupChat " +
+                        "constructor is banned; use named fields",
+                    text.startsWith("CreateNewSupergroupChat().apply", m.range.first)
+                )
+            }
+        }
+        assertEquals("both creation sites must exist", 2, sites)
+    }
+
+    @Test
+    fun setupErrorTextDedupesPerGroupRepeats() {
+        val wall = listOf(
+            "TeleCloud Photos", "TeleCloud Videos", "TeleCloud Audio",
+            "TeleCloud Documents", "TeleCloud Others", "TeleCloud All Backup"
+        ).joinToString(" ") {
+            "Could not set up the \"$it\" group: Telegram created a " +
+                "channel instead of a group. Tap Retry setup."
+        }
+        val short = SetupErrorText.short(wall)
+        assertTrue(short.length <= 280)
+        assertEquals(1, short.split("channel instead").size - 1)
     }
 }

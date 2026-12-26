@@ -132,7 +132,7 @@ fun CloudOverviewScreen(
     var updatedLine by remember { mutableStateOf("Updated just now") }
     var refreshTurns by remember { mutableIntStateOf(0) }
     val refreshRotation by animateFloatAsState(
-        refreshTurns * 360f, tween(800), label = "overviewRefreshSpin"
+        refreshTurns * 360f, tween(800, easing = androidx.compose.animation.core.LinearEasing), label = "overviewRefreshSpin"
     )
     fun refreshOverview() {
         onRefresh()
@@ -547,7 +547,7 @@ fun TeleCloudStorageSetupCard(
                             }
                     }
                     is StorageResult.Failure -> {
-                        failureMessage = result.message + " Tap Retry to continue."
+                        failureMessage = SetupErrorText.short(result.message)
                     }
                 }
             }
@@ -582,9 +582,7 @@ fun TeleCloudStorageSetupCard(
                         } else ""
                 }
                 is StorageResult.Failure -> {
-                    failureMessage = result.message +
-                        " Tap Retry to continue. Groups and topics already " +
-                        "created will be reused, not duplicated."
+failureMessage = SetupErrorText.short(result.message)
                 }
             }
         }
@@ -599,7 +597,8 @@ fun TeleCloudStorageSetupCard(
     )
     val readyGroups = groupRows.count { it.third != 0L }
 
-    WhiteCard(Modifier.fillMaxWidth()) {
+    // Bottom margin keeps the Retry button fully above the nav bar.
+    WhiteCard(Modifier.fillMaxWidth().padding(bottom = 88.dp)) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Folder, null, tint = TcBlue, modifier = Modifier.size(26.dp))
@@ -746,8 +745,9 @@ fun TeleCloudStorageSetupCard(
                 Text(resultMessage, color = TcGreen, fontSize = 13.sp, lineHeight = 18.sp)
             }
             if (failureMessage.isNotBlank()) {
+                // One short calm message, never a repeated red wall.
                 Spacer(Modifier.height(12.dp))
-                Text(failureMessage, color = Color(0xFFB3261E), fontSize = 13.sp, lineHeight = 18.sp)
+                Text(failureMessage, color = TcMutedNow, fontSize = 13.sp, lineHeight = 18.sp)
             }
             Spacer(Modifier.height(14.dp))
             Box(
@@ -1114,7 +1114,7 @@ fun CloudGalleryScreen(
     val galleryScope = rememberCoroutineScope()
     var galleryRefreshTurns by remember { mutableIntStateOf(0) }
     val galleryRefreshRotation by animateFloatAsState(
-        galleryRefreshTurns * 360f, tween(800), label = "galleryRefreshSpin"
+        galleryRefreshTurns * 360f, tween(800, easing = androidx.compose.animation.core.LinearEasing), label = "galleryRefreshSpin"
     )
     fun refreshGallery() {
         onRefresh()
@@ -1241,7 +1241,7 @@ private fun CloudThumb(file: TelegramCloudFile) {
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val thumbAlpha by animateFloatAsState(
         if (bmp != null) 1f else 0f,
-        tween(if (animationsEnabled) 250 else 0), label = "cloudThumbFade"
+        tween(if (animationsEnabled) 250 else 0, easing = TcEase), label = "cloudThumbFade"
     )
     if (bmp != null) {
         Image(

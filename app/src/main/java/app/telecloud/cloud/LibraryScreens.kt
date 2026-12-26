@@ -16,10 +16,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -69,7 +69,7 @@ import org.json.JSONArray
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-data class MediaItem(val id: Long, val uri: Uri, val isVideo: Boolean, val bucket: String, val dateAdded: Long, val name: String = "", val sizeBytes: Long = -1L)
+data class MediaItem(val id: Long, val uri: Uri, val isVideo: Boolean, val bucket: String, val dateAdded: Long, val name: String = "", val sizeBytes: Long = -1L, val durationMs: Long = 0L)
 
 /**
  * Starred device media, keyed by content uri. Written by the photo
@@ -156,16 +156,18 @@ private fun queryMedia(context: Context, images: Boolean, limit: Int): List<Medi
     val dateCol = if (images) MediaStore.Images.Media.DATE_ADDED else MediaStore.Video.Media.DATE_ADDED
     val nameCol = if (images) MediaStore.Images.Media.DISPLAY_NAME else MediaStore.Video.Media.DISPLAY_NAME
     val sizeCol = if (images) MediaStore.Images.Media.SIZE else MediaStore.Video.Media.SIZE
+    val durationCol = if (images) null else MediaStore.Video.Media.DURATION
     val result = mutableListOf<MediaItem>()
     try {
         context.contentResolver.query(
-            collection, arrayOf(idCol, bucketCol, dateCol, nameCol, sizeCol), null, null, "$dateCol DESC"
+            collection, listOfNotNull(idCol, bucketCol, dateCol, nameCol, sizeCol, durationCol).toTypedArray(), null, null, "$dateCol DESC"
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(idCol)
             val bucketIdx = cursor.getColumnIndex(bucketCol)
             val dateIdx = cursor.getColumnIndex(dateCol)
             val nameIdx = cursor.getColumnIndex(nameCol)
             val sizeIdx = cursor.getColumnIndex(sizeCol)
+            val durationIdx = durationCol?.let { cursor.getColumnIndex(it) } ?: -1
             while (cursor.moveToNext() && result.size < limit) {
                 val id = cursor.getLong(idIdx)
                 result.add(
@@ -176,7 +178,8 @@ private fun queryMedia(context: Context, images: Boolean, limit: Int): List<Medi
                         bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx).orEmpty() else "",
                         dateAdded = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L,
                         name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else "",
-                        sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
+                        sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L,
+                        durationMs = if (durationIdx >= 0) cursor.getLong(durationIdx) else 0L
                     )
                 )
             }
@@ -219,7 +222,7 @@ fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14,
     ) {
         val bmp = bitmap
         val thumbAlpha by animateFloatAsState(
-            if (bmp != null) 1f else 0f, tween(250), label = "thumbFade"
+            if (bmp != null) 1f else 0f, tween(250, easing = TcEase), label = "thumbFade"
         )
         if (bmp != null) {
             Image(
@@ -234,15 +237,22 @@ fun MediaThumb(item: MediaItem, modifier: Modifier = Modifier, corner: Int = 14,
         }
         if (item.isVideo) {
             Row(
+                // UI file .vbadge (HTML:324): left/bottom 7, bg
+                // rgba(10,14,20,.72), padding 2x9, font 12.5, duration.
                 Modifier.align(Alignment.BottomStart).padding(7.dp)
-                    .clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
-                    .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape)
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .clip(CircleShape).background(Color(0xFF0A0E14).copy(alpha = 0.72f))
+                    .padding(horizontal = 9.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(13.dp))
-                Spacer(Modifier.width(3.dp))
-                Text("Video", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (item.durationMs > 0) {
+                        val totalSec = item.durationMs / 1000
+                        "%d:%02d".format(totalSec / 60, totalSec % 60)
+                    } else "Video",
+                    color = Color.White, fontSize = 12.5.sp
+                )
             }
         }
     }
@@ -278,6 +288,20 @@ fun GalleryScreen(onBack: () -> Unit) {
     TcOverlayBack(enabled = viewingPhoto != null, hideNav = true) { viewingPhoto = null }
     // Pinch density: live scale while pinching, clicks suppressed briefly after.
     var pinchScale by remember { mutableFloatStateOf(1f) }
+    // Column-change indicator is an in-app plain-text pill (UI file
+    // .toast: textContent only, HTML:4345). Android Toast.makeText lets
+    // the OEM (MIUI on the test phone) stamp the TeleCloud logo into
+    // the pill, which the UI file never shows.
+    var columnsToast by remember { mutableStateOf<Pair<String, Long>?>(null) }
+    var columnsToastText by remember { mutableStateOf("") }
+    LaunchedEffect(columnsToast) {
+        val shown = columnsToast
+        if (shown != null) {
+            columnsToastText = shown.first
+            delay(2600) // UI file toast timeout, HTML:4345
+            columnsToast = null
+        }
+    }
     var suppressClickUntil by remember { mutableLongStateOf(0L) }
     var pendingDeleteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val deleteLauncher = rememberLauncherForActivityResult(
@@ -503,7 +527,8 @@ fun GalleryScreen(onBack: () -> Unit) {
             }
         }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 184.dp)) {
+    Box(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -515,7 +540,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                         items == null -> "On this device"
                         else -> "${all.count { !it.isVideo }} photos \u00b7 ${all.count { it.isVideo }} videos"
                     },
-                    color = TcMutedNow, fontSize = 14.sp
+                    color = TcMutedNow, fontSize = 13.5.sp
                 )
             }
             BlackCircleButton(
@@ -523,7 +548,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                 "Grid density: $gridColumns columns. Tap to change, or pinch the grid",
                 {
                     gridColumns = if (gridColumns >= 5) 2 else gridColumns + 1
-                    Toast.makeText(context, "$gridColumns columns", Toast.LENGTH_SHORT).show()
+                    columnsToast = "$gridColumns columns" to System.currentTimeMillis()
                 }
             )
             Spacer(Modifier.width(10.dp))
@@ -578,10 +603,10 @@ fun GalleryScreen(onBack: () -> Unit) {
             listOf("All", "Photos", "Videos", "Albums").forEach { label ->
                 val selected = segment == label
                 val bg by animateColorAsState(
-                    if (selected) TcSelectedNow else Color.Transparent, tween(250), label = "segBg"
+                    if (selected) TcSelectedNow else Color.Transparent, tween(200, easing = TcEase), label = "segBg"
                 )
                 val fg by animateColorAsState(
-                    if (selected) TcSelectedFgNow else TcMutedNow, tween(250), label = "segFg"
+                    if (selected) TcSelectedFgNow else TcMutedNow, tween(200, easing = TcEase), label = "segFg"
                 )
                 Box(
                     Modifier.weight(1f).height(38.dp).clip(CircleShape).background(bg)
@@ -602,7 +627,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                     val selected = source == label
                     val bg by animateColorAsState(
                         if (selected) TcSelectedNow else TcCardNow,
-                        tween(200), label = "srcBg"
+                        tween(200, easing = TcEase), label = "srcBg"
                     )
                     Box(
                         Modifier.clip(CircleShape).background(bg)
@@ -624,10 +649,14 @@ fun GalleryScreen(onBack: () -> Unit) {
             }
         }
         // Stable select bar: fixed 48dp height, equal pills, no jump while selecting
+        val fadeUpPx = with(LocalDensity.current) { 14.dp.roundToPx() }
         AnimatedVisibility(
             visible = selectMode,
-            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
-            exit = shrinkVertically(tween(250)) + fadeOut(tween(200))
+            // UI file .selbar.show fadeup .3s var(--ease) both
+            // (HTML:1082,70); hiding is display:none, no exit anim.
+            enter = fadeIn(tween(300, easing = TcEase)) +
+                slideInVertically(tween(300, easing = TcEase)) { fadeUpPx },
+            exit = fadeOut(tween(0))
         ) {
             Row(
                 Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -653,7 +682,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                            label, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold,
                             color = if (isCancel) TcInkNow else TcSelectedFgNow, maxLines = 1
                         )
                     }
@@ -684,7 +713,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                 ) {
                     items(12) {
                         Box(
-                            Modifier.aspectRatio(1f).clip(RoundedCornerShape(14.dp))
+                            Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(14.dp))
                                 .background(TcSkeletonNow)
                         )
                     }
@@ -694,6 +723,7 @@ fun GalleryScreen(onBack: () -> Unit) {
             segment == "Albums" -> {
                 val albums = all.groupBy { it.bucket.ifBlank { "Other" } }
                     .toList().sortedByDescending { it.second.size }
+                Spacer(Modifier.height(6.dp))
                 if (albums.isEmpty()) {
                     EmptyState(Icons.Default.PhotoLibrary, "No albums yet", "Albums on this device will appear here.")
                 } else {
@@ -801,9 +831,8 @@ fun GalleryScreen(onBack: () -> Unit) {
                                             pinching = false
                                             pinchScale = 1f
                                             suppressClickUntil = System.currentTimeMillis() + 350
-                                            Toast.makeText(
-                                                context, "$gridColumns columns", Toast.LENGTH_SHORT
-                                            ).show()
+                                            columnsToast =
+                                                "$gridColumns columns" to System.currentTimeMillis()
                                         }
                                     }
                                 }
@@ -812,7 +841,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                         sections.forEach { (label, sectionItems) ->
                             item(key = "section-$label") {
                                 Row(
-                                    Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp),
+                                    Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 18.dp, bottom = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
@@ -844,10 +873,26 @@ fun GalleryScreen(onBack: () -> Unit) {
                                 ) {
                                     items(sectionItems, key = { "${it.isVideo}-${it.id}" }) { item ->
                                         val key = "${item.isVideo}-${item.id}"
-                                        Box(Modifier.animateItem(placementSpec = tween(340))) {
+                                        // Exact square cell for every row
+                                        // (UI file .photogrid .cell
+                                        // aspect-ratio:1, HTML:322-323).
+                                        // aspectRatio(1f) alone on the
+                                        // thumb left the cell width loose,
+                                        // so the bitmap's own aspect drove
+                                        // the measured height: wide
+                                        // thumbnails made a short/wide
+                                        // first row while portrait rows
+                                        // looked square. Pinning the cell
+                                        // to cellDp x cellDp and filling
+                                        // it makes all rows uniform at
+                                        // any column count.
+                                        Box(
+                                            Modifier.size(cellDp.dp)
+                                                .animateItem(placementSpec = tween(340, easing = TcEase))
+                                        ) {
                                             MediaThumb(
                                                 item,
-                                                Modifier.aspectRatio(1f)
+                                                Modifier.fillMaxSize()
                                                     .then(
                                                         if (selectMode && key in selectedIds) {
                                                             Modifier.border(3.dp, TcBlue, RoundedCornerShape(14.dp))
@@ -905,6 +950,32 @@ fun GalleryScreen(onBack: () -> Unit) {
                 }
             }
         }
+    }
+    // UI file .toast (HTML:462-463,1616): dark pill, plain white text,
+    // centred, bottom 92px above the nav. No icon/logo.
+    val toastSlidePx = with(LocalDensity.current) { 14.dp.roundToPx() }
+    AnimatedVisibility(
+        visible = columnsToast != null,
+        // toast-in .36s var(--spring) (HTML:579), translateY 14->0;
+        // hiding removes .show (display:none), no exit anim.
+        enter = fadeIn(tween(360, easing = TcSpringEasing)) +
+            slideInVertically(tween(360, easing = TcSpringEasing)) { toastSlidePx },
+        exit = fadeOut(tween(0)),
+        modifier = Modifier.align(Alignment.BottomCenter)
+            .padding(bottom = 92.dp)
+    ) {
+        Box(
+            Modifier.clip(CircleShape).background(TcInk)
+                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                .padding(horizontal = 19.dp, vertical = 11.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                columnsToastText, color = Color.White,
+                fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
+            )
+        }
+    }
     }
 }
 
@@ -1141,7 +1212,7 @@ fun PeopleScreen(onBack: () -> Unit) {
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1157,17 +1228,20 @@ fun PeopleScreen(onBack: () -> Unit) {
                         groups != null -> "Grouped by face, automatically"
                         else -> "Grouped by face, on this device"
                     },
-                    color = TcMutedNow, fontSize = 14.sp
+                    color = TcMutedNow, fontSize = 13.5.sp
                 )
             }
             SkyCircleButton(Icons.Default.Search, "Search people", { searching = !searching })
             Spacer(Modifier.width(10.dp))
             SkyCircleButton(Icons.Default.Tune, "Face grouping settings", { showFaceSettings = true })
         }
+        val peopleFadeUpPx = with(LocalDensity.current) { 14.dp.roundToPx() }
         AnimatedVisibility(
             visible = searching,
-            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
-            exit = shrinkVertically(tween(250)) + fadeOut(tween(200))
+            // .foldersearch.show fadeup .3s var(--ease) (HTML:1070)
+            enter = fadeIn(tween(300, easing = TcEase)) +
+                slideInVertically(tween(300, easing = TcEase)) { peopleFadeUpPx },
+            exit = fadeOut(tween(0))
         ) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
@@ -1268,8 +1342,9 @@ fun PeopleScreen(onBack: () -> Unit) {
                         items(people, key = { it.group.key }) { entry ->
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.animateItem(placementSpec = tween(300))
-                                    .pressScaleClick(onClick = { selectedFaceIds = entry.group.faceIds })
+                                modifier = Modifier.animateItem(placementSpec = tween(300, easing = TcEase))
+                                    // .person:active .face scale(.93) (HTML:390)
+                                    .pressScaleClick(pressedScale = 0.93f, onClick = { selectedFaceIds = entry.group.faceIds })
                             ) {
                                 MediaThumb(
                                     entry.cover.item,
@@ -1278,7 +1353,7 @@ fun PeopleScreen(onBack: () -> Unit) {
                                 )
                                 Spacer(Modifier.height(9.dp))
                                 Text(
-                                    entry.name, fontWeight = FontWeight.SemiBold,
+                                    entry.name, fontWeight = FontWeight.Normal,
                                     fontSize = 18.sp, color = TcInkNow, maxLines = 1
                                 )
                                 Text(
@@ -1375,7 +1450,7 @@ private fun PersonDetail(
                         listOf(Color(0xFFD7E3EF), Color(0xFFE6EDF4))
                     )
                 )
-                .padding(horizontal = 18.dp)
+                .padding(horizontal = 16.dp)
                 .padding(top = 18.dp, bottom = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -1394,9 +1469,9 @@ private fun PersonDetail(
                 modifier = Modifier.padding(top = 2.dp)
             )
         }
-        Column(Modifier.padding(horizontal = 18.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
             Spacer(Modifier.height(2.dp))
-            Text("Photos", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+            Text("Photos", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
             Spacer(Modifier.height(10.dp))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
@@ -1407,7 +1482,7 @@ private fun PersonDetail(
                 items(photos, key = { it.item.id }) { photo ->
                     MediaThumb(
                         photo.item,
-                        Modifier.aspectRatio(1f).combinedClickable(
+                        Modifier.fillMaxWidth().aspectRatio(1f).combinedClickable(
                             onClick = { viewingIndex = photos.indexOf(photo) },
                             onLongClick = { longPressed = photo }
                         )
@@ -1593,7 +1668,7 @@ private fun PersonDetail(
                     items(photos, key = { it.item.id }) { photo ->
                         MediaThumb(
                             photo.item,
-                            Modifier.aspectRatio(1f).clickable {
+                            Modifier.fillMaxWidth().aspectRatio(1f).clickable {
                                 sheet = null
                                 if (choosingCover) onChooseCover(photo.item.id)
                                 else onRemovePhoto(photo.item.id)
@@ -1694,7 +1769,7 @@ private fun FaceGroupingSettingsScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             WhiteCircleButton(Icons.Default.ArrowBack, "Back", onBack)
@@ -1728,7 +1803,7 @@ private fun FaceGroupingSettingsScreen(
             )
         }
         Spacer(Modifier.height(22.dp))
-        Text("Indexing status", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
+        Text("Indexing status", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
         Spacer(Modifier.height(10.dp))
         Column(Modifier.fillMaxWidth().tcGlass(22).padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

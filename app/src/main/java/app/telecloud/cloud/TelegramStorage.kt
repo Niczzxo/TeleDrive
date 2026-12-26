@@ -65,11 +65,14 @@ enum class StorageCategory(val roomTitle: String, val topicIconColor: Int) {
 /**
  * The ONE place that decides how a TeleCloud supergroup is created.
  *
- * Regression guard for the v0.4.3 bug: createRoom passed
- * CreateNewSupergroupChat positional args in the wrong order. TDLib
- * order is (title, isForum, isChannel); passing channel/forum swapped
- * made Telegram create CHANNELS with no
- * topics and setup then failed before the TeleCloud tab step. Every
+ * Regression guard for the v0.4.3/v0.4.5 bug: createRoom passed the
+ * two booleans positionally and Telegram created CHANNELS with no
+ * topics. Current TDLib docs list the constructor order as
+ * (title, isForum, isChannel), yet the pinned TDLib build on device
+ * created channels from exactly that order, so positional order is
+ * NEVER trusted here: both creation sites use the no-arg constructor
+ * plus named field assignment (isForum / isChannel), which is
+ * unambiguous in the generated TdApi.java of any TDLib version. Every
  * TeleCloud room and folder group must be a private forum GROUP:
  * isChannel = false, isForum = true. Both creation sites
  * (TelegramStorage.createRoom and TelegramClientManager.createFolder)
@@ -107,6 +110,22 @@ object ForumGroupCreation {
         if (IS_CHANNEL) failures.add("IS_CHANNEL must stay false")
         if (!IS_FORUM) failures.add("IS_FORUM must stay true")
         return failures
+    }
+}
+
+/** One short, calm setup error: deduped sentences, hard length cap. */
+object SetupErrorText {
+    fun short(message: String): String {
+        val sentences = message.split(Regex("(?<=\\.)\\s+"))
+            .map { it.trim() }.filter { it.isNotBlank() }
+        val deduped = sentences.distinctBy {
+            it.lowercase().replace(Regex("telecloud (photos|videos|audio|documents|others|all backup)"), "room")
+        }
+        var text = deduped.joinToString(" ")
+        if (text.length > 280) {
+            text = text.take(277).substringBeforeLast(" ") + "..."
+        }
+        return text
     }
 }
 
@@ -418,7 +437,13 @@ data class RoomOutcome(
     val migrationSources: List<ChannelMigrationSource> = emptyList(),
     /** Pending ids proven gone, or proven to be the group itself. */
     val clearedMigrationIds: List<Long> = emptyList(),
-    val origin: String = ""
+    val origin: String = "",
+    /**
+     * True only when setup itself just created a chat and Telegram
+     * proved it is a CHANNEL. Setup must stop immediately: creating
+     * the remaining rooms would repeat the same wrong creation.
+     */
+    val createdChannel: Boolean = false
 )
 
 /** Aggregate result of one channel migration pass. [failed] is true
@@ -1043,7 +1068,9 @@ class TelegramStorage(
                     )
                     finishSetup(StorageResult.Success(snapshot()), onProgress, callback)
                 } else {
-                    val message = failures.joinToString(" ") + " " + tabOutcome +
+                    val message = SetupErrorText.short(
+                        failures.distinct().joinToString(" ")
+                    ) + " " + tabOutcome +
                         " Tap Retry setup to continue. Groups and topics " +
                         "already created will be reused, not duplicated."
                     progress(message, warning = true)
@@ -1075,9 +1102,23 @@ class TelegramStorage(
                         logoStep(index + 1)
                     }
                     chatId in logoDoneChatIds -> {
-                        completedSteps++
-                        progress("TeleCloud logo already set on $title")
-                        logoStep(index + 1)
+                        // A persisted "logo done" record is not proof:
+                        // if Telegram shows no photo (letter avatar),
+                        // upload again instead of skipping forever.
+                        chatHasPhoto(chatId) { hasPhoto ->
+                            if (hasPhoto) {
+                                completedSteps++
+                                progress("TeleCloud logo already set on $title")
+                                logoStep(index + 1)
+                            } else {
+                                logoDoneChatIds.remove(chatId)
+                                progress(
+                                    "TeleCloud logo missing on $title, " +
+                                        "uploading it again"
+                                )
+                                logoStep(index)
+                            }
+                        }
                     }
                     else -> {
                         progress("Uploading the TeleCloud logo to $title")
@@ -1371,9 +1412,31 @@ class TelegramStorage(
                             }
                             val message = "Could not set up the \"$title\" " +
                                 "group: ${result.message}"
-                            failures.add(message)
+                            if (message !in failures) failures.add(message)
                             persistLayout(snapshot())
                             progress(message, warning = true)
+                            if (result.partial?.createdChannel == true) {
+                                // HARD STOP: Telegram just made a
+                                // channel where a group was asked
+                                // for. Creating the remaining rooms
+                                // would repeat the same wrong
+                                // creation (the v0.4.5 six-channel
+                                // bug). Fail loudly with ONE short
+                                // message; no topics, logo or tab
+                                // step runs on channels.
+                                val stopMessage = SetupErrorText.short(
+                                    result.message
+                                )
+                                persistLayout(snapshot())
+                                progress(stopMessage, warning = true)
+                                finishSetup(
+                                    StorageResult.Failure(
+                                        stopMessage, snapshot()
+                                    ),
+                                    onProgress, callback
+                                )
+                                return@ensureRoom
+                            }
                         }
                     }
                     roomStep(index + 1)
@@ -1498,8 +1561,41 @@ class TelegramStorage(
             }
         }
         send(request) { _, error ->
-            if (error != null) callback(StorageResult.Failure(friendlyError(error)))
-            else callback(StorageResult.Success(Unit))
+            if (error != null) {
+                callback(StorageResult.Failure(friendlyError(error)))
+            } else {
+                // SetChatPhoto answering Ok is not proof the avatar
+                // stuck (TE letter avatars shipped that way): read
+                // the chat back and require a real photo, retrying
+                // the read once for TDLib update lag.
+                fun verifyPhoto(attemptsLeft: Int) {
+                    send(TdApi.GetChat(chatId)) { chatResult, _ ->
+                        val chat = chatResult as? TdApi.Chat
+                        when {
+                            chat?.photo != null ->
+                                callback(StorageResult.Success(Unit))
+                            attemptsLeft > 0 -> mainHandler.postDelayed(
+                                { verifyPhoto(attemptsLeft - 1) }, 700L
+                            )
+                            else -> callback(
+                                StorageResult.Failure(
+                                    "Telegram accepted the logo for " +
+                                        "$title but the group still has " +
+                                        "no photo. Tap Retry setup."
+                                )
+                            )
+                        }
+                    }
+                }
+                verifyPhoto(1)
+            }
+        }
+    }
+
+    /** True only when Telegram shows a real photo on the chat. */
+    private fun chatHasPhoto(chatId: Long, callback: (Boolean) -> Unit) {
+        send(TdApi.GetChat(chatId)) { result, _ ->
+            callback((result as? TdApi.Chat)?.photo != null)
         }
     }
 
@@ -1565,6 +1661,7 @@ class TelegramStorage(
         }
         val chatIds = linkedSetOf<Long>()
         var listsFullyLoaded = 0
+        var listsTruncated = false
         var searchAnswered = false
         var firstError: String? = null
 
@@ -1575,7 +1672,14 @@ class TelegramStorage(
             lateinit var next: () -> Unit
             next = {
                 if (index >= ids.size) {
-                    chatIndexComplete = listsFullyLoaded >= 2 || searchAnswered
+                    // Only both chat lists fully loaded (and not
+                    // truncated by the read limit) prove that no
+                    // existing group was missed. A server title
+                    // search answering is NOT proof: it is capped
+                    // and lags for just-created chats, and trusting
+                    // it alone is how duplicates were created.
+                    chatIndexComplete = listsFullyLoaded >= 2 &&
+                        !listsTruncated
                     // Never cache an incomplete empty index: a retry
                     // must rescan instead of trusting it.
                     if (found.isNotEmpty() || chatIndexComplete) {
@@ -1633,6 +1737,7 @@ class TelegramStorage(
             send(TdApi.GetChats(chatList, 1000)) { result, error ->
                 val chats = result as? TdApi.Chats
                 if (chats != null) {
+                    if (chats.chatIds.size >= 1000) listsTruncated = true
                     chats.chatIds.forEach { chatIds.add(it) }
                 } else if (firstError == null) {
                     firstError = error
@@ -1791,7 +1896,7 @@ class TelegramStorage(
     ) {
         val type = chat.type as? TdApi.ChatTypeSupergroup
         val userId = manager.currentUserIdOrZero
-        if (type == null || chat.title != title) {
+        if (type == null || chat.title.trim() != title) {
             callback(false, null)
             return
         }
@@ -1932,17 +2037,36 @@ class TelegramStorage(
                 when (created) {
                     is StorageResult.Failure -> fail(created.message)
                     is StorageResult.Success -> {
-                        val newId = created.value
+                        val newChat = created.value
+                        val newId = newChat.id
+                        // Keep the cached index truthful so a later
+                        // room/retry in this process sees this chat
+                        // and never creates a duplicate of it.
+                        chatIndex?.let { cached ->
+                            if (cached.none { it.id == newId }) {
+                                chatIndex = cached + newChat
+                            }
+                        }
                         verifyForumGroup(newId, title) { verifyError, provedChannel ->
                             when {
                                 verifyError == null -> succeed(newId, "created")
                                 provedChannel -> {
                                     addSource(newId, wasMapped = true)
-                                    fail(
-                                        "Telegram created a channel instead " +
-                                            "of a group for \"$title\". It was " +
-                                            "not used as the room and is kept " +
-                                            "as a pending migration. Tap Retry setup."
+                                    callback(
+                                        StorageResult.Failure(
+                                            "Telegram created a channel " +
+                                                "instead of a group for " +
+                                                "\"$title\", so setup stopped " +
+                                                "before creating any more " +
+                                                "rooms. Nothing was deleted; " +
+                                                "the channel is kept for " +
+                                                "migration. Tap Retry setup.",
+                                            RoomOutcome(
+                                                0L, sources.values.toList(),
+                                                clearedIds.toList(),
+                                                createdChannel = true
+                                            )
+                                        )
                                     )
                                 }
                                 else -> fail(
@@ -2081,7 +2205,7 @@ class TelegramStorage(
                         else fail(result.message)
                     }
                     is StorageResult.Success -> {
-                        val exactTitle = result.value.filter { it.title == title }
+                        val exactTitle = result.value.filter { it.title.trim() == title }
                         var scanIndex = 0
                         lateinit var scanNext: () -> Unit
                         scanNext = {
@@ -2821,23 +2945,34 @@ class TelegramStorage(
         }
     }
 
-    private fun createRoom(title: String, callback: (StorageResult<Long>) -> Unit) {
+    private fun createRoom(
+        title: String,
+        callback: (StorageResult<TdApi.Chat>) -> Unit
+    ) {
         // ForumGroupCreation is the single source of truth for these
-        // flags: isChannel = false, isForum = true. The v0.4.3 bug
-        // passed (true, false) here and Telegram created channels.
-        // The caller verifies the result as a forum group before use.
+        // flags: isChannel = false, isForum = true. NEVER pass them
+        // positionally: the pinned TDLib build created channels from
+        // the documented positional order on device (v0.4.5). Named
+        // field assignment on the no-arg constructor cannot swap.
+        // The caller verifies the result as a forum group before use
+        // and stops setup at once if a channel came back.
         val args = ForumGroupCreation.args(
             title,
             "Private TeleCloud storage room. Files here belong to your account."
         )
-        val create = TdApi.CreateNewSupergroupChat(
-            args.title, args.isForum, args.isChannel, args.description,
-            null, 0, false
-        )
+        val create = TdApi.CreateNewSupergroupChat().apply {
+            this.title = args.title
+            isForum = args.isForum
+            isChannel = args.isChannel
+            description = args.description
+            location = null
+            messageAutoDeleteTime = 0
+            forImport = false
+        }
         send(create) { result, error ->
             val chat = result as? TdApi.Chat
             when {
-                chat != null -> callback(StorageResult.Success(chat.id))
+                chat != null -> callback(StorageResult.Success(chat))
                 else -> callback(
                     StorageResult.Failure(
                         friendlyError(error ?: "Telegram did not return the new group.")
@@ -3744,12 +3879,27 @@ class TelegramStorage(
         when {
             layout.chatFolderId != 0 -> editTab(layout.chatFolderId)
             else -> {
-                // Reinstall case: adopt a tab already named TeleCloud if
-                // TDLib has told us about it via UpdateChatFolders.
-                val adopted = knownChatFolders.firstOrNull {
-                    it.name?.text?.text.equals(CHAT_FOLDER_NAME, ignoreCase = true)
+                // Reinstall case: adopt a tab already named TeleCloud.
+                // UpdateChatFolders can arrive after login/setup has
+                // already started, so when TDLib has not told us about
+                // any folders yet, wait once and re-check instead of
+                // creating a second TeleCloud tab.
+                fun adoptOrCreate(waited: Boolean) {
+                    val adopted = knownChatFolders.firstOrNull {
+                        it.name?.text?.text.equals(
+                            CHAT_FOLDER_NAME, ignoreCase = true
+                        )
+                    }
+                    when {
+                        adopted != null -> editTab(adopted.id)
+                        !waited && knownChatFolders.isEmpty() ->
+                            mainHandler.postDelayed(
+                                { adoptOrCreate(waited = true) }, 1500L
+                            )
+                        else -> createTab()
+                    }
                 }
-                if (adopted != null) editTab(adopted.id) else createTab()
+                adoptOrCreate(waited = false)
             }
         }
     }

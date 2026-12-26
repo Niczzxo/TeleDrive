@@ -36,9 +36,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -152,8 +150,13 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
     }
 
     val density = LocalDensity.current
-    val statusTop = with(density) { WindowInsets.statusBars.getTop(this).toDp() }
-    val topPad = (54.dp - statusTop).coerceAtLeast(0.dp)
+    // Brand row sits TcScreenTopPadding below the system status bar,
+    // like every other screen header. The UI file's 54px top padding
+    // includes its mock status bar; the system already insets this
+    // content below the real one (WindowInsets.statusBars reads 0
+    // here), so any 54dp-derived pad double-counts it and leaves a
+    // blank band above the brand row. See TcScreenTopPadding.
+    val topPad = TcScreenTopPadding
     val content: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize()) {
             Column(
@@ -202,9 +205,13 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                     transitionSpec = {
                         if (animationsEnabled) {
                             val slidePx = with(density) { 10.dp.roundToPx() }
+                            // UI file: entering slide obfade .28s
+                            // --ease (opacity + translateY 10px);
+                            // the old slide hides instantly, so the
+                            // exit is 0ms, not a second fade.
                             (fadeIn(tween(280, easing = TcEase)) +
                                 slideInVertically(tween(280, easing = TcEase)) { slidePx }) togetherWith
-                                fadeOut(tween(280, easing = TcEase))
+                                fadeOut(tween(0))
                         } else {
                             fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                         }
@@ -239,10 +246,18 @@ fun OnboardingScreen(animationsEnabled: Boolean, onFinished: () -> Unit) {
                                 ),
                                 label = "pageDot"
                             )
+                            val dotColor by androidx.compose.animation.animateColorAsState(
+                                if (i == page) palette.dotOn else palette.dot,
+                                tween(
+                                    if (animationsEnabled) 250 else 0,
+                                    easing = TcEase
+                                ),
+                                label = "pageDotColor"
+                            )
                             Box(
                                 Modifier.height(8.dp).width(dotWidth)
                                     .clip(CircleShape)
-                                    .background(if (i == page) palette.dotOn else palette.dot)
+                                    .background(dotColor)
                                     .then(
                                         if (i != page && !palette.dark) {
                                             Modifier.border(
@@ -392,9 +407,9 @@ private fun OnboardingText(
         modifier = Modifier.graphicsLayer {
             alpha = headProgress
             if (primerStyle) {
-                translationY = (1f - headProgress) * 14f
+                translationY = (1f - headProgress) * 14.dp.toPx()
             } else {
-                translationX = (1f - headProgress) * 16f
+                translationX = (1f - headProgress) * 16.dp.toPx()
             }
         }
     )
@@ -405,18 +420,44 @@ private fun OnboardingText(
         modifier = Modifier.widthIn(max = 330.dp).graphicsLayer {
             alpha = subProgress
             if (primerStyle) {
-                translationY = (1f - subProgress) * 14f
+                translationY = (1f - subProgress) * 14.dp.toPx()
             } else {
-                translationX = (1f - subProgress) * 16f
+                translationX = (1f - subProgress) * 16.dp.toPx()
             }
         }
     )
 }
 
+/**
+ * UI file fadeup entrance for mock/search/chips: .38s --ease both,
+ * opacity 0 + translateY 14px, staggered by [delayMs] (search pill
+ * 0, chips 70, mock card 120). Static when animations are off.
+ */
 @Composable
-private fun MockCard(content: @Composable () -> Unit) {
+private fun Modifier.obFadeUp(animationsEnabled: Boolean, delayMs: Int): Modifier {
+    var entered by remember { mutableStateOf(!animationsEnabled) }
+    LaunchedEffect(Unit) { entered = true }
+    val progress by animateFloatAsState(
+        if (entered) 1f else 0f,
+        tween(
+            if (animationsEnabled) 380 else 0,
+            delayMillis = if (animationsEnabled) delayMs else 0, easing = TcEase
+        ),
+        label = "obFadeUp"
+    )
+    return this.graphicsLayer {
+        alpha = progress
+        translationY = (1f - progress) * 14.dp.toPx()
+    }
+}
+
+@Composable
+private fun MockCard(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
     Box(
-        Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f)
+        modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f)
             .tcGlassSurface(RoundedCornerShape(TcMockRadius), strong = true)
             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp)
     ) {
@@ -439,14 +480,27 @@ private fun MockRow(
     trailing: @Composable () -> Unit = {}
 ) {
     val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    // UI file #searchMock .mrow opacity .35s --ease;
+    // #backupMock .mrow .fic transform .3s --spring.
+    val rowAlpha by animateFloatAsState(
+        alpha,
+        tween(if (animationsEnabled) 350 else 0, easing = TcEase),
+        label = "mockRowAlpha"
+    )
+    val animatedIconScale by animateFloatAsState(
+        iconScale,
+        tween(if (animationsEnabled) 300 else 0, easing = TcSpringEasing),
+        label = "mockRowIconScale"
+    )
     Row(
         Modifier.fillMaxWidth().padding(vertical = 7.dp)
-            .graphicsLayer { this.alpha = alpha },
+            .graphicsLayer { this.alpha = rowAlpha },
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             Modifier.size(36.dp).graphicsLayer {
-                scaleX = iconScale; scaleY = iconScale
+                scaleX = animatedIconScale; scaleY = animatedIconScale
             }
                 .tcGlassSurface(
                     RoundedCornerShape(12.dp), small = true,
@@ -538,7 +592,12 @@ private fun BackupPage(animationsEnabled: Boolean) {
         t > 3980 -> (1f - (t - 3980) / 220f).coerceIn(0f, 1f)
         else -> 1f
     }
-    val mockAlpha = if (animationsEnabled && (t > 4020 || t < 140)) 0.22f else 1f
+    // UI file #backupMock opacity .22s --ease between loop ends.
+    val mockAlpha by animateFloatAsState(
+        if (animationsEnabled && (t > 4020 || t < 140)) 0.22f else 1f,
+        tween(if (animationsEnabled) 220 else 0, easing = TcEase),
+        label = "backupMockAlpha"
+    )
     val complete = done == 3
 
     Column(
@@ -562,10 +621,19 @@ private fun BackupPage(animationsEnabled: Boolean) {
                         ),
                     contentAlignment = Alignment.Center
                 ) {
+                    // UI file .ob-ring .logoic transform .35s
+                    // --spring to scale 1.07 when complete.
+                    val logoScale by animateFloatAsState(
+                        if (complete) 1.07f else 1f,
+                        tween(
+                            if (animationsEnabled) 350 else 0,
+                            easing = TcSpringEasing
+                        ),
+                        label = "backupRingLogoScale"
+                    )
                     TeleCloudLogo(
                         Modifier.size(72.dp).graphicsLayer {
-                            val s = if (complete) 1.07f else 1f
-                            scaleX = s; scaleY = s
+                            scaleX = logoScale; scaleY = logoScale
                         }
                     )
                 }
@@ -639,7 +707,7 @@ private fun BackupPage(animationsEnabled: Boolean) {
                 .graphicsLayer { alpha = mockAlpha },
             contentAlignment = Alignment.Center
         ) {
-            MockCard {
+            MockCard(Modifier.obFadeUp(animationsEnabled, delayMs = 120)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         if (complete) "Backed up to Telegram" else "Backing up to Telegram",
@@ -743,6 +811,11 @@ private fun SearchPage(animationsEnabled: Boolean) {
         else -> "holiday"
     }
     val chipsVisible = effectivePhase >= 2
+    val matchAlpha by animateFloatAsState(
+        if (effectivePhase == 3) 1f else 0f,
+        tween(if (animationsEnabled) 400 else 0, easing = TcEase),
+        label = "obMatchAlpha"
+    )
     val caretOn = animationsEnabled && phase == 1 && (t / 500) % 2 == 0
 
     Column(
@@ -752,7 +825,8 @@ private fun SearchPage(animationsEnabled: Boolean) {
     ) {
         Spacer(Modifier.height(24.dp))
         Row(
-            Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f).height(52.dp)
+            Modifier.obFadeUp(animationsEnabled, delayMs = 0)
+                .widthIn(max = 272.dp).fillMaxWidth(0.86f).height(52.dp)
                 .tcGlassSurface(CircleShape, strong = true, pressed = true, small = true)
                 .padding(horizontal = 17.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -770,11 +844,24 @@ private fun SearchPage(animationsEnabled: Boolean) {
             )
         }
         Spacer(Modifier.height(11.dp))
+        // UI file #obChips opacity/transform .35s --ease,
+        // translateY 5px while off, on top of its fadeup entrance.
+        val chipsAlpha by animateFloatAsState(
+            if (chipsVisible) 1f else 0f,
+            tween(if (animationsEnabled) 350 else 0, easing = TcEase),
+            label = "obChipsAlpha"
+        )
+        val chipsShift by animateFloatAsState(
+            if (chipsVisible) 0f else 5f,
+            tween(if (animationsEnabled) 350 else 0, easing = TcEase),
+            label = "obChipsShift"
+        )
         Box(
-            Modifier.widthIn(max = 272.dp).fillMaxWidth(0.86f)
+            Modifier.obFadeUp(animationsEnabled, delayMs = 70)
+                .widthIn(max = 272.dp).fillMaxWidth(0.86f)
                 .graphicsLayer {
-                    alpha = if (chipsVisible) 1f else 0f
-                    translationY = if (chipsVisible) 0f else 5f
+                    alpha = chipsAlpha
+                    translationY = chipsShift.dp.toPx()
                 }
         ) {
             TcEqualPillGroup(
@@ -794,7 +881,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
             )
         }
         Spacer(Modifier.height(11.dp))
-        MockCard {
+        MockCard(Modifier.obFadeUp(animationsEnabled, delayMs = 120)) {
             val skeleton = effectivePhase < 2
             MockRow(
                 Icons.Default.Folder, Color(0xFFFDF0D2), Color(0xFFD99A16),
@@ -824,7 +911,11 @@ private fun SearchPage(animationsEnabled: Boolean) {
                 "1 photo matches \u201Choliday\u201D",
                 color = palette.muted, fontSize = 14.5.sp,
                 modifier = Modifier.padding(top = 5.dp, bottom = 3.dp)
-                    .graphicsLayer { alpha = if (effectivePhase == 3) 1f else 0f }
+                    .graphicsLayer {
+                        // .matchline opacity .4s --ease (animated
+                        // below via matchAlpha).
+                        alpha = matchAlpha
+                    }
             )
         }
         Box(Modifier.fillMaxWidth()) {
@@ -898,7 +989,11 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
                                 centre.y + (108 * sin(angle)).toFloat().dp.toPx()
                             )
                             val local = loopElapsed - (150 + index * 250)
-                            val drawProgress = progressBetween(local, 0, 830)
+                            // orbitline 4.6s --ease: drawn by 18%
+                            // (828ms), held, faded by 94%.
+                            val drawProgress = TcEase.transform(
+                                progressBetween(local, 0, 828)
+                            )
                             val fade = if (local > 3950) {
                                 1f - progressBetween(local, 3950, 4600)
                             } else 1f
@@ -1015,9 +1110,11 @@ private fun PrivatePage(animationsEnabled: Boolean) {
     val palette = tcCurrentPalette()
     val elapsed = rememberOnceElapsed(animationsEnabled, capMs = 4200)
     val loopElapsed = rememberLoopElapsed(animationsEnabled, periodMs = 2600, endValue = 0)
-    val shieldProgress = progressBetween(elapsed, 0, 950)
-    val fillProgress = progressBetween(elapsed, 520, 950)
-    val tickProgress = progressBetween(elapsed, 550, 950)
+    // UI file shielddraw .95s --ease (fill from 55%), tickdraw
+    // .4s --ease delayed .55s: ease the linear clock progress.
+    val shieldProgress = TcEase.transform(progressBetween(elapsed, 0, 950))
+    val fillProgress = TcEase.transform(progressBetween(elapsed, 520, 950))
+    val tickProgress = TcEase.transform(progressBetween(elapsed, 550, 950))
     val pulseFraction = if (elapsed > 1150) loopElapsed / 2600f else 0f
     val pulseAlpha = if (elapsed > 1150 && animationsEnabled) {
         keyframe(pulseFraction, listOf(0f to 0.55f, 0.7f to 0f, 1f to 0f))
@@ -1113,12 +1210,16 @@ private fun PrivatePage(animationsEnabled: Boolean) {
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             benefits.forEachIndexed { index, text ->
-                val progress = progressBetween(elapsed, 620 + index * 160, 1070 + index * 160)
+                // UI file .benefit fadeup .45s --ease, delays
+                // .62/.78/.94/1.1s, translateY 14px.
+                val progress = TcEase.transform(
+                    progressBetween(elapsed, 620 + index * 160, 1070 + index * 160)
+                )
                 Row(
                     Modifier.fillMaxWidth().height(40.dp)
                         .graphicsLayer {
                             alpha = progress
-                            translationY = (1f - progress) * 12f
+                            translationY = (1f - progress) * 14.dp.toPx()
                         }
                         .tcGlassSurface(CircleShape, strong = true, small = true)
                         .padding(start = 10.dp, end = 18.dp),
@@ -1225,7 +1326,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                     Modifier.offset(x = 24.dp, y = 8.dp).size(width = 72.dp, height = 86.dp)
                         .graphicsLayer {
                             alpha = photo.first
-                            translationY = photo.second
+                            translationY = photo.second.dp.toPx()
                             scaleX = photo.third; scaleY = photo.third
                             rotationZ = -7f
                         }
@@ -1247,7 +1348,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                     Modifier.offset(x = 90.dp, y = (-6).dp).size(width = 72.dp, height = 86.dp)
                         .graphicsLayer {
                             alpha = video.first
-                            translationY = video.second
+                            translationY = video.second.dp.toPx()
                             scaleX = video.third; scaleY = video.third
                         }
                         .clip(RoundedCornerShape(17.dp))
@@ -1274,7 +1375,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
                     Modifier.offset(x = 156.dp, y = 10.dp).size(width = 72.dp, height = 86.dp)
                         .graphicsLayer {
                             alpha = doc.first
-                            translationY = doc.second
+                            translationY = doc.second.dp.toPx()
                             scaleX = doc.third; scaleY = doc.third
                             rotationZ = 7f
                         }
@@ -1389,7 +1490,7 @@ private fun PrimerAllowPill(
             .tcGlassSurface(CircleShape, pressed = pressed, darkSurface = true, small = true)
             .graphicsLayer {
                 alpha = entrance
-                translationY = (1f - entrance) * 14f
+                translationY = (1f - entrance) * 14.dp.toPx()
                 scaleX = scale; scaleY = scale
             }
             .clickable(interactionSource = interaction, indication = null) { onClick() }

@@ -21,13 +21,16 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -58,6 +61,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -388,6 +392,27 @@ private fun loadSongs(context: Context): List<Song> {
     return songs
 }
 
+// UI file mini-in / screen-in curve cubic-bezier(.32,.72,.24,1)
+// (HTML:350); --ease itself is TcEase in UiTheme.kt.
+private val TcMiniEase = CubicBezierEasing(0.32f, 0.72f, 0.24f, 1f)
+
+/** UI file .panelview.show fadeup .3s both (HTML:348,70):
+ *  opacity 0 + translateY(14px) -> none, var(--ease) via the
+ *  fadeup keyframes' later .rise timing family. */
+@Composable
+private fun Modifier.musicPanelFadeUp(): Modifier {
+    val enabled = LocalTcAnimationsEnabled.current
+    val progress = remember { Animatable(if (enabled) 0f else 1f) }
+    LaunchedEffect(enabled) {
+        if (enabled) progress.animateTo(1f, tween(300, easing = TcEase))
+        else progress.snapTo(1f)
+    }
+    return this.graphicsLayer {
+        alpha = progress.value
+        translationY = (1f - progress.value) * 14.dp.toPx()
+    }
+}
+
 @Composable
 fun AlbumArt(albumId: Long, size: Int, corner: Int = 12, fill: Boolean = false) {
     val context = LocalContext.current
@@ -405,7 +430,7 @@ fun AlbumArt(albumId: Long, size: Int, corner: Int = 12, fill: Boolean = false) 
     }
     val bmp = bitmap
     val artAlpha by animateFloatAsState(
-        if (bmp != null) 1f else 0f, tween(250), label = "artFade"
+        if (bmp != null) 1f else 0f, tween(250, easing = TcEase), label = "artFade"
     )
     if (bmp != null) {
         Image(
@@ -465,10 +490,10 @@ private class MusicPrefs(context: Context) {
 @Composable
 private fun MusicChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val bg by animateColorAsState(
-        if (selected) TcSelectedNow else Color.White.copy(alpha = 0.72f), tween(200), label = "musicChipBg"
+        if (selected) TcSelectedNow else Color.White.copy(alpha = 0.72f), tween(200, easing = TcEase), label = "musicChipBg"
     )
     val fg by animateColorAsState(
-        if (selected) TcSelectedFgNow else TcInkNow, tween(200), label = "musicChipFg"
+        if (selected) TcSelectedFgNow else TcInkNow, tween(200, easing = TcEase), label = "musicChipFg"
     )
     Box(
         Modifier.clip(CircleShape).background(bg)
@@ -495,12 +520,16 @@ private fun PlayingEqBars() {
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.Bottom
     ) {
+        // .eq i eq-bars .9s ease-in-out infinite, delays
+        // 0/.25/.5s, scaleY .34->1 (HTML:345-346,1895). StartOffset
+        // so the delay is not re-applied on every repeat.
         listOf(0, 250, 500).forEach { delayMs ->
             val fraction by transition.animateFloat(
-                initialValue = 0.35f, targetValue = 1f,
+                initialValue = 0.34f, targetValue = 1f,
                 animationSpec = infiniteRepeatable(
-                    tween(450, delayMillis = if (animationsEnabled) delayMs else 0),
-                    RepeatMode.Reverse
+                    tween(450, easing = EaseInOut),
+                    RepeatMode.Reverse,
+                    initialStartOffset = StartOffset(if (animationsEnabled) delayMs else 0)
                 ),
                 label = "eqBar"
             )
@@ -566,13 +595,13 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
         else -> emptyList()
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp).padding(bottom = 204.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 204.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 HandHeading("Music", size = 27)
-                Text("${all.size} songs", color = TcMutedNow, fontSize = 14.sp)
+                Text("${all.size} songs", color = TcMutedNow, fontSize = 13.5.sp)
             }
             BlackCircleButton(Icons.Default.Search, "Search songs", { searching = !searching })
             Spacer(Modifier.width(10.dp))
@@ -601,10 +630,13 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                 }
             }
         }
+        val musicFadeUpPx = with(LocalDensity.current) { 14.dp.roundToPx() }
         AnimatedVisibility(
             visible = searching,
-            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
-            exit = shrinkVertically(tween(250)) + fadeOut(tween(200))
+            // .foldersearch.show fadeup .3s var(--ease) (HTML:1070)
+            enter = fadeIn(tween(300, easing = TcEase)) +
+                slideInVertically(tween(300, easing = TcEase)) { musicFadeUpPx },
+            exit = fadeOut(tween(0))
         ) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
@@ -648,7 +680,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             songs == null -> LoadingState("Looking through your music…")
             all.isEmpty() -> EmptyState(Icons.Default.MusicNote, "No songs found", "No audio files were found on this device.")
             else -> {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(
                         onClick = { controller.playQueue(visibleSongs.ifEmpty { filtered }, 0) },
                         modifier = Modifier.weight(1f).height(48.dp), shape = CircleShape,
@@ -674,7 +706,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                         }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(18.dp))
                 if (groupKey != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { groupKey = null }) {
@@ -686,7 +718,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                 }
                 when {
                     chip == "Playlists" && groupKey == null -> {
-                        Column {
+                        Column(Modifier.musicPanelFadeUp()) {
                             Button(
                                 onClick = { creatingPlaylist = true },
                                 modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -740,6 +772,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                         if (chip == "Albums") {
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(2),
+                                modifier = Modifier.musicPanelFadeUp(),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
@@ -767,7 +800,10 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                 }
                             }
                         } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(9.dp),
+                                modifier = Modifier.musicPanelFadeUp()
+                            ) {
                                 items(groups, key = { it.first }) { (name, groupSongs) ->
                                     Row(
                                         Modifier.fillMaxWidth().tcGlass(20)
@@ -814,7 +850,10 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                         "Try another title or artist."
                     )
                     else -> {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                            modifier = Modifier.musicPanelFadeUp()
+                        ) {
                             itemsIndexed(visibleSongs, key = { _, s -> s.id }) { i, song ->
                                 val isCurrent = controller.current?.id == song.id
                                 Row(
@@ -1003,13 +1042,16 @@ fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifi
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { entered = true }
     val animationsEnabled = LocalTcAnimationsEnabled.current
+    // mini-in .4s cubic-bezier(.32,.72,.24,1), translateY(26px)
+    // + fade (HTML:350-351). 26 CSS px = 26dp, not 26 raw px.
+    val miniSlidePx = with(LocalDensity.current) { 26.dp.toPx() }
     val entryOffset by animateFloatAsState(
-        if (entered || !animationsEnabled) 0f else 26f,
-        tween(if (animationsEnabled) 400 else 0), label = "miniIn"
+        if (entered || !animationsEnabled) 0f else miniSlidePx,
+        tween(if (animationsEnabled) 400 else 0, easing = TcMiniEase), label = "miniIn"
     )
     val entryAlpha by animateFloatAsState(
         if (entered || !animationsEnabled) 1f else 0f,
-        tween(if (animationsEnabled) 400 else 0), label = "miniFade"
+        tween(if (animationsEnabled) 400 else 0, easing = TcMiniEase), label = "miniFade"
     )
     val progress = if (controller.durationMs > 0) {
         (controller.positionMs.toFloat() / controller.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1034,10 +1076,10 @@ fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifi
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    song.title, color = Color.White, fontWeight = FontWeight.SemiBold,
+                    song.title, color = Color.White, fontWeight = FontWeight.Normal,
                     fontSize = 16.sp, maxLines = 1
                 )
-                Text(song.artist, color = Color(0xFF93A5BC), fontSize = 13.5.sp, maxLines = 1)
+                Text(song.artist, color = Color(0xFF93A5BC), fontSize = 14.5.sp, maxLines = 1)
             }
             MiniGlassButton(
                 if (controller.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -1188,7 +1230,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "${controller.index + 1} of ${controller.queue.size}",
-                color = if (darkTheme) Color(0xFFA9BCD4) else Color(0xFF5B6672),
+                color = if (darkTheme) Color(0xFF71839C) else Color(0xFF5B6672),
                 fontSize = 14.5.sp
             )
         }
@@ -1263,7 +1305,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                             listOf(Color(0xFF7AA7FF), Color(0xFF5A8DFF))
                         )
                     )
-                    .pressScaleClick(onClick = { controller.toggle() }),
+                    .pressScaleClick(pressedScale = 0.88f, onClick = { controller.toggle() }),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -1477,7 +1519,9 @@ private fun NpGlassButton(
     Box(
         Modifier.size(46.dp).clip(CircleShape).background(glass)
             .border(1.dp, border, CircleShape)
-            .pressScaleClick(onClick = onClick),
+            // .np-controls button:active scale(.88), .16s var(--ease)
+            // via pressScaleClick (HTML:585-586)
+            .pressScaleClick(pressedScale = 0.88f, onClick = onClick),
         contentAlignment = Alignment.Center
     ) { Icon(icon, description, tint = tint, modifier = Modifier.size(iconSize.dp)) }
 }
