@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,8 +37,6 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -46,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +57,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -290,12 +297,238 @@ internal fun PlayerSheetScaffold(
                 .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                 .background(colors.background)
                 .border(1.dp, colors.border, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                .heightIn(max = 920.dp)
+                .heightIn(max = 920.dp) // HTML max-height:93% (HTML:3013); M3 sheet has no percent cap
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
                 .padding(top = 20.dp, bottom = 24.dp)
         ) {
             content(colors)
+        }
+    }
+}
+
+
+/**
+ * HTML slider, drawn exactly instead of the Material slider whose
+ * default thumb/track geometry never matches the UI file.
+ * Seek bars: track margin 0 7px, knob centred on the fill end
+ * (HTML:371-374,2830-2832,3172,3183). Player-sheet slider: 32px wrap,
+ * 18px track, fill ends 9px before the 5x32 blue thumb bar, rest
+ * starts 9px after it, 6px blue end dot at right:9px
+ * (HTML:3068-3081,3176-3181).
+ */
+@Composable
+internal fun TcHtmlSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    enabled: Boolean = true,
+    onValueChangeFinished: () -> Unit = {},
+    height: Dp = 32.dp,
+    trackHeight: Dp = 5.dp,
+    trackInset: Dp = 7.dp,
+    fillGap: Dp = 0.dp,
+    activeColor: Color,
+    activeBrush: Brush? = null,
+    inactiveColor: Color,
+    thumbWidth: Dp,
+    thumbHeight: Dp,
+    thumbColor: Color,
+    thumbShadow: Boolean = false,
+    endDot: Boolean = false,
+    sliderDescription: String = "Seek"
+) {
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
+    val span = (valueRange.endInclusive - valueRange.start).takeIf { it > 0f } ?: 1f
+    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    fun snapped(raw: Float): Float {
+        val clamped = raw.coerceIn(valueRange.start, valueRange.endInclusive)
+        if (steps <= 0) return clamped
+        val stepSize = span / (steps + 1)
+        return (valueRange.start + round((clamped - valueRange.start) / stepSize) * stepSize)
+            .coerceIn(valueRange.start, valueRange.endInclusive)
+    }
+    BoxWithConstraints(
+        modifier.fillMaxWidth().height(height)
+            .alpha(if (enabled) 1f else 0.45f)
+            .semantics {
+                contentDescription = sliderDescription
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    value.coerceIn(valueRange.start, valueRange.endInclusive),
+                    valueRange,
+                    steps
+                )
+                setProgress { target ->
+                    if (!enabled) return@setProgress false
+                    currentOnValueChange(snapped(target))
+                    currentOnFinished()
+                    true
+                }
+            }
+            .pointerInput(enabled, valueRange, steps, trackInset, fillGap, thumbWidth) {
+                if (!enabled) return@pointerInput
+                fun valueAt(x: Float): Float {
+                    val widthPx = size.width.toFloat()
+                    val frac = if (fillGap > 0.dp) {
+                        val half = thumbWidth.toPx() / 2f
+                        ((x - half) / (widthPx - thumbWidth.toPx()).coerceAtLeast(1f))
+                    } else {
+                        val inset = trackInset.toPx()
+                        ((x - inset) / (widthPx - inset * 2f).coerceAtLeast(1f))
+                    }
+                    return snapped(valueRange.start + frac.coerceIn(0f, 1f) * span)
+                }
+                awaitPointerEventScope {
+                    while (true) {
+                        val down = awaitPointerEvent().changes
+                            .firstOrNull { it.pressed } ?: continue
+                        down.consume()
+                        currentOnValueChange(valueAt(down.position.x))
+                        var change = down
+                        while (change.pressed) {
+                            val event = awaitPointerEvent()
+                            change = event.changes.firstOrNull { it.id == down.id }
+                                ?: break
+                            change.consume()
+                            if (change.pressed) {
+                                currentOnValueChange(valueAt(change.position.x))
+                            }
+                        }
+                        currentOnFinished()
+                    }
+                }
+            }
+    ) {
+        val trackLeft = trackInset
+        val trackRight = maxWidth - trackInset
+        val thumbCenter = if (fillGap > 0.dp) {
+            thumbWidth / 2 + (maxWidth - thumbWidth) * fraction
+        } else {
+            trackLeft + (trackRight - trackLeft) * fraction
+        }
+        val fillEnd = (thumbCenter - fillGap).coerceAtLeast(trackLeft)
+        val restStart = (thumbCenter + fillGap).coerceAtMost(trackRight)
+        val trackY = (height - trackHeight) / 2
+        if (restStart < trackRight) {
+            Box(
+                Modifier.offset(x = restStart, y = trackY)
+                    .size(width = trackRight - restStart, height = trackHeight)
+                    .clip(CircleShape).background(inactiveColor)
+            )
+        }
+        if (fillEnd > trackLeft) {
+            Box(
+                Modifier.offset(x = trackLeft, y = trackY)
+                    .size(width = fillEnd - trackLeft, height = trackHeight)
+                    .clip(CircleShape)
+                    .then(
+                        if (activeBrush != null) Modifier.background(activeBrush)
+                        else Modifier.background(activeColor)
+                    )
+            )
+        }
+        if (endDot) {
+            Box(
+                Modifier.offset(x = maxWidth - 15.dp, y = (height - 6.dp) / 2)
+                    .size(6.dp).clip(CircleShape).background(TcBlue)
+            )
+        }
+        Box(
+            Modifier.offset {
+                IntOffset(
+                    (thumbCenter - thumbWidth / 2).roundToPx(),
+                    ((height - thumbHeight) / 2).roundToPx()
+                )
+            }
+                .size(width = thumbWidth, height = thumbHeight)
+                .then(
+                    if (thumbShadow) Modifier.shadow(4.dp, CircleShape, clip = false)
+                    else Modifier
+                )
+                .clip(CircleShape).background(thumbColor)
+        )
+    }
+}
+
+/**
+ * Generic UI-file sheet geometry shared by the gallery, people and
+ * music sheets: radius 29 top, grab 46x5, padding 12x20x23
+ * (HTML:456,1837). Sheet-in animation stays the Material one until
+ * the custom sheet lands; this API is the swap point.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TcGenericSheet(
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+        containerColor = TcSheetNow,
+        scrimColor = Color.Black.copy(alpha = 0.48f),
+        dragHandle = {
+            Box(
+                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier.size(width = 46.dp, height = 5.dp)
+                        .clip(CircleShape)
+                        .background(TcInkNow.copy(alpha = 0.22f))
+                )
+            }
+        }
+    ) {
+        TcWindowBackdropBlur()
+        Column(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 23.dp)
+        ) { content() }
+    }
+}
+
+@Composable
+internal fun TcSheetRow(
+    title: String,
+    subtitle: String = "",
+    selected: Boolean = false,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    // .actrow gap15 padding13x2 min-h56, b17 w600, small14 muted;
+    // selected check 27 ink circle (HTML:1038-1043)
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .pressScaleClick(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = if (danger) Color(0xFFD64545) else TcInkNow,
+                fontSize = 17.sp, fontWeight = FontWeight.SemiBold
+            )
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, color = TcMutedNow, fontSize = 14.sp)
+            }
+        }
+        if (selected) {
+            Box(
+                Modifier.size(27.dp).clip(CircleShape).background(TcSelectedNow),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Check, null, tint = TcSelectedFgNow,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
     }
 }
@@ -375,8 +608,13 @@ internal fun PlayerSheetSlider(
     enabled: Boolean = true,
     onValueChange: (Float) -> Unit
 ) {
-    Column(Modifier.alpha(if (enabled) 1f else 0.45f)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+    // .ps-slider-row margin 2px 0 6px (HTML:3064)
+    Column(Modifier.padding(top = 2.dp, bottom = 6.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Text(
                 label,
                 color = colors.text,
@@ -386,21 +624,23 @@ internal fun PlayerSheetSlider(
             )
             Text(valueText, color = colors.subText, fontSize = 13.5.sp)
         }
-        Slider(
-            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+        TcHtmlSlider(
+            value = value,
             onValueChange = onValueChange,
             valueRange = valueRange,
             steps = steps,
             enabled = enabled,
-            colors = SliderDefaults.colors(
-                thumbColor = TcBlue,
-                activeTrackColor = TcBlue,
-                inactiveTrackColor = colors.track,
-                disabledThumbColor = TcBlue,
-                disabledActiveTrackColor = TcBlue,
-                disabledInactiveTrackColor = colors.track
-            ),
-            modifier = Modifier.fillMaxWidth().height(32.dp)
+            height = 32.dp,
+            trackHeight = 18.dp,
+            trackInset = 0.dp,
+            fillGap = 9.dp,
+            activeColor = TcBlue,
+            inactiveColor = colors.track,
+            thumbWidth = 5.dp,
+            thumbHeight = 32.dp,
+            thumbColor = TcBlue,
+            endDot = true,
+            sliderDescription = label
         )
     }
 }

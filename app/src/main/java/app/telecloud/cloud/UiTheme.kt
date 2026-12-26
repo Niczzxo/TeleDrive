@@ -3,7 +3,10 @@ package app.telecloud.cloud
 import android.graphics.BlurMaskFilter
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -18,6 +21,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +34,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -82,14 +88,14 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
@@ -847,11 +853,12 @@ fun Modifier.tcShimmer(): Modifier {
 // ------------------------------------------------------------------ logo
 
 /**
- * TeleCloud logo tile: dark rounded square, blue cloud with a paper
- * plane. There is no logo drawable in res yet, so this draws the mark
- * clean-room; pass [bitmap] (decoded from the real asset) to render the
- * exact artwork instead once the coordinator adds it to res/drawable.
- * Corner radius is 24% of the tile, like the UI file .logoic.
+ * TeleCloud logo tile: Rafsan's exact artwork
+ * (res/drawable-nodpi/telecloud_logo.webp, lossless WebP regenerated
+ * from his 1600x1600 master, decoded pixels identical). Every call
+ * site renders the asset; there is no drawn approximation. Corner
+ * radius is 24% of the tile, like the UI file img.logoic. Pass
+ * [bitmap] only when the caller already decoded the same asset.
  */
 @Composable
 fun TeleCloudLogo(
@@ -870,48 +877,11 @@ fun TeleCloudLogo(
             bitmap = bitmap, contentDescription = "TeleCloud logo",
             modifier = modifier.clip(shape), contentScale = ContentScale.Crop
         )
-        return
-    }
-    Canvas(modifier.clip(shape)) {
-        val w = size.width
-        val h = size.height
-        drawRect(
-            brush = Brush.linearGradient(
-                listOf(Color(0xFF1C2636), Color(0xFF0D1420)),
-                start = Offset.Zero, end = Offset(w, h)
-            )
-        )
-        val blue = Color(0xFF5A8DFF)
-        // Cloud body.
-        drawCircle(blue, radius = 0.20f * w, center = Offset(0.40f * w, 0.50f * h))
-        drawCircle(blue, radius = 0.155f * w, center = Offset(0.57f * w, 0.44f * h))
-        drawCircle(blue, radius = 0.15f * w, center = Offset(0.29f * w, 0.60f * h))
-        drawRoundRect(
-            color = blue,
-            topLeft = Offset(0.17f * w, 0.52f * h),
-            size = Size(0.46f * w, 0.17f * h),
-            cornerRadius = CornerRadius(0.08f * w, 0.08f * w)
-        )
-        // Paper plane over the cloud, dark outline separates the shapes.
-        val plane = Path().apply {
-            moveTo(0.84f * w, 0.36f * h)
-            lineTo(0.43f * w, 0.53f * h)
-            lineTo(0.58f * w, 0.59f * h)
-            lineTo(0.63f * w, 0.76f * h)
-            lineTo(0.68f * w, 0.65f * h)
-            close()
-        }
-        drawPath(plane, color = blue)
-        drawPath(
-            plane, color = Color(0xFF0D1420),
-            style = Stroke(width = 0.035f * w, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        )
-        // Plane fold.
-        drawLine(
-            color = Color(0xFF0D1420),
-            start = Offset(0.58f * w, 0.59f * h),
-            end = Offset(0.76f * w, 0.44f * h),
-            strokeWidth = 0.03f * w, cap = StrokeCap.Round
+    } else {
+        Image(
+            painter = painterResource(R.drawable.telecloud_logo),
+            contentDescription = "TeleCloud logo",
+            modifier = modifier.clip(shape), contentScale = ContentScale.Crop
         )
     }
 }
@@ -1459,7 +1429,8 @@ fun TcSegmentedTabs(
     }
 }
 
-/** Search pill: 52dp, inset glass well, dark slate icon in light theme. */
+/** Search pill: 52dp glass-strong (UI file .searchpill final height
+ *  52, padding 0 18, font 15.5 weight 500), dark slate icon. */
 @Composable
 fun TcSearchPill(
     text: String,
@@ -1468,7 +1439,7 @@ fun TcSearchPill(
     onClick: (() -> Unit)? = null
 ) {
     val palette = tcCurrentPalette()
-    var m = modifier.height(52.dp).tcGlassSurface(CircleShape, pressed = true, small = true)
+    var m = modifier.height(52.dp).tcGlassSurface(CircleShape, strong = true, small = true)
     if (onClick != null) m = m.pressScaleClick(pressedScale = 0.985f, onClick = onClick)
     Row(
         m.padding(horizontal = 18.dp),
@@ -1477,13 +1448,13 @@ fun TcSearchPill(
         Icon(
             Icons.Default.Search, null,
             tint = palette.ink,
-            modifier = Modifier.size(21.dp)
+            modifier = Modifier.size(22.dp)
         )
         Spacer(Modifier.width(10.dp))
         Text(
             text,
             color = if (placeholder) palette.muted else palette.ink,
-            fontSize = 15.sp, fontWeight = FontWeight.Medium,
+            fontSize = 15.5.sp, fontWeight = FontWeight.Medium,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
     }
@@ -1503,7 +1474,7 @@ fun TcSwitch(
     val palette = tcCurrentPalette()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val knobX by animateDpAsState(
-        if (checked) width - knobSize - 3.dp else 3.dp,
+        if (checked) width - knobSize - 3.dp else 2.dp,
         tween(if (animationsEnabled) 300 else 0, easing = TcSpringEasing),
         label = "switchKnob"
     )
@@ -1522,14 +1493,18 @@ fun TcSwitch(
             .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
             .tcGlassSurface(
                 CircleShape, darkSurface = checked, pressed = true, small = true,
-                fillColors = listOf(trackTop, trackBottom)
+                fillColors = listOf(trackTop, trackBottom),
+                // UI file switch off: border rgba(18,23,27,.16) light.
+                borderColor = if (!checked && !palette.dark) {
+                    Color(0xFF12171B).copy(alpha = 0.16f)
+                } else null
             )
             .pressScaleClick(enabled = enabled, pressedScale = 0.94f) {
                 onCheckedChange(!checked)
             }
     ) {
         Box(
-            Modifier.offset(x = knobX, y = (height - knobSize) / 2).size(knobSize).clip(CircleShape)
+            Modifier.offset(x = knobX, y = 2.dp).size(knobSize).clip(CircleShape)
                 .background(
                     if (checked && palette.dark) TcInk else Color.White
                 )
@@ -1540,6 +1515,26 @@ fun TcSwitch(
 
 // ------------------------------------------------------------ bottom nav
 
+/**
+ * Bottom-nav geometry, UI file FINAL cascade (later overrides win):
+ * height 64, padding 6, gap 3, side/bottom margin 12, pill height 52
+ * (HTML 1610-1615 "reference height", 2108 navpill top 6 h52). The
+ * early h74/padding8/flex1.85 rule (HTML 419-433) is superseded; do
+ * not "restore" it. MainActivity must place the nav with
+ * [margin] on start/end/bottom and overlay it on the content.
+ */
+object TcBottomNavGeometry {
+    val height = 64.dp
+    val padding = 6.dp
+    val gap = 3.dp
+    val margin = 12.dp
+    val pillHeight = 52.dp
+    val iconSize = 22.dp
+    val planeIconSize = 25.dp
+    const val selectedFlex = 1.75f
+    const val labelMaxWidthDp = 92f
+}
+
 data class TcNavItem(
     val label: String,
     val icon: ImageVector,
@@ -1548,14 +1543,17 @@ data class TcNavItem(
 )
 
 /**
- * Floating glass bottom navigation, UI file #bottomNav: 64dp high,
- * padding 6, gap 3, white glass blur 14 saturate 1.5 (final cascade),
- * border rgba(255,255,255,.9). Buttons flex 1, selected flex 1.75
- * (460ms cubic-bezier(.32,.9,.26,1.05)) with the ink pill and its
- * 14.5px label revealed by animated max-width (400ms) and opacity.
- * Icon 22dp, centre plane 25dp and never a label; its selected state
- * is the 52dp sliding pill as a circle, with the 10dp dot on the
- * plane (grey disconnected, green connected). Press scale 0.93. Place with 12dp side/bottom margins.
+ * Floating glass bottom navigation, UI file #bottomNav FINAL
+ * cascade: 64dp high, padding 6, gap 3, white glass blur 14
+ * saturate 1.5, border rgba(255,255,255,.9) (see
+ * [TcBottomNavGeometry]; early h74 rule is superseded). Buttons
+ * flex 1, selected flex 1.75 (460ms cubic-bezier(.32,.9,.26,1.05))
+ * with the ink pill and its 14.5px label revealed by animated
+ * max-width (400ms) and opacity (300ms). Icon 22dp, centre plane
+ * 25dp and never a label; its selected state is the 52dp sliding
+ * pill as a circle, with the green 9dp dot on the plane only when
+ * connected. Press scale 0.93. Place overlaying content with 12dp
+ * side/bottom margins.
  * [iconsOnly] is the UI file tg-icons mode on the telegram/phone
  * screens: no label ever expands. Place over the content; hide it on NO_NAV screens (onboarding,
  * primer, code, twofa, nowplaying, viewer, docviewer) at the call
@@ -1572,7 +1570,7 @@ fun TcFloatingBottomNav(
     val palette = tcCurrentPalette()
     val animationsEnabled = LocalTcAnimationsEnabled.current
     val weights = items.mapIndexed { index, item ->
-        val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) 1.75f else 1f
+        val target = if (index == selectedIndex && !item.isCentre && !iconsOnly) TcBottomNavGeometry.selectedFlex else 1f
         val animated by animateFloatAsState(
             target,
             tween(
@@ -1624,7 +1622,7 @@ fun TcFloatingBottomNav(
         Color.White.copy(alpha = 0.22f)
     } else Color.White.copy(alpha = 0.90f)
     Box(
-        modifier.fillMaxWidth().height(64.dp)
+        modifier.fillMaxWidth().height(TcBottomNavGeometry.height)
             .tcGlassSurface(
                 CircleShape,
                 fillColors = listOf(Color.Transparent, Color.Transparent),
@@ -1654,17 +1652,17 @@ fun TcFloatingBottomNav(
             saturation = 1.5f
         )
         Box(Modifier.matchParentSize().border(1.dp, navBorder, CircleShape))
-        BoxWithConstraints(Modifier.fillMaxSize().padding(6.dp)) {
-            val gap = 3.dp
+        BoxWithConstraints(Modifier.fillMaxSize().padding(TcBottomNavGeometry.padding)) {
+            val gap = TcBottomNavGeometry.gap
             val slotsWidth = maxWidth - gap * (items.size - 1).coerceAtLeast(0)
             val totalWeight = weights.sum().coerceAtLeast(0.01f)
             var pillX = 0.dp
-            var pillWidth = 52.dp
+            var pillWidth = TcBottomNavGeometry.pillHeight
             items.forEachIndexed { index, item ->
                 val slot = slotsWidth * (weights[index] / totalWeight)
                 if (index == selectedIndex) {
                     if (item.isCentre) {
-                        pillWidth = 52.dp
+                        pillWidth = TcBottomNavGeometry.pillHeight
                         pillX += (slot - pillWidth) / 2
                     } else {
                         pillWidth = slot
@@ -1673,7 +1671,7 @@ fun TcFloatingBottomNav(
                 if (index < selectedIndex) pillX += slot + gap
             }
             Box(
-                Modifier.offset(x = pillX).width(pillWidth).height(52.dp)
+                Modifier.offset(x = pillX).width(pillWidth).height(TcBottomNavGeometry.pillHeight)
                     .tcGlassSurface(CircleShape, darkSurface = true, small = true)
             )
             Row(
@@ -1700,26 +1698,25 @@ fun TcFloatingBottomNav(
                                     item.icon, null,
                                     tint = iconTints[index],
                                     modifier = Modifier.size(
-                                        if (item.isCentre) 25.dp else 22.dp
+                                        if (item.isCentre) TcBottomNavGeometry.planeIconSize else TcBottomNavGeometry.iconSize
                                     )
                                 )
-                                if (item.isCentre) {
-                                    // UI file final .gdot: always
-                                    // shown, 10px, grey #8494a7 when
-                                    // disconnected, green when
-                                    // connected (showDot), top 7px.
-                                    val dotColor by animateColorAsState(
-                                        if (item.showDot) TcGreen else Color(0xFF8494A7),
-                                        tween(
-                                            if (animationsEnabled) 280 else 0,
-                                            easing = TcEase
-                                        ),
-                                        label = "navDotColor"
-                                    )
+                                if (item.isCentre && item.showDot) {
+                                    // UI file final .gdot (HTML
+                                    // 2122-2126): shown ONLY when
+                                    // connected, green 9px, border
+                                    // 2px white; top calc(50%-17px)
+                                    // right calc(50%-19px), selected
+                                    // top 50%-18 / right 50%-20 with
+                                    // transparent border. Offsets are
+                                    // from the 25dp plane icon box.
                                     Box(
-                                        Modifier.offset(x = 8.dp, y = (-7).dp)
-                                            .size(10.dp).clip(CircleShape)
-                                            .background(dotColor)
+                                        Modifier.offset(
+                                            x = if (selected) 7.5.dp else 6.5.dp,
+                                            y = if (selected) (-5.5).dp else (-4.5).dp
+                                        )
+                                            .size(9.dp).clip(CircleShape)
+                                            .background(TcGreen)
                                             .border(
                                                 2.dp,
                                                 when {
@@ -1735,7 +1732,7 @@ fun TcFloatingBottomNav(
                             if (!item.isCentre && labelProgress[index] > 0.01f) {
                                 Spacer(Modifier.width((7f * labelProgress[index]).dp))
                                 Box(
-                                    Modifier.widthIn(max = (92f * labelProgress[index]).dp)
+                                    Modifier.widthIn(max = (TcBottomNavGeometry.labelMaxWidthDp * labelProgress[index]).dp)
                                         .clip(androidx.compose.ui.graphics.RectangleShape)
                                         .graphicsLayer { alpha = labelAlpha[index] }
                                 ) {
@@ -1756,7 +1753,8 @@ fun TcFloatingBottomNav(
 
 // ------------------------------------------------------------------- PIN
 
-/** PIN dots: 13dp circles, filled ink (white in dark), hollow otherwise. */
+/** PIN dots: 13dp circles gap 12, hollow border 2dp #667585 light /
+ *  #aebfd2 dark, filled ink (white in dark) scaled 1.12, .18s. */
 @Composable
 fun TcPinDots(
     filled: Int,
@@ -1769,12 +1767,18 @@ fun TcPinDots(
         verticalAlignment = Alignment.CenterVertically
     ) {
         repeat(total) { index ->
+            val dotScale by animateFloatAsState(
+                if (index < filled) 1.12f else 1f,
+                tween(180, easing = TcEase), label = "pinDotScale"
+            )
             Box(
-                Modifier.size(13.dp).clip(CircleShape)
+                Modifier.size(13.dp)
+                    .graphicsLayer { scaleX = dotScale; scaleY = dotScale }
+                    .clip(CircleShape)
                     .then(
                         if (index < filled) Modifier.background(palette.ink)
                         else Modifier.border(
-                            1.5.dp,
+                            2.dp,
                             if (palette.dark) Color(0xFFAEBFD2) else Color(0xFF667585),
                             CircleShape
                         )
@@ -1980,5 +1984,147 @@ fun ToolRowContent(icon: ImageVector, title: String, subtitle: String, trailing:
             Text(subtitle, fontSize = 12.5.sp, color = palette.muted, lineHeight = 16.sp)
         }
         trailing()
+    }
+}
+
+// ----------------------------------------------------------- bottom sheet
+
+/** CSS `ease` keyword curve, used by the UI file scrim fadein. */
+val TcCssEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+
+/**
+ * Custom bottom sheet, UI file `.sheet` + `.scrim` final cascade,
+ * replacing Material ModalBottomSheet (whose slide/scrim timing and
+ * drag physics do not match the UI file):
+ * - sheet slides translateY(105%) -> 0 in 440ms `--ease`
+ *   (sheet-in, HTML 454-455, duration overridden HTML 577); the sheet
+ *   itself does not fade, the scrim fades in 280ms CSS ease
+ *   (HTML 438-439). Closing is instant, exactly like the UI file
+ *   closeOverlays removing `.show` (no exit animation in HTML).
+ * - scrim rgba(18,24,34,.54), no backdrop blur (HTML 716, 2588);
+ *   tap scrim dismisses.
+ * - sheet: top radius 29, padding 12/20/23+safe-area, max-height
+ *   82%, glass-strong fill with true backdrop blur 14 saturate 1.5
+ *   behind it (HTML 717, 1837, 2582), border glass-line, grab
+ *   46x5 radius 99 rgba(18,23,27,.22) with 16 below it (HTML 456,
+ *   719). Dark theme uses the dark glass-strong palette.
+ * - swipe down on the grab header follows the finger; release past
+ *   72dp dismisses, otherwise it snaps back (HTML 5117-5132; HTML
+ *   grab zone is the top 58px, here the 21dp grab header (grab 5 + margin 16) so sheet
+ *   content stays tappable).
+ * Place it LAST in the root Box so it overlays content and the
+ * bottom nav, like the UI file z-index 70/71. [scrollable] wraps
+ * content in a vertical scroll (HTML overflow-y:auto); pass false
+ * when content scrolls itself (lazy lists). Player sheets are the
+ * HTML `.player-sheet` variant: pass showGrab=false there.
+ */
+@Composable
+fun TcBottomSheet(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    showGrab: Boolean = true,
+    scrollable: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    val density = LocalDensity.current
+    var dragY by remember { mutableStateOf(0f) }
+    LaunchedEffect(visible) { if (!visible) dragY = 0f }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val maxSheetHeight = maxHeight * 0.82f
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(if (animationsEnabled) 280 else 0, easing = TcCssEase)),
+            exit = androidx.compose.animation.fadeOut(tween(0)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color(0xFF121822).copy(alpha = 0.54f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onDismiss() }
+            )
+        }
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                tween(if (animationsEnabled) 440 else 0, easing = TcEase)
+            ) { (it * 1.05f).toInt() },
+            exit = androidx.compose.animation.slideOutVertically(tween(0)) { it },
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+        ) {
+            val shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
+            Box(
+                Modifier.fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .offset { androidx.compose.ui.unit.IntOffset(0, dragY.toInt()) }
+                    .clip(shape)
+            ) {
+                // True backdrop blur of the screen behind the sheet,
+                // background layer only; content stays sharp.
+                TcBackdropBlurLayer(
+                    shape = shape,
+                    fillColors = palette.glassStrong,
+                    fallbackFillColors = if (palette.dark) {
+                        listOf(
+                            Color(0xFF182130).copy(alpha = 0.97f),
+                            Color(0xFF182130).copy(alpha = 0.97f)
+                        )
+                    } else {
+                        listOf(
+                            Color(0xFFFCFEFB).copy(alpha = 0.97f),
+                            Color(0xFFFCFEFB).copy(alpha = 0.97f)
+                        )
+                    },
+                    modifier = Modifier.matchParentSize(),
+                    blurRadius = 14.dp,
+                    saturation = 1.5f
+                )
+                Column(
+                    Modifier.fillMaxWidth()
+                        .border(1.dp, palette.glassLine, shape)
+                        .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 23.dp)
+                        .navigationBarsPadding()
+                ) {
+                    if (showGrab) {
+                        Box(
+                            Modifier.fillMaxWidth().height(21.dp)
+                                .pointerInput(Unit) {
+                                    detectVerticalDragGestures(
+                                        onDragEnd = {
+                                            val threshold = with(density) { 72.dp.toPx() }
+                                            if (dragY > threshold) onDismiss()
+                                            dragY = 0f
+                                        },
+                                        onDragCancel = { dragY = 0f }
+                                    ) { _, dragAmount ->
+                                        dragY = (dragY + dragAmount).coerceAtLeast(0f)
+                                    }
+                                },
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            Box(
+                                Modifier.size(width = 46.dp, height = 5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF12171B).copy(alpha = 0.22f))
+                            )
+                        }
+                    }
+                    if (scrollable) {
+                        Column(
+                            Modifier.verticalScroll(
+                                androidx.compose.foundation.rememberScrollState()
+                            )
+                        ) { content() }
+                    } else {
+                        content()
+                    }
+                }
+            }
+        }
     }
 }

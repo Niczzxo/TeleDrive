@@ -41,9 +41,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
 /**
- * True backdrop blur for floating in-window surfaces (the bottom nav),
- * matching the UI file frosted nav: blur 26px, saturate 1.85, over the
- * real content scrolling underneath, not a copy of the background.
+ * True backdrop blur for floating in-window surfaces (bottom nav,
+ * bottom sheet, mini player, toast), matching the UI file FINAL
+ * cascade: only floating layers blur, at blur 14px saturate 1.5
+ * (HTML 2580-2591); in-flow cards/rows keep the glass fill with no
+ * blur layer, exactly like the HTML. Blur is over the real content
+ * scrolling underneath, not a copy of the background.
  *
  * How it works, API 31+ only:
  * 1. [TcBackdropProvider] holds one [TcBackdropState] for the window.
@@ -180,8 +183,8 @@ fun TcBackdropBlurLayer(
     fillColors: List<Color>,
     fallbackFillColors: List<Color>,
     modifier: Modifier = Modifier,
-    blurRadius: Dp = 26.dp,
-    saturation: Float = 1.85f,
+    blurRadius: Dp = 14.dp,
+    saturation: Float = 1.5f,
     dark: Boolean? = null
 ) {
     val state = LocalTcBackdropState.current

@@ -1,6 +1,12 @@
 package app.telecloud.cloud
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -242,7 +248,18 @@ private fun PlayerMoreSheet(
     var subSheet by remember { mutableStateOf(PlayerSubSheet.More) }
 
     PlayerSheetScaffold(darkTheme = darkTheme, onDismiss = onDismiss) { colors ->
-        when (subSheet) {
+        // UI file openSheet replaces the sheet with a fresh sheet-in
+        // .44s var(--ease) from translateY(105%) (HTML:454-455,577).
+        AnimatedContent(
+            targetState = subSheet,
+            transitionSpec = {
+                slideInVertically(tween(440, easing = TcEase)) { it } togetherWith
+                    fadeOut(tween(0))
+            },
+            label = "playerSubSheet"
+        ) { sheet ->
+        Column {
+        when (sheet) {
             PlayerSubSheet.More -> {
                 PlayerSheetTitle("More", colors)
                 PlayerSheetMenuRow(
@@ -331,6 +348,8 @@ private fun PlayerMoreSheet(
             PlayerSubSheet.Aspect -> AspectRatioContent(state, onStateChange, colors)
             PlayerSubSheet.FileInfo -> FileInfoContent(fileInfo, colors)
             PlayerSubSheet.Settings -> PlayerSettingsContent(state, onStateChange, colors)
+        }
+        }
         }
     }
 }

@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -138,6 +140,9 @@ fun SettingsScreen(
     var infoPage by remember { mutableStateOf<String?>(null) }
     var cacheSize by remember { mutableLongStateOf(-1L) }
     // App lock PIN flow: null, "set", "confirm" or "off".
+    var appLockSheetOpen by remember { mutableStateOf(false) }
+    val autoSyncStore = remember { AutoSyncStore(context) }
+    var imageAutoSync by remember { mutableStateOf(autoSyncStore.enabled) }
     var pinStep by remember { mutableStateOf<String?>(null) }
     var pinEntry by remember { mutableStateOf("") }
     var firstPin by remember { mutableStateOf("") }
@@ -165,17 +170,17 @@ fun SettingsScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
     ) {
         // Back alone on its row, title 42 below it (UI file settings).
         Box(Modifier.padding(top = 18.dp)) {
-            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack, size = 52)
+            BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack, size = 46)
         }
         Text(
             "Settings",
-            fontWeight = FontWeight.ExtraBold, fontSize = 42.sp,
-            lineHeight = 44.sp, letterSpacing = (-0.84).sp, color = palette.ink,
-            modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 22.dp)
+            fontWeight = FontWeight.ExtraBold, fontSize = 34.sp,
+            lineHeight = 36.sp, letterSpacing = (-0.68).sp, color = palette.ink,
+            modifier = Modifier.padding(start = 2.dp, top = 17.dp, bottom = 19.dp)
         )
 
         // Responsibility banner: outlined glass card, tap opens dialog.
@@ -185,44 +190,44 @@ fun SettingsScreen(
                     1.5.dp,
                     if (palette.dark) Color.White.copy(alpha = 0.28f)
                     else Color(0xFF5A697A).copy(alpha = 0.55f),
-                    RoundedCornerShape(26.dp)
+                    RoundedCornerShape(23.dp)
                 )
                 .tcPressableGlass(
-                    RoundedCornerShape(26.dp),
+                    RoundedCornerShape(23.dp),
                     { responsibilityOpen = true },
                     fillColors = if (palette.dark) null else listOf(
                         Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.34f)
                     ),
                     pressedScale = 0.985f
                 )
-                .padding(horizontal = 18.dp, vertical = 17.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    Modifier.size(54.dp).clip(RoundedCornerShape(17.dp))
+                    Modifier.size(46.dp).clip(RoundedCornerShape(15.dp))
                         .background(Color(0xFFFBE8CD)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         Icons.Default.Shield, null,
-                        tint = Color(0xFFE07F13), modifier = Modifier.size(28.dp)
+                        tint = Color(0xFFE07F13), modifier = Modifier.size(23.dp)
                     )
                 }
-                Spacer(Modifier.width(15.dp))
+                Spacer(Modifier.width(13.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         "Your Telegram account, your responsibility",
-                        fontSize = 19.5.sp, lineHeight = 24.sp,
+                        fontSize = 17.sp, lineHeight = 20.sp,
                         fontWeight = FontWeight.Bold, color = palette.ink
                     )
                     Text(
                         "4 things to know · 1 min read",
-                        fontSize = 15.5.sp, color = palette.muted
+                        fontSize = 14.sp, color = palette.muted
                     )
                 }
                 Icon(
                     Icons.Default.KeyboardArrowDown, null,
-                    tint = Color(0xFF7C8896), modifier = Modifier.size(22.dp)
+                    tint = Color(0xFF7C8896), modifier = Modifier.size(20.dp)
                 )
             }
         }
@@ -291,7 +296,7 @@ fun SettingsScreen(
             toast(if (it) "File extensions shown" else "File extensions hidden")
         }
         SettingsToggleRow(
-            Icons.Default.Delete, "Use recycle bin",
+            Icons.Default.Shield, "Use recycle bin",
             "Deleted files are kept for 30 days", useRecycleBin
         ) {
             useRecycleBin = it
@@ -302,7 +307,7 @@ fun SettingsScreen(
             )
         }
         SettingsToggleRow(
-            Icons.Default.Warning, "Confirm before deleting",
+            Icons.Default.Shield, "Confirm before deleting",
             "Ask before removing files", confirmDeleting
         ) {
             confirmDeleting = it
@@ -312,7 +317,7 @@ fun SettingsScreen(
 
         SettingsLabel("Security")
         SettingsToggleRow(
-            Icons.Default.Fingerprint, "App lock",
+            Icons.Default.Lock, "App lock",
             "Ask for fingerprint, face or screen lock to open TeleCloud",
             appLock
         ) { turningOn ->
@@ -324,7 +329,7 @@ fun SettingsScreen(
             }
         }
         SettingsGlassRow(
-            icon = Icons.Default.Lock, title = "Private Vault",
+            icon = Icons.Default.Shield, title = "Private Vault",
             subtitle = "End-to-end encrypted files · enter PIN to open",
             onClick = onOpenVault
         )
@@ -339,7 +344,7 @@ fun SettingsScreen(
 
         SettingsLabel("Transfers")
         SettingsToggleRow(
-            Icons.Default.Wifi, "Upload on Wi-Fi only",
+            Icons.Default.CloudUpload, "Upload on Wi-Fi only",
             "Avoid using mobile data for uploads", wifiOnly
         ) {
             wifiOnly = it
@@ -347,7 +352,7 @@ fun SettingsScreen(
             toast(if (it) "Uploads on Wi-Fi only" else "Uploads allowed on mobile data")
         }
         SettingsToggleRow(
-            Icons.Default.HighQuality, "Original quality",
+            Icons.Default.Image, "Original quality",
             "Upload photos & videos with no compression",
             originalQuality
         ) {
@@ -357,13 +362,31 @@ fun SettingsScreen(
 
         SettingsLabel("Folder sync")
         SettingsGlassRow(
-            icon = Icons.Default.Sync, title = "Assign a folder to sync",
+            icon = Icons.Default.Lock, title = "Assign a folder to sync",
             subtitle = if (telegramConnected) "Keep a device folder backed up automatically."
             else "Connect Telegram to back up a folder automatically.",
             onClick = onChooseSyncFolder
         )
-        SettingsLabel("Backup")
-        AutoSyncCard(telegramConnected = telegramConnected, onConnectTelegram = onConnectTelegram)
+        SettingsToggleRow(
+            Icons.Default.Image, "Image auto-sync",
+            if (telegramConnected) {
+                "New photos upload automatically"
+            } else {
+                "Connect Telegram first, then new photos upload automatically"
+            },
+            imageAutoSync
+        ) { on ->
+            imageAutoSync = on
+            autoSyncStore.enabled = on
+            if (on) {
+                AutoSyncScheduler.schedule(context)
+                if (telegramConnected) AutoSyncScheduler.syncNow(context, force = false)
+                toast("Image auto-sync on")
+            } else {
+                AutoSyncScheduler.cancel(context)
+                toast("Image auto-sync off")
+            }
+        }
 
         SettingsLabel("TeleCloud storage in Telegram")
         TeleCloudStorageSetupCard(
@@ -373,7 +396,7 @@ fun SettingsScreen(
 
         SettingsLabel("Storage")
         SettingsGlassRow(
-            icon = Icons.Default.CleaningServices, title = "Clear download cache",
+            icon = Icons.Default.Description, title = "Clear download cache",
             subtitle = when {
                 cacheSize < 0 -> "Measuring…"
                 cacheSize == 0L -> "No downloaded cloud files on this phone yet."
@@ -411,12 +434,12 @@ fun SettingsScreen(
             }
         )
         SettingsGlassRow(
-            icon = Icons.Default.PrivacyTip, title = "Privacy policy",
+            icon = Icons.Default.Shield, title = "Privacy policy",
             subtitle = "How TeleCloud handles your data",
             onClick = { infoPage = "privacy" }
         )
         SettingsGlassRow(
-            icon = Icons.Default.SupportAgent, title = "Contact support",
+            icon = Icons.Default.Info, title = "Contact support",
             subtitle = "Message the developer · replies appear in the app",
             onClick = { infoPage = "support" }
         )
@@ -424,7 +447,7 @@ fun SettingsScreen(
             icon = null, title = "About TeleCloud",
             subtitle = "Version $appVersion",
             onClick = { infoPage = "about" },
-            tileContent = { TeleCloudLogo(Modifier.size(47.dp)) }
+            tileContent = { TeleCloudLogo(Modifier.size(42.dp)) }
         )
         Spacer(Modifier.height(10.dp))
         if (telegramConnected) {
@@ -500,32 +523,32 @@ fun SettingsScreen(
         ModalBottomSheet(
             onDismissRequest = { themeSheetOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
             containerColor = TcSheetNow,
             dragHandle = null
         ) {
             TcWindowBackdropBlur()
             Column(
                 Modifier.fillMaxWidth()
-                    .padding(horizontal = 22.dp).padding(top = 22.dp, bottom = 30.dp)
+                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
             ) {
                 Text(
-                    "Theme", fontSize = 24.sp, fontWeight = FontWeight.ExtraBold,
+                    "Theme", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold,
                     color = palette.ink
                 )
                 Text(
                     "Paper / Silver Glass is the finish; this is light or dark",
-                    fontSize = 14.5.sp, color = palette.muted,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
+                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                    modifier = Modifier.padding(bottom = 14.dp)
                 )
                 listOf(
                     "Light" to null,
                     "Dark" to null,
-                    "System default" to "Follows your phone"
+                    "System default" to "Follows your phone (demo: light)"
                 ).forEach { (mode, sub) ->
                     SettingsGlassRow(
                         icon = when (mode) {
-                            "Light" -> Icons.Default.LightMode
+                            "Light" -> Icons.Default.AutoAwesome
                             "Dark" -> Icons.Default.DarkMode
                             else -> Icons.Default.PhoneAndroid
                         },
@@ -567,9 +590,10 @@ fun SettingsScreen(
                 TcWindowBackdropBlur()
                 Text(
                     when {
+                        pinStep == "locknow" -> "TeleCloud locked"
                         pinStep == "off" -> "Turn off app lock"
                         confirming -> "Confirm your PIN"
-                        else -> "Set an app lock PIN"
+                        else -> "Set app lock PIN"
                     }
                 )
             },
@@ -577,10 +601,10 @@ fun SettingsScreen(
                 Column {
                     Text(
                         when {
+                            pinStep == "locknow" -> "Enter your PIN to unlock"
                             pinStep == "off" -> "Enter your PIN to confirm."
                             confirming -> "Enter the same PIN again to turn app lock on."
-                            else -> "Choose a PIN of at least 4 digits. TeleCloud will " +
-                                "also ask for fingerprint, face or screen lock when it opens."
+                            else -> "Choose a PIN to open TeleCloud. Use at least 4 digits."
                         },
                         fontSize = 14.sp, lineHeight = 20.sp
                     )
@@ -601,6 +625,15 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     when {
+                        pinStep == "locknow" -> {
+                            if (settings.checkAppLockPin(pinEntry)) {
+                                pinStep = null; pinEntry = ""; firstPin = ""
+                                toast("Unlocked")
+                            } else {
+                                toast("Wrong PIN, try again")
+                                pinEntry = ""
+                            }
+                        }
                         pinStep == "off" -> {
                             if (settings.checkAppLockPin(pinEntry)) {
                                 appLock = false; settings.appLock = false
@@ -624,10 +657,10 @@ fun SettingsScreen(
                             settings.setAppLockPin(pinEntry)
                             appLock = true; settings.appLock = true
                             pinStep = null; pinEntry = ""; firstPin = ""
-                            toast("App lock is on")
+                            appLockSheetOpen = true
                         }
                     }
-                }) { Text(when { pinStep == "off" -> "Turn off"; confirming -> "Turn on"; else -> "Continue" }) }
+                }) { Text(when { pinStep == "locknow" -> "Unlock"; pinStep == "off" -> "Turn off"; confirming -> "Turn on"; else -> "Continue" }) }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -636,9 +669,49 @@ fun SettingsScreen(
             }
         )
     }
+
+    if (appLockSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { appLockSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+            containerColor = TcSheetNow,
+            dragHandle = null
+        ) {
+            TcWindowBackdropBlur()
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .size(width = 46.dp, height = 5.dp)
+                        .clip(CircleShape).background(Color(0xFFD3DCE5))
+                )
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "App lock is on", fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold, color = palette.ink
+                )
+                Text(
+                    "TeleCloud will ask for your PIN when it opens",
+                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                    modifier = Modifier.padding(bottom = 14.dp)
+                )
+                SettingsActRow(Icons.Default.Lock, "Lock now", "Try the lock screen") {
+                    appLockSheetOpen = false
+                    pinEntry = ""; firstPin = ""; pinStep = "locknow"
+                }
+                SettingsActRow(Icons.Default.Check, "Done", "") {
+                    appLockSheetOpen = false
+                }
+            }
+        }
+    }
 }
 
 /** Full info screen for Privacy, About, Support and File links. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsInfoPage(
     page: String,
@@ -650,6 +723,27 @@ private fun SettingsInfoPage(
     val context = LocalContext.current
     val palette = tcCurrentPalette()
     var supportText by remember { mutableStateOf("") }
+    var fileLinkSheetOpen by remember { mutableStateOf(false) }
+    // Real alternative while file links need a backend: share the
+    // picked file itself through Android, no fake link is created.
+    val shareFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = context.contentResolver.getType(uri) ?: "*/*"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(send, "Share file"))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context, "This file cannot be shared.", Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
     val title = when (page) {
         "privacy" -> "Privacy policy"
         "about" -> "About TeleCloud"
@@ -664,17 +758,17 @@ private fun SettingsInfoPage(
     }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
+            Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 HandHeading(title, size = 27)
-                Text(subtitle, color = palette.muted, fontSize = 13.5.sp)
+                Text(subtitle, color = palette.muted, fontSize = 17.sp)
             }
         }
         when (page) {
@@ -687,7 +781,7 @@ private fun SettingsInfoPage(
                     "Only your PIN or recovery key can open them.\n\n" +
                     "File links only work while you keep them turned on. Turn one " +
                     "off and downloads stop immediately.",
-                fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                fontSize = 16.5.sp, lineHeight = 26.sp, color = palette.muted
             )
             "about" -> {
                 TeleCloudLogo(Modifier.size(72.dp))
@@ -701,14 +795,15 @@ private fun SettingsInfoPage(
                     "TeleCloud turns your Telegram account into a cloud drive: " +
                         "folders, search, gallery, music and automatic photo backup, " +
                         "free, with no storage cap from us.",
-                    fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                    fontSize = 16.5.sp, lineHeight = 26.sp, color = palette.muted
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Version: $appVersion\nStorage: your own Telegram account",
-                    fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                    "Version: $appVersion\nPlatforms: Android, iOS, Windows, macOS\n" +
+                        "Storage: your own Telegram account",
+                    fontSize = 16.5.sp, lineHeight = 26.sp, color = palette.muted
                 )
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(8.dp))
                 TcBlackPill(
                     text = "Check for updates",
                     onClick = { UpdateUiState.manualCheckRequest++ },
@@ -718,7 +813,7 @@ private fun SettingsInfoPage(
             "support" -> {
                 Text(
                     "Message the developer. Include what you tapped and what happened, screenshots help.",
-                    fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                    fontSize = 16.5.sp, lineHeight = 26.sp, color = palette.muted
                 )
                 Spacer(Modifier.height(16.dp))
                 OutlinedTextField(
@@ -728,7 +823,7 @@ private fun SettingsInfoPage(
                     minLines = 4,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
                 TcBlackPill(
                     text = "Send message",
                     onClick = {
@@ -757,38 +852,93 @@ private fun SettingsInfoPage(
                 )
             }
             else -> {
-                Text(
-                    "Anyone with the link can download. " +
-                        if (telegramConnected) {
-                            "File links are not available yet. TeleCloud has no server " +
-                                "or bot to host a link, so a link cannot be created " +
-                                "honestly. You can still download a file and share it " +
-                                "with any app from the cloud viewer."
-                        } else {
-                            "Connect Telegram to create file links."
-                        },
-                    fontSize = 15.5.sp, lineHeight = 23.sp, color = palette.muted
+                // UI file sharelinks: black wide pill, then the link
+                // list. No link is listed because none can exist yet:
+                // a working anyone-with-the-link download needs a
+                // TeleCloud server or bot, which this build does not
+                // have. The pill says that honestly and offers real
+                // file sharing instead of a fake t.me link.
+                Box(
+                    Modifier.fillMaxWidth().height(52.dp)
+                        .tcPressableGlass(
+                            CircleShape,
+                            {
+                                if (!telegramConnected) {
+                                    Toast.makeText(
+                                        context, "Connect Telegram first",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    onConnectTelegram()
+                                } else {
+                                    fileLinkSheetOpen = true
+                                }
+                            },
+                            darkSurface = true, small = true, pressedScale = 0.97f
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Link, null,
+                            tint = palette.selectedFg,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "Create file link", color = palette.selectedFg,
+                            fontSize = 16.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                EmptyState(
+                    Icons.Default.Link, "No share links",
+                    "Create one to share a cloud file."
                 )
-                Spacer(Modifier.height(22.dp))
-                if (telegramConnected) {
-                    TcBlackPill(
-                        text = "Create file link",
-                        onClick = {
-                            Toast.makeText(
-                                context,
-                                "File links are not available yet",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    TcActionPill(
-                        text = "Connect Telegram",
-                        onClick = onConnectTelegram,
-                        badgeIcon = Icons.Default.Send,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+            }
+        }
+    }
+
+    if (fileLinkSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { fileLinkSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+            containerColor = TcSheetNow,
+            dragHandle = null
+        ) {
+            TcWindowBackdropBlur()
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .size(width = 46.dp, height = 5.dp)
+                        .clip(CircleShape).background(Color(0xFFD3DCE5))
+                )
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Create file link", fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold, color = palette.ink
+                )
+                Text(
+                    "File links are not available yet. Anyone with the link " +
+                        "can download needs a TeleCloud server or bot to host " +
+                        "the link, and this build has neither. Share the file " +
+                        "itself instead.",
+                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                    modifier = Modifier.padding(bottom = 14.dp)
+                )
+                SettingsActRow(
+                    Icons.Default.Share, "Share a file",
+                    "Send the file with any app"
+                ) {
+                    fileLinkSheetOpen = false
+                    shareFilePicker.launch(arrayOf("*/*"))
+                }
+                SettingsActRow(Icons.Default.Check, "Done", "") {
+                    fileLinkSheetOpen = false
                 }
             }
         }
@@ -826,6 +976,46 @@ fun ResponsibilityBullets() {
     }
 }
 
+
+/** Bottom sheet action row, UI file .actrow geometry. */
+@Composable
+private fun SettingsActRow(
+    icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .pressScaleClick(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(42.dp).clip(RoundedCornerShape(15.dp))
+                .background(
+                    if (palette.dark) Color.White.copy(alpha = 0.08f)
+                    else Color(0xFFEEF1F5)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, null, tint = palette.ink, modifier = Modifier.size(21.dp))
+        }
+        Spacer(Modifier.width(15.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title, fontSize = 17.sp, lineHeight = 20.sp,
+                fontWeight = FontWeight.SemiBold, color = palette.ink
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle, fontSize = 14.sp, lineHeight = 18.sp,
+                    color = palette.muted, modifier = Modifier.padding(top = 1.dp)
+                )
+            }
+        }
+    }
+    HorizontalDivider(color = palette.ink.copy(alpha = 0.09f))
+}
+
 /** Settings section label: 12.5sp, letter spacing .14em, uppercase. */
 @Composable
 private fun SettingsLabel(text: String) {
@@ -833,16 +1023,16 @@ private fun SettingsLabel(text: String) {
     Text(
         text.uppercase(),
         color = if (palette.dark) palette.faint else Color(0xFF75828F),
-        fontSize = 12.5.sp, fontWeight = FontWeight.Bold,
-        letterSpacing = 1.75.sp,
-        modifier = Modifier.padding(start = 4.dp, top = 30.dp, bottom = 13.dp)
+        fontSize = 11.5.sp, fontWeight = FontWeight.Bold,
+        letterSpacing = 1.61.sp,
+        modifier = Modifier.padding(start = 4.dp, top = 25.dp, bottom = 11.dp)
     )
 }
 
 /**
- * One setting, its own glass row: radius 26, padding 15 by 18,
- * min height 80, 12 gap below, press scale .985, icon tile 47
- * radius 15, title 20, subtitle 15.5, chevron 20.
+ * One setting, its own glass row: radius 23, padding 12 by 16,
+ * min height 66, 10 gap below, press scale .985, icon tile 42
+ * radius 14, title 17.5, subtitle 14, chevron 18.
  */
 @Composable
 private fun SettingsGlassRow(
@@ -854,14 +1044,14 @@ private fun SettingsGlassRow(
     trailing: @Composable () -> Unit = {
         Icon(
             Icons.Default.ChevronRight, null,
-            tint = Color(0xFF9AA6B2), modifier = Modifier.size(20.dp)
+            tint = Color(0xFF9AA6B2), modifier = Modifier.size(18.dp)
         )
     }
 ) {
     val palette = tcCurrentPalette()
-    val shape = RoundedCornerShape(26.dp)
+    val shape = RoundedCornerShape(23.dp)
     Box(
-        Modifier.fillMaxWidth().padding(bottom = 12.dp)
+        Modifier.fillMaxWidth().padding(bottom = 10.dp)
             .then(
                 if (onClick != null) {
                     Modifier.tcPressableGlass(shape, onClick, pressedScale = 0.985f)
@@ -871,33 +1061,33 @@ private fun SettingsGlassRow(
             )
     ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 80.dp)
-                .padding(horizontal = 18.dp, vertical = 15.dp),
+            Modifier.fillMaxWidth().heightIn(min = 66.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (tileContent != null) {
                 tileContent()
             } else if (icon != null) {
                 Box(
-                    Modifier.size(47.dp).clip(RoundedCornerShape(15.dp))
+                    Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
                         .background(
                             if (palette.dark) Color.White.copy(alpha = 0.08f)
                             else Color.White.copy(alpha = 0.55f)
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(icon, null, tint = palette.ink, modifier = Modifier.size(24.dp))
+                    Icon(icon, null, tint = palette.ink, modifier = Modifier.size(21.dp))
                 }
             }
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    title, fontSize = 20.sp, lineHeight = 24.sp,
+                    title, fontSize = 17.5.sp, lineHeight = 21.sp,
                     fontWeight = FontWeight.Bold, color = palette.ink
                 )
                 if (subtitle.isNotBlank()) {
                     Text(
-                        subtitle, fontSize = 15.5.sp, lineHeight = 20.sp,
+                        subtitle, fontSize = 14.sp, lineHeight = 18.sp,
                         color = palette.muted
                     )
                 }
@@ -920,16 +1110,16 @@ private fun SettingsToggleRow(
     )
 }
 
-/** Switch 64 by 37, knob 29, dark glass when on. */
+/** Switch 54 by 32, knob 26, dark glass when on. */
 @Composable
 private fun SettingsSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
     val palette = tcCurrentPalette()
     val knobOffset by animateDpAsState(
-        if (checked) 30.dp else 3.dp,
+        if (checked) 25.dp else 3.dp,
         tween(200, easing = TcEase), label = "settingsSwitchKnob"
     )
     Box(
-        Modifier.size(width = 64.dp, height = 37.dp).clip(CircleShape)
+        Modifier.size(width = 54.dp, height = 32.dp).clip(CircleShape)
             .background(
                 if (checked) {
                     Brush.linearGradient(palette.selected)
@@ -946,7 +1136,7 @@ private fun SettingsSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
     ) {
         Box(
             Modifier.align(Alignment.CenterStart).offset(x = knobOffset)
-                .size(29.dp).clip(CircleShape)
+                .size(26.dp).clip(CircleShape)
                 .background(if (checked) palette.selectedBadge else Color.White)
         )
     }
@@ -964,17 +1154,17 @@ private fun ThemePreviewCard(
             Modifier.fillMaxWidth()
                 .then(
                     if (selected) {
-                        Modifier.border(2.5.dp, palette.ink, RoundedCornerShape(26.dp))
+                        Modifier.border(2.5.dp, palette.ink, RoundedCornerShape(23.dp))
                     } else Modifier
                 )
                 .tcPressableGlass(
-                    RoundedCornerShape(26.dp), onClick, pressedScale = 0.985f
+                    RoundedCornerShape(23.dp), onClick, pressedScale = 0.985f
                 )
-                .padding(12.dp)
+                .padding(start = 11.dp, end = 11.dp, top = 11.dp, bottom = 12.dp)
         ) {
             Column(
-                Modifier.fillMaxWidth().height(92.dp)
-                    .clip(RoundedCornerShape(17.dp))
+                Modifier.fillMaxWidth().height(78.dp)
+                    .clip(RoundedCornerShape(15.dp))
                     .background(Brush.verticalGradient(preview))
                     .padding(12.dp)
             ) {
@@ -994,18 +1184,18 @@ private fun ThemePreviewCard(
                     )
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(9.dp))
             Text(
-                name, fontSize = 19.5.sp, fontWeight = FontWeight.Bold,
+                name, fontSize = 17.5.sp, fontWeight = FontWeight.Bold,
                 color = palette.ink
             )
-            Text(subtitle, color = palette.muted, fontSize = 14.5.sp)
+            Text(subtitle, color = palette.muted, fontSize = 13.5.sp)
         }
         if (selected) {
             Box(
                 Modifier.align(Alignment.TopEnd)
-                    .padding(top = 20.dp, end = 20.dp)
-                    .size(30.dp).clip(CircleShape).background(TcSelectedNow),
+                    .padding(top = 17.dp, end = 17.dp)
+                    .size(27.dp).clip(CircleShape).background(TcSelectedNow),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(

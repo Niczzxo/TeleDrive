@@ -496,6 +496,36 @@ data class StorageFilePage(
     val canLoadMore: Boolean
 )
 
+/** Real per-folder totals from Telegram history. [complete] is false
+ *  when the safety page cap stopped the count, so the UI must show
+ *  the count as a minimum ("1000+ files"), never as an exact total. */
+data class FolderFileStats(
+    val fileCount: Int,
+    val totalBytes: Long,
+    val complete: Boolean
+)
+
+/** Files gathered across history pages. [complete] is false when more
+ *  history exists past the safety cap, so counts from this list are
+ *  loaded-only and must be labelled that way. */
+data class CloudFileCollection(
+    val files: List<TelegramCloudFile>,
+    val complete: Boolean
+)
+
+/**
+ * Row data for the HTML "Photo auto-sync" row, from the real
+ * auto-sync store and pending scan. [pendingPhotos] is null when
+ * photo permission is missing (unknown, not zero); [upToDate] is
+ * null in that case too, so the UI never claims "up to date" blind.
+ */
+data class PhotoAutoSyncRowData(
+    val enabled: Boolean,
+    val photosBackedUp: Int,
+    val pendingPhotos: Int?,
+    val upToDate: Boolean?
+)
+
 class TelegramStorage(
     context: Context,
     private val manager: TelegramClientManager
@@ -514,6 +544,17 @@ class TelegramStorage(
     // Live upload progress observers keyed by absolute local path.
     private val uploadObservers =
         ConcurrentHashMap<String, (percent: Int, completed: Boolean) -> Unit>()
+
+    /** One in-flight storage upload, for cancel-by-file-id. */
+    private class ActiveUpload(
+        val path: String,
+        val chatId: Long,
+        @Volatile var fileId: Int = 0,
+        @Volatile var messageId: Long = 0L,
+        val onCancelled: () -> Unit
+    )
+
+    private val activeUploadsByPath = ConcurrentHashMap<String, ActiveUpload>()
 
     private val updateListener: (TdApi.Object) -> Unit = { update ->
         when (update) {
@@ -4188,6 +4229,7 @@ class TelegramStorage(
     private fun onFileUpdate(file: TdApi.File) {
         val path = file.local.path
         if (path.isBlank()) return
+        activeUploadsByPath[path]?.fileId = file.id
         val completed = file.remote.isUploadingCompleted
         uploadObservers[path]?.let { observer ->
             val percent = when {
@@ -4199,9 +4241,16 @@ class TelegramStorage(
             }
             observer(percent, completed)
         }
-        if (completed && pendingSourceDeletes.remove(path)) {
-            File(path).delete()
-            File(path).parentFile?.delete()
+        if (completed) {
+            // Background (not waited on) uploads leave the registry
+            // here; waited-on uploads are removed by finish().
+            if (uploadObservers[path] == null) {
+                activeUploadsByPath.remove(path)
+            }
+            if (pendingSourceDeletes.remove(path)) {
+                File(path).delete()
+                File(path).parentFile?.delete()
+            }
         }
     }
 
@@ -4431,6 +4480,7 @@ class TelegramStorage(
             if (finished) return
             finished = true
             uploadObservers.remove(path)
+            activeUploadsByPath.remove(path)
             if (result is StorageResult.Failure && deleteSourceAfterUpload &&
                 pendingSourceDeletes.remove(path)
             ) {
@@ -4442,6 +4492,10 @@ class TelegramStorage(
 
         var messageId = 0L
         var completedBeforeAck = false
+        val activeUpload = ActiveUpload(path, chatId) {
+            finish(StorageResult.Failure("Upload cancelled."))
+        }
+        activeUploadsByPath[path] = activeUpload
         uploadObservers[path] = { percent, completed ->
             onPercent(percent)
             if (completed && waitForUploadComplete) {
@@ -4465,9 +4519,23 @@ class TelegramStorage(
                 message == null -> finish(
                     StorageResult.Failure(error ?: "Telegram rejected the upload.")
                 )
-                !waitForUploadComplete -> finish(StorageResult.Success(message.id))
+                !waitForUploadComplete -> {
+                    // TDLib keeps uploading in the background; keep the
+                    // registry entry so cancel-by-file-id still works,
+                    // but this queue item is done.
+                    activeUpload.messageId = message.id
+                    (message.content as? TdApi.MessageDocument)
+                        ?.document?.document?.let { activeUpload.fileId = it.id }
+                    finish(StorageResult.Success(message.id))
+                    // finish() unregisters; re-register for background
+                    // cancel until UpdateFile reports completion.
+                    activeUploadsByPath[path] = activeUpload
+                }
                 else -> {
                     messageId = message.id
+                    activeUpload.messageId = message.id
+                    (message.content as? TdApi.MessageDocument)
+                        ?.document?.document?.let { activeUpload.fileId = it.id }
                     // Small files can finish before SendMessage returns;
                     // check the returned file state before waiting.
                     val file = (message.content as? TdApi.MessageDocument)
@@ -4508,6 +4576,252 @@ class TelegramStorage(
 
     private val sendFailureListenerRegistered =
         java.util.concurrent.atomic.AtomicBoolean(false)
+
+
+    // ---------- cancel, totals and row data (Nabhan support APIs) ----------
+
+    /**
+     * Cancels one in-flight storage upload by its TDLib file id:
+     * CancelPreliminaryUploadFile plus pending-message deletion stops the transfer, the pending message is
+     * deleted from its chat so no half file stays behind, and the
+     * upload queue item finishes as a failure ("Upload cancelled.")
+     * so progress UI stops honestly. Failure means Telegram refused
+     * or no live upload has that file id; nothing is claimed stopped.
+     */
+    fun cancelUpload(fileId: Int, callback: (StorageResult<Unit>) -> Unit) {
+        val active = activeUploadsByPath.values.firstOrNull { it.fileId == fileId }
+        if (active == null || fileId == 0) {
+            post(
+                callback,
+                StorageResult.Failure(
+                    "No upload with that file is running, so there was nothing to cancel."
+                )
+            )
+            return
+        }
+        cancelActiveUpload(active, callback)
+    }
+
+    /** Cancels one in-flight storage upload by its message id. */
+    fun cancelUploadByMessageId(
+        messageId: Long,
+        callback: (StorageResult<Unit>) -> Unit
+    ) {
+        val active = activeUploadsByPath.values
+            .firstOrNull { it.messageId == messageId }
+        if (active == null || messageId == 0L) {
+            post(
+                callback,
+                StorageResult.Failure(
+                    "No upload with that message is running, so there was nothing to cancel."
+                )
+            )
+            return
+        }
+        cancelActiveUpload(active, callback)
+    }
+
+    /** File ids of uploads currently in flight, for cancel buttons. */
+    fun activeUploadFileIds(): List<Int> =
+        activeUploadsByPath.values.map { it.fileId }.filter { it != 0 }
+
+    private fun cancelActiveUpload(
+        active: ActiveUpload,
+        callback: (StorageResult<Unit>) -> Unit
+    ) {
+        fun removePendingMessage() {
+            val messageId = active.messageId
+            if (messageId == 0L) {
+                active.onCancelled()
+                post(callback, StorageResult.Success(Unit))
+                return
+            }
+            send(
+                TdApi.DeleteMessages(active.chatId, longArrayOf(messageId), true)
+            ) { _, _ ->
+                // The transfer is stopped either way; a failed delete
+                // only leaves the pending message for Telegram to drop.
+                activeUploadsByPath.remove(active.path)
+                active.onCancelled()
+                post(callback, StorageResult.Success(Unit))
+            }
+        }
+        if (active.fileId == 0) {
+            // SendMessage has not reported a file yet: deleting the
+            // pending message is the only honest stop available.
+            removePendingMessage()
+            return
+        }
+        val request = TdApi.CancelPreliminaryUploadFile().apply { this.fileId = active.fileId }
+        send(request) { _, error ->
+            if (error != null) {
+                post(
+                    callback,
+                    StorageResult.Failure("Could not cancel the upload: $error")
+                )
+            } else {
+                removePendingMessage()
+            }
+        }
+    }
+
+    /**
+     * Total Saved Messages file count from Telegram, not from the
+     * loaded page. Null in the callback means Telegram could not
+     * answer yet; callers must show a loading or loaded-only count.
+     */
+    fun savedMessagesFileCount(callback: (Int?) -> Unit) =
+        manager.savedMessagesFileCount(callback)
+
+    /** Total Saved Messages messages of every kind, or null. */
+    fun savedMessagesMessageCount(callback: (Int?) -> Unit) =
+        manager.savedMessagesMessageCount(callback)
+
+    /**
+     * Photo auto-sync row data from the real auto-sync store. The
+     * pending scan reads MediaStore, so this runs off the main thread
+     * and calls back on it.
+     */
+    fun photoAutoSyncRowData(callback: (PhotoAutoSyncRowData) -> Unit) {
+        Thread {
+            val data = try {
+                val store = AutoSyncStore(appContext)
+                val counts = autoSyncCounts(appContext)
+                PhotoAutoSyncRowData(
+                    enabled = store.enabled && !store.paused,
+                    photosBackedUp = counts.photoBackedUp,
+                    pendingPhotos = counts.photoPending,
+                    upToDate = counts.photoPending?.let { it == 0 }
+                )
+            } catch (_: Exception) {
+                PhotoAutoSyncRowData(
+                    enabled = false, photosBackedUp = 0,
+                    pendingPhotos = null, upToDate = null
+                )
+            }
+            mainHandler.post { callback(data) }
+        }.start()
+    }
+
+    /**
+     * Real file count and total size inside one folder topic, paging
+     * Telegram history (100 files a page, safety cap 20 pages). Uses
+     * [listFolderFiles], so a missing topic is adopted or created the
+     * same way opening the folder does. [FolderFileStats.complete]
+     * false means the cap stopped the count: show it as a minimum.
+     */
+    fun folderFileStats(
+        folderKey: String,
+        callback: (StorageResult<FolderFileStats>) -> Unit
+    ) {
+        var count = 0
+        var bytes = 0L
+        var pages = 0
+        lateinit var nextPage: (Long) -> Unit
+        nextPage = { fromMessageId ->
+            listFolderFiles(folderKey, fromMessageId, 100) { result ->
+                when (result) {
+                    is StorageResult.Success -> {
+                        pages++
+                        count += result.value.files.size
+                        bytes += result.value.files
+                            .sumOf { it.size.coerceAtLeast(0L) }
+                        if (result.value.canLoadMore && pages < 20 &&
+                            result.value.nextFromMessageId != 0L &&
+                            result.value.nextFromMessageId != fromMessageId
+                        ) {
+                            nextPage(result.value.nextFromMessageId)
+                        } else {
+                            post(
+                                callback,
+                                StorageResult.Success(
+                                    FolderFileStats(
+                                        count, bytes,
+                                        complete = !result.value.canLoadMore
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    is StorageResult.Failure ->
+                        if (pages == 0) post(callback, StorageResult.Failure(result.message))
+                        else post(
+                            callback,
+                            StorageResult.Success(
+                                FolderFileStats(count, bytes, complete = false)
+                            )
+                        )
+                }
+            }
+        }
+        nextPage(0L)
+    }
+
+    /**
+     * Every Saved Messages file Telegram history returns, paging
+     * 100 at a time up to a 50 page safety cap. Overview counts come
+     * from this, never from sample numbers; [CloudFileCollection
+     * .complete] false means older files exist past the cap and the
+     * counts are loaded-only.
+     */
+    fun listSavedMessagesFiles(
+        callback: (StorageResult<CloudFileCollection>) -> Unit
+    ) {
+        val chatId = manager.savedMessagesChatIdOrZero
+        if (chatId == 0L) {
+            post(
+                callback,
+                StorageResult.Failure("Saved Messages is not open yet.")
+            )
+            return
+        }
+        val collected = linkedMapOf<Long, TelegramCloudFile>()
+        var pages = 0
+        lateinit var nextPage: (Long) -> Unit
+        nextPage = { fromMessageId ->
+            listChatFiles(chatId, null, fromMessageId, 100) { result ->
+                when (result) {
+                    is StorageResult.Success -> {
+                        pages++
+                        result.value.files.forEach {
+                            collected[it.messageId] = it
+                        }
+                        if (result.value.canLoadMore && pages < 50 &&
+                            result.value.nextFromMessageId != 0L &&
+                            result.value.nextFromMessageId != fromMessageId
+                        ) {
+                            nextPage(result.value.nextFromMessageId)
+                        } else {
+                            post(
+                                callback,
+                                StorageResult.Success(
+                                    CloudFileCollection(
+                                        collected.values.toList(),
+                                        complete = !result.value.canLoadMore
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    is StorageResult.Failure ->
+                        if (collected.isEmpty()) {
+                            post(callback, StorageResult.Failure(result.message))
+                        } else {
+                            post(
+                                callback,
+                                StorageResult.Success(
+                                    CloudFileCollection(
+                                        collected.values.toList(),
+                                        complete = false
+                                    )
+                                )
+                            )
+                        }
+                }
+            }
+        }
+        nextPage(0L)
+    }
 
     // ---------- copy (All Backup -> folder keeps both copies) ----------
 
@@ -4636,9 +4950,11 @@ class TelegramStorage(
         val file: TdApi.File
         val name: String
         val mime: String
+        var durationSeconds = 0
         when (content) {
             is TdApi.MessageVideoNote -> {
                 file = content.videoNote.video
+                durationSeconds = content.videoNote.duration
                 name = "Video note ${message.id}.mp4"
                 mime = "video/mp4"
             }
@@ -4653,7 +4969,8 @@ class TelegramStorage(
             (file.local.downloadedSize.toDouble() /
                 file.size.coerceAtLeast(1L) * 100).toInt().coerceIn(0, 99)
         return TelegramCloudFile(
-            message.id, file.id, name, mime, file.size, file.local.path, progress
+            message.id, file.id, name, mime, file.size, file.local.path,
+            progress, message.date, durationSeconds
         )
     }
 

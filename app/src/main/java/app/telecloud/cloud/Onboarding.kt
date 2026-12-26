@@ -377,7 +377,7 @@ private fun OnboardingText(
     heading: String,
     body: String,
     animationsEnabled: Boolean,
-    headingTop: Int = 32,
+    headingTop: Int = 30,
     primerStyle: Boolean = false
 ) {
     val palette = tcCurrentPalette()
@@ -827,7 +827,7 @@ private fun SearchPage(animationsEnabled: Boolean) {
         Row(
             Modifier.obFadeUp(animationsEnabled, delayMs = 0)
                 .widthIn(max = 272.dp).fillMaxWidth(0.86f).height(52.dp)
-                .tcGlassSurface(CircleShape, strong = true, pressed = true, small = true)
+                .tcGlassSurface(CircleShape, strong = true, small = true)
                 .padding(horizontal = 17.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -955,7 +955,7 @@ private fun FileTypesPage(animationsEnabled: Boolean) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(bottom = 116.dp)
     ) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
         BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val stageSize = minOf(300.dp, maxWidth)
             val scale = stageSize / 300.dp
@@ -1127,7 +1127,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.height(14.dp))
-        Box(Modifier.size(150.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(98.dp), contentAlignment = Alignment.Center) {
             Box(
                 Modifier.size(116.dp)
                     .tcGlassSurface(
@@ -1249,7 +1249,7 @@ private fun PrivatePage(animationsEnabled: Boolean) {
                     body = "Your files stay in your Telegram account, not on " +
                         "our servers, the keys stay with you.",
                     animationsEnabled = animationsEnabled,
-                    headingTop = 38
+                    headingTop = 36
                 )
             }
         }
@@ -1292,7 +1292,7 @@ private fun PermissionPrimerPage(animationsEnabled: Boolean) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(bottom = 104.dp)
     ) {
-        Spacer(Modifier.height(52.dp))
+        Spacer(Modifier.height(64.dp))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(
                 Modifier.size(width = 252.dp, height = 212.dp)

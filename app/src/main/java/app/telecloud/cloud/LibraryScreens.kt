@@ -32,11 +32,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -281,7 +282,8 @@ fun GalleryScreen(onBack: () -> Unit) {
     var starredUris by remember { mutableStateOf(MediaStars.load(context)) }
     var selectMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val galleryListState = rememberLazyListState()
+    val galleryListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val albumsGridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
     var playingVideo by remember { mutableStateOf<MediaItem?>(null) }
     var viewingPhoto by remember { mutableStateOf<MediaItem?>(null) }
     TcOverlayBack(enabled = playingVideo != null, hideNav = true) { playingVideo = null }
@@ -360,7 +362,7 @@ fun GalleryScreen(onBack: () -> Unit) {
     }
     if (confirmDeleteSelected) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { confirmDeleteSelected = false },
             title = {
                 TcWindowBackdropBlur()
@@ -555,43 +557,34 @@ fun GalleryScreen(onBack: () -> Unit) {
             var sortMenu by remember { mutableStateOf(false) }
             Box {
                 BlackCircleButton(Icons.Default.Tune, "Sort and filter gallery", { sortMenu = true })
-                DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+            }
+            if (sortMenu) {
+                TcGenericSheet(onDismiss = { sortMenu = false }) {
+                    Text(
+                        "Sort & filter", fontSize = 20.sp, color = TcInkNow,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                     fun galleryUpdated() {
                         sortMenu = false
                         Toast.makeText(context, "Gallery updated", Toast.LENGTH_SHORT).show()
                     }
-                    DropdownMenuItem(
-                        text = { Text("Newest first") },
-                        trailingIcon = {
-                            if (sortMode == "new") Icon(Icons.Default.Check, null)
-                        },
-                        onClick = { sortMode = "new"; galleryUpdated() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Oldest first") },
-                        trailingIcon = {
-                            if (sortMode == "old") Icon(Icons.Default.Check, null)
-                        },
-                        onClick = { sortMode = "old"; galleryUpdated() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Name A-Z") },
-                        trailingIcon = {
-                            if (sortMode == "name") Icon(Icons.Default.Check, null)
-                        },
-                        onClick = { sortMode = "name"; galleryUpdated() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (starredOnly) "Show everything" else "Starred only") },
-                        trailingIcon = {
-                            if (starredOnly) Icon(Icons.Default.Check, null)
-                        },
-                        onClick = {
-                            starredOnly = !starredOnly
-                            starredUris = MediaStars.load(context)
-                            galleryUpdated()
-                        }
-                    )
+                    TcSheetRow("Newest first", selected = sortMode == "new") {
+                        sortMode = "new"; galleryUpdated()
+                    }
+                    TcSheetRow("Oldest first", selected = sortMode == "old") {
+                        sortMode = "old"; galleryUpdated()
+                    }
+                    TcSheetRow("Name A-Z", selected = sortMode == "name") {
+                        sortMode = "name"; galleryUpdated()
+                    }
+                    TcSheetRow(
+                        if (starredOnly) "Show everything" else "Starred only",
+                        selected = starredOnly
+                    ) {
+                        starredOnly = !starredOnly
+                        starredUris = MediaStars.load(context)
+                        galleryUpdated()
+                    }
                 }
             }
         }
@@ -728,6 +721,7 @@ fun GalleryScreen(onBack: () -> Unit) {
                     EmptyState(Icons.Default.PhotoLibrary, "No albums yet", "Albums on this device will appear here.")
                 } else {
                     LazyVerticalGrid(
+                        state = albumsGridState,
                         columns = GridCells.Fixed(2),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1003,7 +997,7 @@ fun PeopleScreen(onBack: () -> Unit) {
     var scanned by remember { mutableIntStateOf(0) }
     var totalToScan by remember { mutableIntStateOf(0) }
     var scanError by remember { mutableStateOf<String?>(null) }
-    val peopleGridState = rememberLazyGridState()
+    val peopleGridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
     var selectedFaceIds by remember { mutableStateOf<Set<String>?>(null) }
     TcOverlayBack(enabled = selectedFaceIds != null) { selectedFaceIds = null }
     var showFaceSettings by remember { mutableStateOf(false) }
@@ -1424,6 +1418,11 @@ private fun PersonDetail(
     val cover = person.cover
     var renameText by remember(name) { mutableStateOf(if (name == "Unnamed") "" else name) }
     var mergeSelection by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val personGridState = rememberSaveable(
+        person.group.key, saver = LazyGridState.Saver
+    ) { LazyGridState() }
+    val mergeListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val coverGridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
 
     val viewing = viewingIndex
     if (viewing != null && photos.isNotEmpty()) {
@@ -1450,8 +1449,9 @@ private fun PersonDetail(
                         listOf(Color(0xFFD7E3EF), Color(0xFFE6EDF4))
                     )
                 )
-                .padding(horizontal = 16.dp)
-                .padding(top = 18.dp, bottom = 26.dp),
+                .statusBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(top = 16.dp, bottom = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(Modifier.fillMaxWidth()) {
@@ -1470,10 +1470,10 @@ private fun PersonDetail(
             )
         }
         Column(Modifier.padding(horizontal = 16.dp)) {
-            Spacer(Modifier.height(2.dp))
             Text("Photos", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(11.dp))
             LazyVerticalGrid(
+                state = personGridState,
                 columns = GridCells.Fixed(3),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1494,7 +1494,7 @@ private fun PersonDetail(
 
     longPressed?.let { photo ->
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { longPressed = null },
             title = { TcWindowBackdropBlur(); Text("This photo", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1521,12 +1521,8 @@ private fun PersonDetail(
     }
 
     when (sheet) {
-        "more" -> ModalBottomSheet(
-            onDismissRequest = { sheet = null },
-            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
-        ) {
-            TcWindowBackdropBlur()
-            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+        "more" -> TcGenericSheet(onDismiss = { sheet = null }) {
+            Column {
                 Text(name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
                 Text("${photos.size} photos", color = TcMutedNow, fontSize = 14.sp)
                 Spacer(Modifier.height(10.dp))
@@ -1562,19 +1558,15 @@ private fun PersonDetail(
                 ) { sheet = "hide" }
             }
         }
-        "merge" -> ModalBottomSheet(
-            onDismissRequest = { sheet = null },
-            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
-        ) {
-            TcWindowBackdropBlur()
-            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+        "merge" -> TcGenericSheet(onDismiss = { sheet = null }) {
+            Column {
                 Text("Merge people", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow)
                 Text("Select people to merge into $name", color = TcMutedNow, fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
                 if (others.isEmpty()) {
                     Text("No other entries to merge.", color = TcMutedNow, fontSize = 14.sp)
                 }
-                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                LazyColumn(state = mergeListState, modifier = Modifier.heightIn(max = 360.dp)) {
                     items(others, key = { it.group.key }) { other ->
                         val on = other.group.key in mergeSelection
                         Row(
@@ -1643,13 +1635,9 @@ private fun PersonDetail(
                 }
             }
         }
-        "cover", "not" -> ModalBottomSheet(
-            onDismissRequest = { sheet = null },
-            containerColor = TcSheetNow, shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
-        ) {
-            TcWindowBackdropBlur()
+        "cover", "not" -> TcGenericSheet(onDismiss = { sheet = null }) {
             val choosingCover = sheet == "cover"
-            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Column {
                 Text(
                     if (choosingCover) "Choose cover photo" else "Not this person",
                     fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TcInkNow
@@ -1660,6 +1648,7 @@ private fun PersonDetail(
                 )
                 Spacer(Modifier.height(12.dp))
                 LazyVerticalGrid(
+                    state = coverGridState,
                     columns = GridCells.Fixed(3),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1679,7 +1668,7 @@ private fun PersonDetail(
             }
         }
         "rename" -> AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { sheet = null },
             title = { TcWindowBackdropBlur(); Text("Rename person", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1705,7 +1694,7 @@ private fun PersonDetail(
             }
         )
         "hide" -> AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { sheet = null },
             title = { TcWindowBackdropBlur(); Text("Hide this person?", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = { Text("They disappear from People. Photos are not deleted.", color = TcMutedNow) },
@@ -1730,23 +1719,24 @@ private fun PersonActionRow(
     onClick: () -> Unit
 ) {
     Row(
-        Modifier.fillMaxWidth().pressScaleClick(onClick = onClick)
-            .padding(vertical = 11.dp),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .pressScaleClick(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
             icon, null,
-            tint = if (danger) Color(0xFFB3261E) else TcInkNow,
+            tint = if (danger) Color(0xFFD64545) else TcInkNow,
             modifier = Modifier.size(24.dp)
         )
-        Spacer(Modifier.width(14.dp))
+        Spacer(Modifier.width(15.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                color = if (danger) Color(0xFFB3261E) else TcInkNow
+                title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                color = if (danger) Color(0xFFD64545) else TcInkNow
             )
             if (subtitle.isNotBlank()) {
-                Text(subtitle, color = TcMutedNow, fontSize = 13.sp)
+                Text(subtitle, color = TcMutedNow, fontSize = 14.sp)
             }
         }
     }
@@ -1767,8 +1757,11 @@ private fun FaceGroupingSettingsScreen(
     var peopleCount by remember { mutableIntStateOf(prefs.getInt("last_people", 0)) }
     var confirmClear by remember { mutableStateOf(false) }
 
+    val faceScrollState = rememberSaveable(
+        saver = androidx.compose.foundation.ScrollState.Saver
+    ) { androidx.compose.foundation.ScrollState(0) }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        Modifier.fillMaxSize().verticalScroll(faceScrollState)
             .padding(horizontal = 16.dp).padding(bottom = 184.dp)
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1855,7 +1848,7 @@ private fun FaceGroupingSettingsScreen(
     }
     if (confirmClear) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { confirmClear = false },
             title = { TcWindowBackdropBlur(); Text("Clear face scan results?") },
             text = { Text("People groups are removed. Photos stay untouched.") },

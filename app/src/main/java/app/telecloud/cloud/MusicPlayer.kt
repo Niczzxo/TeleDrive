@@ -39,18 +39,22 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -562,6 +566,11 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var sortBy by remember { mutableStateOf("Title") }
+    // Scroll memory per panel (HTML restores screen scroll on return).
+    val songsListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val groupsListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val playlistsListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val albumsGridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
     var favourites by remember { mutableStateOf(prefs.favourites()) }
     var playlists by remember { mutableStateOf(prefs.playlists()) }
     var playlistTarget by remember { mutableStateOf<Song?>(null) }
@@ -595,7 +604,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
         else -> emptyList()
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 204.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = if (controller.current != null) 204.dp else 116.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -607,25 +616,25 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             Spacer(Modifier.width(10.dp))
             var sortMenu by remember { mutableStateOf(false) }
             Box {
-                BlackCircleButton(Icons.Default.Sort, "Sort", { sortMenu = true })
-                DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                BlackCircleButton(Icons.Default.Sort, "Sort songs", { sortMenu = true })
+            }
+            if (sortMenu) {
+                TcGenericSheet(onDismiss = { sortMenu = false }) {
+                    Text(
+                        "Sort songs", fontSize = 20.sp, color = TcInkNow,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                     listOf(
                         "Title" to "Title A-Z",
                         "Artist" to "Artist",
                         "Duration" to "Duration (short first)"
                     ).forEach { (option, label) ->
-                        DropdownMenuItem(
-                            text = { Text(label) },
-                            trailingIcon = {
-                                if (sortBy == option) Icon(Icons.Default.Check, null)
-                            },
-                            onClick = {
-                                sortBy = option; sortMenu = false
-                                Toast.makeText(
-                                    context, "Songs sorted", Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        )
+                        TcSheetRow(label, selected = sortBy == option) {
+                            sortBy = option; sortMenu = false
+                            Toast.makeText(
+                                context, "Songs sorted", Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             }
@@ -680,6 +689,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
             songs == null -> LoadingState("Looking through your music…")
             all.isEmpty() -> EmptyState(Icons.Default.MusicNote, "No songs found", "No audio files were found on this device.")
             else -> {
+                if (chip == "Songs") {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(
                         onClick = { controller.playQueue(visibleSongs.ifEmpty { filtered }, 0) },
@@ -707,6 +717,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                     }
                 }
                 Spacer(Modifier.height(18.dp))
+                }
                 if (groupKey != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { groupKey = null }) {
@@ -736,7 +747,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                     "Create one here, or from any song's overflow menu."
                                 )
                             } else {
-                                LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                                LazyColumn(state = playlistsListState, verticalArrangement = Arrangement.spacedBy(9.dp)) {
                                     items(playlists.keys.sorted(), key = { it }) { name ->
                                         Row(
                                             Modifier.fillMaxWidth().tcGlass(20)
@@ -771,6 +782,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                         }.toList().sortedBy { it.first.lowercase() }
                         if (chip == "Albums") {
                             LazyVerticalGrid(
+                                state = albumsGridState,
                                 columns = GridCells.Fixed(2),
                                 modifier = Modifier.musicPanelFadeUp(),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -801,6 +813,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                             }
                         } else {
                             LazyColumn(
+                                state = groupsListState,
                                 verticalArrangement = Arrangement.spacedBy(9.dp),
                                 modifier = Modifier.musicPanelFadeUp()
                             ) {
@@ -851,6 +864,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                     )
                     else -> {
                         LazyColumn(
+                            state = songsListState,
                             verticalArrangement = Arrangement.spacedBy(9.dp),
                             modifier = Modifier.musicPanelFadeUp()
                         ) {
@@ -892,21 +906,32 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                         IconButton(onClick = { menu = true }) {
                                             Icon(Icons.Default.MoreVert, "Song options", tint = TcMutedNow)
                                         }
-                                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                            DropdownMenuItem(text = { Text("Play now") }, onClick = {
-                                                menu = false; controller.playQueue(visibleSongs, i)
-                                            })
-                                            DropdownMenuItem(text = { Text("Play next") }, onClick = {
-                                                menu = false; controller.playNext(song)
-                                                Toast.makeText(context, "Playing next", Toast.LENGTH_SHORT).show()
-                                            })
-                                            DropdownMenuItem(text = { Text("Add to queue") }, onClick = {
-                                                menu = false; controller.addToQueue(song)
-                                                Toast.makeText(context, "Added to queue", Toast.LENGTH_SHORT).show()
-                                            })
-                                            DropdownMenuItem(
-                                                text = { Text(if (song.id in favourites) "Remove favourite" else "Favourite") },
-                                                onClick = {
+                                        if (menu) {
+                                            TcGenericSheet(onDismiss = { menu = false }) {
+                                                Text(
+                                                    song.title, fontSize = 20.sp,
+                                                    color = TcInkNow, maxLines = 1,
+                                                    modifier = Modifier.padding(bottom = 2.dp)
+                                                )
+                                                Text(
+                                                    "${song.artist} \u00b7 ${formatDuration(song.durationMs)}",
+                                                    color = TcMutedNow, fontSize = 15.5.sp,
+                                                    modifier = Modifier.padding(bottom = 14.dp)
+                                                )
+                                                TcSheetRow("Play now") {
+                                                    menu = false; controller.playQueue(visibleSongs, i)
+                                                }
+                                                TcSheetRow("Play next", "After the current song") {
+                                                    menu = false; controller.playNext(song)
+                                                    Toast.makeText(context, "Playing next", Toast.LENGTH_SHORT).show()
+                                                }
+                                                TcSheetRow("Add to queue") {
+                                                    menu = false; controller.addToQueue(song)
+                                                    Toast.makeText(context, "Added to queue", Toast.LENGTH_SHORT).show()
+                                                }
+                                                TcSheetRow(
+                                                    if (song.id in favourites) "Remove favourite" else "Favourite"
+                                                ) {
                                                     menu = false
                                                     val adding = song.id !in favourites
                                                     favourites = if (adding) favourites + song.id else favourites - song.id
@@ -917,33 +942,33 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
-                                            )
-                                            DropdownMenuItem(text = { Text("Add to playlist") }, onClick = {
-                                                menu = false; playlistTarget = song
-                                            })
-                                            DropdownMenuItem(text = { Text("Share song") }, onClick = {
-                                                menu = false
-                                                try {
-                                                    val send = android.content.Intent(
-                                                        android.content.Intent.ACTION_SEND
-                                                    ).apply {
-                                                        type = "audio/*"
-                                                        putExtra(
-                                                            android.content.Intent.EXTRA_STREAM,
-                                                            song.uri
+                                                TcSheetRow("Add to playlist") {
+                                                    menu = false; playlistTarget = song
+                                                }
+                                                TcSheetRow("Share song", "Create a share link") {
+                                                    menu = false
+                                                    try {
+                                                        val send = android.content.Intent(
+                                                            android.content.Intent.ACTION_SEND
+                                                        ).apply {
+                                                            type = "audio/*"
+                                                            putExtra(
+                                                                android.content.Intent.EXTRA_STREAM,
+                                                                song.uri
+                                                            )
+                                                            addFlags(
+                                                                android.content.Intent
+                                                                    .FLAG_GRANT_READ_URI_PERMISSION
+                                                            )
+                                                        }
+                                                        context.startActivity(
+                                                            android.content.Intent.createChooser(
+                                                                send, "Share song"
+                                                            )
                                                         )
-                                                        addFlags(
-                                                            android.content.Intent
-                                                                .FLAG_GRANT_READ_URI_PERMISSION
-                                                        )
-                                                    }
-                                                    context.startActivity(
-                                                        android.content.Intent.createChooser(
-                                                            send, "Share song"
-                                                        )
-                                                    )
-                                                } catch (_: Exception) { }
-                                            })
+                                                    } catch (_: Exception) { }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -961,7 +986,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     playlistTarget?.let { song ->
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { playlistTarget = null },
             title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {
@@ -1000,7 +1025,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     if (creatingPlaylist) {
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { creatingPlaylist = false },
             title = { TcWindowBackdropBlur(); Text("New playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1062,17 +1087,17 @@ fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifi
             .shadow(18.dp, RoundedCornerShape(22.dp), clip = false)
             .clip(RoundedCornerShape(22.dp))
             .background(
-                Brush.linearGradient(listOf(Color(0xFF16233C), Color(0xFF0A1428)))
+                Brush.linearGradient(listOf(Color(0xFF101D38), Color(0xFF0A1428)))
             )
             .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(22.dp))
             .pressScaleClick(onClick = onOpen)
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 13.dp),
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Cover is part of the tap target that opens Now Playing
-            AlbumArt(song.albumId, 47, corner = 13)
+            AlbumArt(song.albumId, 43, corner = 13)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -1175,6 +1200,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     )
     Column(
         Modifier.fillMaxSize().background(npBackground)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(top = 18.dp, bottom = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1182,11 +1208,11 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
                 Icon(
                     Icons.Default.KeyboardArrowDown, "Collapse player",
-                    tint = npInk, modifier = Modifier.size(28.dp)
+                    tint = npInk, modifier = Modifier.size(24.dp)
                 )
             }
-            Text("Now playing", color = npInk, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(14.dp))
+            Text("Now playing", color = npInk, fontSize = 18.sp)
         }
         if (song == null) {
             Spacer(Modifier.height(80.dp))
@@ -1210,7 +1236,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
         )
         Spacer(Modifier.height(4.dp))
         Text(song.artist, color = npMuted, fontSize = 15.sp, maxLines = 1)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(30.dp), verticalAlignment = Alignment.CenterVertically) {
             NpGlassButton(
                 icon = if (song.id in favourites) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -1227,7 +1253,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
             ) { showAddPlaylist = true }
         }
         if (controller.queue.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 "${controller.index + 1} of ${controller.queue.size}",
                 color = if (darkTheme) Color(0xFF71839C) else Color(0xFF5B6672),
@@ -1245,28 +1271,40 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 color = npMuted, fontSize = 14.5.sp
             )
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(20.dp))
         var scrubbing by remember { mutableStateOf<Float?>(null) }
         val fraction = scrubbing ?: if (controller.durationMs > 0)
             (controller.positionMs.toFloat() / controller.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-        Slider(
+        // .seek margin20x2, track h5 margin0 7, knob15; dark fill
+        // gradient #cfd9e4 to white, light fill blue knob ink
+        // (HTML:371-375,587-588,3142-3145,3183)
+        TcHtmlSlider(
             value = fraction,
             onValueChange = { scrubbing = it },
             onValueChangeFinished = {
                 scrubbing?.let { controller.seekTo((it * controller.durationMs).toLong()) }
                 scrubbing = null
             },
-            colors = SliderDefaults.colors(
-                thumbColor = if (darkTheme) Color.White else Color(0xFF12171B),
-                activeTrackColor = if (darkTheme) Color.White else TcBlue,
-                inactiveTrackColor = if (darkTheme) {
-                    Color.White.copy(alpha = 0.22f)
-                } else {
-                    Color(0xFF12171B).copy(alpha = 0.18f)
-                }
-            )
+            modifier = Modifier.padding(horizontal = 2.dp),
+            height = 15.dp,
+            trackHeight = 5.dp,
+            trackInset = 7.dp,
+            activeColor = TcBlue,
+            activeBrush = if (darkTheme) {
+                Brush.horizontalGradient(listOf(Color(0xFFCFD9E4), Color.White))
+            } else null,
+            inactiveColor = if (darkTheme) {
+                Color.White.copy(alpha = 0.20f)
+            } else {
+                Color(0xFF12171B).copy(alpha = 0.18f)
+            },
+            thumbWidth = 15.dp,
+            thumbHeight = 15.dp,
+            thumbColor = if (darkTheme) Color.White else Color(0xFF12171B),
+            thumbShadow = true,
+            sliderDescription = "Seek"
         )
-        Row(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp).padding(top = 9.dp)) {
             Text(formatDuration(controller.positionMs), color = npMuted, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
             Text(formatDuration(controller.durationMs), color = npMuted, fontSize = 14.sp)
@@ -1341,7 +1379,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                 ).show()
             }
         }
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(24.dp))
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1391,7 +1429,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
 
     if (showQueue) {
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { showQueue = false },
             title = { TcWindowBackdropBlur(); Text("Queue") },
             text = {
@@ -1402,7 +1440,8 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
                     color = TcMutedNow, fontSize = 14.sp
                 )
                 Spacer(Modifier.height(8.dp))
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                val queueListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+                LazyColumn(state = queueListState, modifier = Modifier.heightIn(max = 420.dp)) {
                     itemsIndexed(controller.queue, key = { _, s -> s.id }) { i, queued ->
                         Row(
                             Modifier.fillMaxWidth().clickable { controller.playAt(i); showQueue = false }
@@ -1472,7 +1511,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     if (showAddPlaylist && song != null) {
         var newName by remember { mutableStateOf("") }
         AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
             onDismissRequest = { showAddPlaylist = false },
             title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {

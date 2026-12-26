@@ -71,6 +71,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -110,6 +111,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -310,6 +313,8 @@ private fun TeleCloudApp() {
     var overviewOpen by remember { mutableStateOf(false) }
     var cloudGalleryOpen by remember { mutableStateOf(false) }
     var cloudSearchOpen by remember { mutableStateOf(false) }
+    var cloudRootOpen by remember { mutableStateOf(false) }
+    var vaultSettingsOpen by remember { mutableStateOf(false) }
     var nowPlayingOpen by remember { mutableStateOf(false) }
     var vaultSignal by remember { mutableIntStateOf(0) }
     var vaultFromSettings by remember { mutableStateOf(false) }
@@ -354,11 +359,22 @@ private fun TeleCloudApp() {
     val searchListState = rememberLazyListState()
     val cloudScrollState = rememberScrollState()
     val connectScrollState = rememberScrollState()
+    // Scroll memory per route: Settings/Gallery/Music/People/Tools/
+    // Starred keep their scroll in their own screens via
+    // rememberScrollState/rememberLazy*State (all saveable); this
+    // holder preserves that saved state when AnimatedContent
+    // disposes a route, so Back/tab return restores the position.
+    val routeStateHolder = rememberSaveableStateHolder()
     var homeEntered by remember { mutableStateOf(false) }
     // Upload cloud animation state, fed by TelegramStorage progress.
     var uploadUi by remember { mutableStateOf<UploadUiState?>(null) }
-    var uploadDialogHidden by remember { mutableStateOf(false) }
     var uploadRetryItems by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var uploadRetryPick by remember { mutableStateOf<List<PickedUploadFile>>(emptyList()) }
+    // Bumped on every start and on Cancel: callbacks from a
+    // cancelled upload check it and drop their result instead of
+    // flipping the cancelled dialog back to Uploaded/Failed.
+    var uploadGeneration by remember { mutableIntStateOf(0) }
+    var uploadPrepareJob by remember { mutableStateOf<Job?>(null) }
     // Hold the OTP success fold briefly before the cloud/2FA screen swaps in.
     var otpSuccessHold by remember { mutableStateOf(false) }
     var previousAuthStage by remember { mutableStateOf(telegramAuthState.value.stage) }
@@ -470,8 +486,8 @@ private fun TeleCloudApp() {
     var uploadTargetChat by remember { mutableStateOf<Pair<Long, Int?>?>(null) }
     fun startCloudUpload(preparedFiles: List<Pair<String, String>>) {
         if (preparedFiles.isEmpty()) return
-        uploadRetryItems = emptyList()
-        uploadDialogHidden = false
+        val generation = ++uploadGeneration
+        uploadRetryItems = preparedFiles
         val originalQuality = appSettings.originalQuality
         uploadUi = UploadUiState(
             total = preparedFiles.size, index = 0,
@@ -483,6 +499,7 @@ private fun TeleCloudApp() {
         )
         val storage = TelegramStorage.get(context)
         storage.ensureStorage { ensured ->
+            if (generation != uploadGeneration) return@ensureStorage
             if (ensured is StorageResult.Success ||
                 (ensured as? StorageResult.Failure)?.partial?.isSetUp == true
             ) {
@@ -490,8 +507,10 @@ private fun TeleCloudApp() {
                 val uploadItems = preparedFiles.map { (path, name) -> UploadItem(path, name) }
                 val progressCallback: (UploadProgress) -> Unit = { progress ->
                         val current = uploadUi
-                        if (current != null && current.phase != UploadUiPhase.Done &&
-                            current.phase != UploadUiPhase.Failed
+                        if (generation == uploadGeneration && current != null &&
+                            current.phase != UploadUiPhase.Done &&
+                            current.phase != UploadUiPhase.Failed &&
+                            current.phase != UploadUiPhase.Cancelled
                         ) {
                             uploadUi = current.copy(
                                 total = progress.total,
@@ -510,6 +529,7 @@ private fun TeleCloudApp() {
                 }
                 val completeCallback: (List<UploadedFile>, List<Pair<String, String>>) -> Unit =
                     { uploaded, failed ->
+                        if (generation == uploadGeneration) {
                         telegramAuthState.value = telegramAuthState.value.copy(
                             message = when {
                                 failed.isEmpty() -> if (uploaded.size > 1) {
@@ -543,6 +563,7 @@ private fun TeleCloudApp() {
                             )
                         }
                         telegramManager.refreshSavedMessages()
+                        }
                     }
                 val targetChat = uploadTargetChat
                 if (targetChat != null) {
@@ -585,6 +606,7 @@ private fun TeleCloudApp() {
                     message = "Uploading to Saved Messages"
                 )
                 telegramManager.uploadFiles(preparedFiles) { uploadedNames, failedNames ->
+                    if (generation != uploadGeneration) return@uploadFiles
                     if (failedNames.isEmpty()) {
                         uploadUi = uploadUi?.copy(
                             index = preparedFiles.lastIndex, percent = 100,
@@ -613,19 +635,50 @@ private fun TeleCloudApp() {
         }
     }
 
+    /** UI file runUpload Cancel: the file comes back with Close /
+     *  Retry and title "Upload cancelled". Cancelling the prepare
+     *  job and bumping the generation stops everything this file
+     *  owns. Stopping the in-flight TDLib transfer itself needs a
+     *  storage-layer API that does not exist yet (see report):
+     *  TelegramStorage.cancelCurrentUpload() must delete the
+     *  pending SendMessage (DeleteMessages revoke) and stop the
+     *  upload queue without deleting the source copy. */
+    fun cancelCurrentUpload() {
+        val current = uploadUi ?: return
+        if (current.phase == UploadUiPhase.Done ||
+            current.phase == UploadUiPhase.Failed ||
+            current.phase == UploadUiPhase.Cancelled
+        ) return
+        uploadGeneration++
+        uploadPrepareJob?.cancel()
+        uploadPrepareJob = null
+        // Real TDLib cancel (Safwan Ahmed storage API): cancel every
+        // active upload file id; pending messages are deleted and the
+        // queue finishes as cancelled without deleting source copies.
+        val storage = TelegramStorage.get(context)
+        storage.activeUploadFileIds().forEach { fileId ->
+            storage.cancelUpload(fileId) { }
+        }
+        uploadUi = current.copy(
+            phase = UploadUiPhase.Cancelled,
+            message = current.fileName +
+                " is back on this phone, nothing was lost."
+        )
+    }
+
     // Copies the sheet-selected files locally, then starts the real
     // upload. Only files the user kept selected in the UI file
     // multi-select sheet reach this point.
     fun prepareAndUpload(picked: List<PickedUploadFile>) {
         if (picked.isEmpty()) return
-        uploadDialogHidden = false
+        uploadRetryPick = picked
         uploadUi = UploadUiState(
             total = picked.size, index = 0, fileName = picked.first().name,
             destination = uploadTargetFolder?.name ?: "Saved Messages",
             percent = 0, phase = UploadUiPhase.Preparing,
             originalQuality = appSettings.originalQuality
         )
-        uploadScope.launch {
+        uploadPrepareJob = uploadScope.launch {
             val preparedFiles = mutableListOf<Pair<String, String>>()
             var preparationError: String? = null
             for (item in picked) {
@@ -659,6 +712,7 @@ private fun TeleCloudApp() {
                     preparationError = error.message ?: "Could not prepare one of the selected files."
                 }
             }
+            ensureActive()
             if (preparedFiles.isNotEmpty()) {
                 startCloudUpload(preparedFiles)
             }
@@ -1107,6 +1161,8 @@ private fun TeleCloudApp() {
                             overviewOpen -> "Overview"
                             cloudGalleryOpen -> "CloudGallery"
                             cloudSearchOpen -> "CloudSearch"
+                            cloudRootOpen -> "CloudRoot"
+                            vaultSettingsOpen -> "VaultSettings"
                             libraryPage != null -> "Library:$libraryPage"
                             else -> selected.name
                         }
@@ -1144,6 +1200,7 @@ private fun TeleCloudApp() {
                             },
                             label = "mainRoute"
                         ) { currentRoute ->
+                        routeStateHolder.SaveableStateProvider(currentRoute) {
                         when {
                             currentRoute == "Settings" -> SettingsScreen(
                                 telegramConnected = telegramConnected,
@@ -1186,7 +1243,7 @@ private fun TeleCloudApp() {
                                 onOpenCloud = {
                                     pushOrigin()
                                     overviewOpen = false
-                                    selected = Tab.Telegram
+                                    cloudRootOpen = true
                                 },
                                 onOpenPeople = {
                                     pushOrigin()
@@ -1262,6 +1319,80 @@ private fun TeleCloudApp() {
                                     pendingCloudFolder = folder
                                 }
                             )
+                            currentRoute == "CloudRoot" -> CloudRootScreen(
+                                state = telegramAuthState.value,
+                                telegramConnected = telegramConnected,
+                                onBack = {
+                                    if (!restoreOrigin()) cloudRootOpen = false
+                                },
+                                onSearch = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    cloudSearchOpen = true
+                                },
+                                onGallery = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    cloudGalleryOpen = true
+                                },
+                                onMusic = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    selected = Tab.Home
+                                    libraryPage = "Music"
+                                },
+                                onOverview = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    overviewOpen = true
+                                },
+                                onUpload = {
+                                    uploadTargetChat = null
+                                    uploadTargetFolder = null
+                                    if (telegramConnected) {
+                                        cloudUploadPicker.launch(arrayOf("*/*"))
+                                    } else {
+                                        cloudRootOpen = false
+                                        selected = Tab.Telegram
+                                    }
+                                },
+                                onOpenFolder = { folder ->
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    selected = Tab.Telegram
+                                    pendingCloudFolder = folder
+                                },
+                                onOpenSaved = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    selected = Tab.Telegram
+                                    savedOpenSignal++
+                                },
+                                onRefresh = {
+                                    telegramManager.refreshSavedMessages()
+                                },
+                                onSignOut = {
+                                    telegramManager.logout()
+                                    loginCode = ""
+                                    twoStepPassword = ""
+                                    cloudRootOpen = false
+                                },
+                                onOpenPhotosBackup = {
+                                    pushOrigin()
+                                    cloudRootOpen = false
+                                    selected = Tab.Telegram
+                                }
+                            )
+                            currentRoute == "VaultSettings" -> VaultSettingsScreen(
+                                onBack = {
+                                    if (!restoreOrigin()) vaultSettingsOpen = false
+                                },
+                                onOpenVault = {
+                                    vaultSettingsOpen = false
+                                    selected = Tab.Home
+                                    vaultSignal++
+                                }
+                            )
                             currentRoute == "Library:Photos & videos" -> GalleryScreen(
                                 onBack = { if (!restoreOrigin()) libraryPage = null }
                             )
@@ -1290,6 +1421,7 @@ private fun TeleCloudApp() {
                                         telegramConnected = telegramConnected,
                                         accountName = telegramAuthState.value.displayName,
                                         cloudFileCount = telegramAuthState.value.cloudFiles.size,
+                                        cloudFileCountIsLoadedOnly = telegramAuthState.value.canLoadMore,
                                         rootUri = rootUri,
                                         onConnectTelegram = { selectTab(Tab.Telegram) },
                                         onChooseLocalFolder = { folderPicker.launch(rootUri) },
@@ -1323,12 +1455,8 @@ private fun TeleCloudApp() {
                                             )
                                         },
                                         onOpenVaultSettings = {
-                                            // No standalone vault settings
-                                            // screen exists yet; Settings
-                                            // holds the vault row and PIN
-                                            // flow, so sliders land there
-                                            // instead of doing nothing.
-                                            settingsOpen = true
+                                            pushOrigin()
+                                            vaultSettingsOpen = true
                                         }
                                         )
                                     }
@@ -1539,6 +1667,7 @@ private fun TeleCloudApp() {
                                 }
                             }
                         }
+                        }
                     }
                 }
                 // UI file NO_NAV screens hide the bottom nav: code and
@@ -1576,41 +1705,6 @@ private fun TeleCloudApp() {
                         Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        val activeUpload = uploadUi
-                        if (activeUpload != null && uploadDialogHidden &&
-                            activeUpload.phase != UploadUiPhase.Done &&
-                            activeUpload.phase != UploadUiPhase.Failed
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().clip(CircleShape)
-                                    .background(TcSelectedNow)
-                                    .pressScaleClick(onClick = { uploadDialogHidden = false })
-                                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.CloudUpload, null, tint = TcSelectedFgNow,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    if (activeUpload.total > 1) {
-                                        "Uploading ${activeUpload.index + 1} of ${activeUpload.total}"
-                                    } else "Uploading ${activeUpload.fileName}",
-                                    color = TcSelectedFgNow, fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (activeUpload.percent in 0..100) {
-                                    Text(
-                                        "${activeUpload.percent}%",
-                                        color = TcSelectedFgNow, fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
                         if (musicController.current != null) {
                             MiniPlayer(
                                 controller = musicController,
@@ -1703,17 +1797,23 @@ private fun TeleCloudApp() {
                 )
             }
             val currentUpload = uploadUi
-            if (currentUpload != null && !uploadDialogHidden) {
+            if (currentUpload != null) {
                 UploadCloudDialog(
                     logoBitmap = logoBitmap,
                     state = currentUpload,
                     animationsEnabled = animationsEnabled,
-                    onHide = { uploadDialogHidden = true },
+                    onCancel = { cancelCurrentUpload() },
                     onClose = { uploadUi = null; uploadRetryItems = emptyList() },
                     onRetry = {
                         val retry = uploadRetryItems
-                        if (retry.isNotEmpty()) startCloudUpload(retry)
-                        else {
+                        val retryPick = uploadRetryPick
+                        if (retry.isNotEmpty() &&
+                            retry.all { File(it.first).isFile }
+                        ) startCloudUpload(retry)
+                        else if (retryPick.isNotEmpty()) {
+                            uploadRetryItems = emptyList()
+                            prepareAndUpload(retryPick)
+                        } else {
                             uploadUi = null
                             cloudUploadPicker.launch(arrayOf("*/*"))
                         }
@@ -1856,6 +1956,73 @@ private fun TcSheetGrab() {
     )
 }
 
+/** UI file .sheet exact motion: sheet-in .44s var(--ease)
+ *  cubic-bezier(.22,1,.36,1), translateY(105%) -> 0, over a scrim
+ *  rgba(18,24,34,.54) fading in .28s ease; closing is display:none
+ *  in the UI file, so there is no exit slide. ModalBottomSheet's
+ *  own timing is not the UI file timing, so sheets in this file
+ *  that need the exact motion use this instead. */
+@Composable
+private fun TcBottomSheet(
+    onDismiss: () -> Unit,
+    topRadius: androidx.compose.ui.unit.Dp = 29.dp,
+    content: @Composable () -> Unit
+) {
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        TcWindowBackdropBlur()
+        Box(Modifier.fillMaxSize()) {
+            AnimatedVisibility(
+                visible = appeared,
+                enter = fadeIn(
+                    tween(
+                        if (animationsEnabled) 280 else 0,
+                        easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+                    )
+                ),
+                exit = fadeOut(tween(0)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(Color(0xFF121822).copy(alpha = 0.54f))
+                        .clickable(
+                            interactionSource = remember {
+                                androidx.compose.foundation.interaction
+                                    .MutableInteractionSource()
+                            },
+                            indication = null,
+                            onClick = onDismiss
+                        )
+                )
+            }
+            AnimatedVisibility(
+                visible = appeared,
+                enter = slideInVertically(
+                    tween(if (animationsEnabled) 440 else 0, easing = TcEase)
+                ) { (it * 1.05f).toInt() },
+                exit = slideOutVertically(tween(0)) { it },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 760.dp)
+                        .clip(
+                            RoundedCornerShape(
+                                topStart = topRadius, topEnd = topRadius
+                            )
+                        )
+                        .background(TcSheetNow)
+                ) { content() }
+            }
+        }
+    }
+}
+
 /** UI file .actrow: icon, title 17/600, sub 14 muted, min-height 56. */
 @Composable
 private fun TcActionRow(
@@ -1973,18 +2140,15 @@ private fun DeviceFileActionsSheet(
         context.getSharedPreferences("telecloud_tool_settings", Context.MODE_PRIVATE)
             .getBoolean("use_recycle_bin", true)
     }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-        containerColor = TcSheetNow,
-        scrimColor = Color.Black.copy(alpha = 0.45f),
-        dragHandle = { TcSheetGrab() }
-    ) {
-        TcWindowBackdropBlur()
+    TcBottomSheet(onDismiss = onDismiss) {
         Column(
-            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+            Modifier.padding(horizontal = 20.dp)
+                .padding(top = 12.dp, bottom = 23.dp)
                 .verticalScroll(rememberScrollState())
         ) {
+            Box(Modifier.align(Alignment.CenterHorizontally)) {
+                TcSheetGrab()
+            }
             Text(name, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
             Text(
                 if (isFolder) "Folder"
@@ -2177,18 +2341,15 @@ private fun CloudFileActionsSheet(
         )
     }
     var deleteOpen by remember { mutableStateOf(false) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-        containerColor = TcSheetNow,
-        scrimColor = Color.Black.copy(alpha = 0.45f),
-        dragHandle = { TcSheetGrab() }
-    ) {
-        TcWindowBackdropBlur()
+    TcBottomSheet(onDismiss = onDismiss) {
         Column(
-            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+            Modifier.padding(horizontal = 20.dp)
+                .padding(top = 12.dp, bottom = 23.dp)
                 .verticalScroll(rememberScrollState())
         ) {
+            Box(Modifier.align(Alignment.CenterHorizontally)) {
+                TcSheetGrab()
+            }
             Text(file.name, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
             Text(
                 fileKindOf(file.name, false).label + " · " + tcFormatSize(file.size),
@@ -2272,18 +2433,15 @@ private fun UploadPickSheet(
     onUpload: (List<PickedUploadFile>) -> Unit
 ) {
     var selected by remember(files) { mutableStateOf(setOf(0)) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-        containerColor = TcSheetNow,
-        scrimColor = Color.Black.copy(alpha = 0.45f),
-        dragHandle = { TcSheetGrab() }
-    ) {
-        TcWindowBackdropBlur()
+    TcBottomSheet(onDismiss = onDismiss) {
         Column(
-            Modifier.padding(horizontal = 20.dp).padding(bottom = 23.dp)
+            Modifier.padding(horizontal = 20.dp)
+                .padding(top = 12.dp, bottom = 23.dp)
                 .verticalScroll(rememberScrollState())
         ) {
+            Box(Modifier.align(Alignment.CenterHorizontally)) {
+                TcSheetGrab()
+            }
             Text(title, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
             Text(
                 "Tap files to select", fontSize = 15.5.sp, color = TcMutedNow,
@@ -2657,7 +2815,7 @@ private fun LocalFilesScreen(
             // Partial listing is real but incomplete; say so instead
             // of presenting it as the whole folder.
             Text(
-                "Limited access — Android may hide some files here. " +
+                "Limited access: Android may hide some files here. " +
                     "Tap to allow full storage access.",
                 color = TcMutedNow, fontSize = 13.5.sp,
                 modifier = Modifier.fillMaxWidth()
@@ -2831,21 +2989,18 @@ private fun LocalFilesScreen(
     }
 
     if (showSortSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showSortSheet = false },
-            shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
-            containerColor = TcSheetNow,
-            scrimColor = Color.Black.copy(alpha = 0.45f),
-            dragHandle = {
+        // UI file #sortSheet: radius 30 top, padding 14x22x24,
+        // grab 34x4 #9aa7b5 with 22 below, sheet-in .44s --ease.
+        TcBottomSheet(onDismiss = { showSortSheet = false }, topRadius = 30.dp) {
+            Column(
+                Modifier.padding(horizontal = 22.dp)
+                    .padding(top = 14.dp, bottom = 24.dp)
+            ) {
                 Box(
-                    Modifier.padding(top = 14.dp, bottom = 22.dp)
+                    Modifier.padding(bottom = 22.dp)
                         .width(34.dp).height(4.dp).clip(CircleShape)
                         .background(Color(0xFF9AA7B5))
                 )
-            }
-        ) {
-            TcWindowBackdropBlur()
-            Column(Modifier.padding(horizontal = 22.dp).padding(bottom = 24.dp)) {
                 Text("Sort by", fontWeight = FontWeight.ExtraBold, fontSize = 19.sp)
                 Spacer(Modifier.height(6.dp))
                 listOf(
@@ -2861,7 +3016,7 @@ private fun LocalFilesScreen(
                     val defaultAscending = mode == SortMode.Name || mode == SortMode.Type
                     val rowAscending = if (sortMode == mode) sortAscending else defaultAscending
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                        Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable {
                             val reversed = sortMode == mode
                             if (reversed) sortAscending = !sortAscending
                             else {
@@ -2877,11 +3032,11 @@ private fun LocalFilesScreen(
                                 delay(560)
                                 showSortSheet = false
                             }
-                        }.padding(horizontal = 2.dp, vertical = 13.dp),
+                        }.padding(horizontal = 2.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            label, modifier = Modifier.weight(1f), fontSize = 17.sp,
+                            label, modifier = Modifier.weight(1f), fontSize = 16.sp,
                             fontWeight = if (sortMode == mode) {
                                 FontWeight.Bold
                             } else FontWeight.Normal
@@ -2897,10 +3052,10 @@ private fun LocalFilesScreen(
                 }
                 HorizontalDivider(color = TcDividerNow)
                 Row(
-                    Modifier.fillMaxWidth().padding(vertical = 13.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 18.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Show folders first", modifier = Modifier.weight(1f), fontSize = 17.sp)
+                    Text("Show folders first", modifier = Modifier.weight(1f), fontSize = 17.5.sp)
                     TcSwitch(
                         checked = foldersFirst,
                         onCheckedChange = { foldersFirst = it },
@@ -3187,15 +3342,281 @@ private sealed interface SearchHit {
 
 private data class Country(val flag: String, val name: String, val dialCode: String)
 
-private val Countries = listOf(
-    Country("🇧🇩", "Bangladesh", "+880"), Country("🇮🇳", "India", "+91"),
-    Country("🇵🇰", "Pakistan", "+92"), Country("🇸🇦", "Saudi Arabia", "+966"),
-    Country("🇦🇪", "United Arab Emirates", "+971"), Country("🇶🇦", "Qatar", "+974"),
-    Country("🇰🇼", "Kuwait", "+965"), Country("🇴🇲", "Oman", "+968"),
-    Country("🇧🇭", "Bahrain", "+973"), Country("🇺🇸", "United States", "+1"),
-    Country("🇬🇧", "United Kingdom", "+44"), Country("🇲🇾", "Malaysia", "+60"),
-    Country("🇮🇩", "Indonesia", "+62"), Country("🇳🇵", "Nepal", "+977")
-)
+/** Full world country list: ISO 3166-1 alpha-2 code, name and dial
+ *  code for every country/territory (249 ISO entries plus Kosovo),
+ *  one "ISO|Name|dial" per line. The flag is derived from the ISO
+ *  code as regional-indicator symbols, so no flag table is needed.
+ *  The UI file's first 14 countries stay first, in UI file order;
+ *  the rest follow alphabetically. */
+private val CountryData = """
+AF|Afghanistan|93
+AX|Åland Islands|358
+AL|Albania|355
+DZ|Algeria|213
+AS|American Samoa|1684
+AD|Andorra|376
+AO|Angola|244
+AI|Anguilla|1264
+AQ|Antarctica|672
+AG|Antigua and Barbuda|1268
+AR|Argentina|54
+AM|Armenia|374
+AW|Aruba|297
+AU|Australia|61
+AT|Austria|43
+AZ|Azerbaijan|994
+BS|Bahamas|1242
+BH|Bahrain|973
+BD|Bangladesh|880
+BB|Barbados|1246
+BY|Belarus|375
+BE|Belgium|32
+BZ|Belize|501
+BJ|Benin|229
+BM|Bermuda|1441
+BT|Bhutan|975
+BO|Bolivia|591
+BQ|Bonaire, Sint Eustatius and Saba|599
+BA|Bosnia and Herzegovina|387
+BW|Botswana|267
+BV|Bouvet Island|47
+BR|Brazil|55
+IO|British Indian Ocean Territory|246
+BN|Brunei|673
+BG|Bulgaria|359
+BF|Burkina Faso|226
+BI|Burundi|257
+CV|Cabo Verde|238
+KH|Cambodia|855
+CM|Cameroon|237
+CA|Canada|1
+KY|Cayman Islands|1345
+CF|Central African Republic|236
+TD|Chad|235
+CL|Chile|56
+CN|China|86
+CX|Christmas Island|61
+CC|Cocos (Keeling) Islands|61
+CO|Colombia|57
+KM|Comoros|269
+CG|Congo|242
+CD|Congo (DRC)|243
+CK|Cook Islands|682
+CR|Costa Rica|506
+CI|Côte d'Ivoire|225
+HR|Croatia|385
+CU|Cuba|53
+CW|Curaçao|599
+CY|Cyprus|357
+CZ|Czechia|420
+DK|Denmark|45
+DJ|Djibouti|253
+DM|Dominica|1767
+DO|Dominican Republic|1809
+EC|Ecuador|593
+EG|Egypt|20
+SV|El Salvador|503
+GQ|Equatorial Guinea|240
+ER|Eritrea|291
+EE|Estonia|372
+SZ|Eswatini|268
+ET|Ethiopia|251
+FK|Falkland Islands|500
+FO|Faroe Islands|298
+FJ|Fiji|679
+FI|Finland|358
+FR|France|33
+GF|French Guiana|594
+PF|French Polynesia|689
+TF|French Southern Territories|262
+GA|Gabon|241
+GM|Gambia|220
+GE|Georgia|995
+DE|Germany|49
+GH|Ghana|233
+GI|Gibraltar|350
+GR|Greece|30
+GL|Greenland|299
+GD|Grenada|1473
+GP|Guadeloupe|590
+GU|Guam|1671
+GT|Guatemala|502
+GG|Guernsey|44
+GN|Guinea|224
+GW|Guinea-Bissau|245
+GY|Guyana|592
+HT|Haiti|509
+HM|Heard Island and McDonald Islands|672
+VA|Vatican City|379
+HN|Honduras|504
+HK|Hong Kong|852
+HU|Hungary|36
+IS|Iceland|354
+IN|India|91
+ID|Indonesia|62
+IR|Iran|98
+IQ|Iraq|964
+IE|Ireland|353
+IM|Isle of Man|44
+IL|Israel|972
+IT|Italy|39
+JM|Jamaica|1876
+JP|Japan|81
+JE|Jersey|44
+JO|Jordan|962
+KZ|Kazakhstan|7
+KE|Kenya|254
+KI|Kiribati|686
+XK|Kosovo|383
+KP|North Korea|850
+KR|South Korea|82
+KW|Kuwait|965
+KG|Kyrgyzstan|996
+LA|Laos|856
+LV|Latvia|371
+LB|Lebanon|961
+LS|Lesotho|266
+LR|Liberia|231
+LY|Libya|218
+LI|Liechtenstein|423
+LT|Lithuania|370
+LU|Luxembourg|352
+MO|Macao|853
+MG|Madagascar|261
+MW|Malawi|265
+MY|Malaysia|60
+MV|Maldives|960
+ML|Mali|223
+MT|Malta|356
+MH|Marshall Islands|692
+MQ|Martinique|596
+MR|Mauritania|222
+MU|Mauritius|230
+YT|Mayotte|262
+MX|Mexico|52
+FM|Micronesia|691
+MD|Moldova|373
+MC|Monaco|377
+MN|Mongolia|976
+ME|Montenegro|382
+MS|Montserrat|1664
+MA|Morocco|212
+MZ|Mozambique|258
+MM|Myanmar|95
+NA|Namibia|264
+NR|Nauru|674
+NP|Nepal|977
+NL|Netherlands|31
+NC|New Caledonia|687
+NZ|New Zealand|64
+NI|Nicaragua|505
+NE|Niger|227
+NG|Nigeria|234
+NU|Niue|683
+NF|Norfolk Island|672
+MK|North Macedonia|389
+MP|Northern Mariana Islands|1670
+NO|Norway|47
+OM|Oman|968
+PK|Pakistan|92
+PW|Palau|680
+PS|Palestine|970
+PA|Panama|507
+PG|Papua New Guinea|675
+PY|Paraguay|595
+PE|Peru|51
+PH|Philippines|63
+PN|Pitcairn|64
+PL|Poland|48
+PT|Portugal|351
+PR|Puerto Rico|1787
+QA|Qatar|974
+RE|Réunion|262
+RO|Romania|40
+RU|Russia|7
+RW|Rwanda|250
+BL|Saint Barthélemy|590
+SH|Saint Helena|290
+KN|Saint Kitts and Nevis|1869
+LC|Saint Lucia|1758
+MF|Saint Martin|590
+PM|Saint Pierre and Miquelon|508
+VC|Saint Vincent and the Grenadines|1784
+WS|Samoa|685
+SM|San Marino|378
+ST|Sao Tome and Principe|239
+SA|Saudi Arabia|966
+SN|Senegal|221
+RS|Serbia|381
+SC|Seychelles|248
+SL|Sierra Leone|232
+SG|Singapore|65
+SX|Sint Maarten|1721
+SK|Slovakia|421
+SI|Slovenia|386
+SB|Solomon Islands|677
+SO|Somalia|252
+ZA|South Africa|27
+GS|South Georgia and the South Sandwich Islands|500
+SS|South Sudan|211
+ES|Spain|34
+LK|Sri Lanka|94
+SD|Sudan|249
+SR|Suriname|597
+SJ|Svalbard and Jan Mayen|47
+SE|Sweden|46
+CH|Switzerland|41
+SY|Syria|963
+TW|Taiwan|886
+TJ|Tajikistan|992
+TZ|Tanzania|255
+TH|Thailand|66
+TL|Timor-Leste|670
+TG|Togo|228
+TK|Tokelau|690
+TO|Tonga|676
+TT|Trinidad and Tobago|1868
+TN|Tunisia|216
+TR|Turkey|90
+TM|Turkmenistan|993
+TC|Turks and Caicos Islands|1649
+TV|Tuvalu|688
+UG|Uganda|256
+UA|Ukraine|380
+AE|United Arab Emirates|971
+GB|United Kingdom|44
+US|United States|1
+UM|United States Minor Outlying Islands|1
+UY|Uruguay|598
+UZ|Uzbekistan|998
+VU|Vanuatu|678
+VE|Venezuela|58
+VN|Vietnam|84
+VG|Virgin Islands (British)|1284
+VI|Virgin Islands (U.S.)|1340
+WF|Wallis and Futuna|681
+EH|Western Sahara|212
+YE|Yemen|967
+ZM|Zambia|260
+ZW|Zimbabwe|263
+""".trimIndent()
+
+private val Countries: List<Country> by lazy {
+    fun flagOf(iso: String): String = iso.map { letter ->
+        String(Character.toChars(0x1F1E6 + (letter - 'A')))
+    }.joinToString("")
+    val all = CountryData.lineSequence().map { line ->
+        val (iso, name, dial) = line.split("|")
+        iso to Country(flagOf(iso), name, "+$dial")
+    }.toList()
+    val preferred = listOf(
+        "BD", "IN", "PK", "SA", "AE", "QA", "KW", "OM", "BH", "US",
+        "GB", "MY", "ID", "NP"
+    )
+    val byIso = all.toMap()
+    preferred.mapNotNull { byIso[it] } +
+        all.filter { it.first !in preferred }.map { it.second }
+}
 
 @Composable
 private fun ConnectTelegramScreen(
@@ -3845,9 +4266,10 @@ private fun CountryPickerDialog(
                     )
                 }
                 Spacer(Modifier.height(12.dp))
+                val query = search.trim().removePrefix("+")
                 val filtered = Countries.filter {
-                    search.isBlank() || it.name.contains(search, true) ||
-                        it.dialCode.contains(search)
+                    query.isBlank() || it.name.contains(query, true) ||
+                        it.dialCode.removePrefix("+").contains(query)
                 }
                 LazyColumn(Modifier.heightIn(max = 560.dp)) {
                     items(filtered, key = { it.name }) { country ->
@@ -4243,6 +4665,13 @@ private fun SavedMessagesScreen(
     var savedNextFrom by remember { mutableLongStateOf(0L) }
     var savedCanLoadMore by remember { mutableStateOf(false) }
     var savedGeneration by remember { mutableIntStateOf(0) }
+    // Real Saved Messages total, counted by paging every file page
+    // in the background; null until the first count finishes, when
+    // the loaded count is shown instead of a made-up total.
+    var savedTotal by remember { mutableStateOf<Int?>(null) }
+    var savedCountGeneration by remember { mutableIntStateOf(0) }
+    var showSyncSheet by remember { mutableStateOf(false) }
+    var syncVersion by remember { mutableIntStateOf(0) }
     var showCreateFolder by remember { mutableStateOf(false) }
     var colourEditing by remember { mutableStateOf<TeleCloudFolder?>(null) }
     var editingFolder by remember { mutableStateOf<TeleCloudFolder?>(null) }
@@ -4299,6 +4728,33 @@ private fun SavedMessagesScreen(
                 }
             }
         }
+    }
+
+    fun countSavedTotal() {
+        val chatId = TelegramClientHub.get(context).savedMessagesChatIdOrZero
+        if (chatId == 0L) return
+        val generation = ++savedCountGeneration
+        val seen = mutableSetOf<Long>()
+        fun page(fromMessageId: Long) {
+            storage.listChatFiles(chatId, null, fromMessageId, 100) { result ->
+                if (generation != savedCountGeneration) return@listChatFiles
+                when (result) {
+                    is StorageResult.Success -> {
+                        result.value.files.forEach { seen.add(it.messageId) }
+                        if (result.value.canLoadMore &&
+                            result.value.nextFromMessageId != 0L &&
+                            result.value.nextFromMessageId != fromMessageId
+                        ) {
+                            page(result.value.nextFromMessageId)
+                        } else {
+                            savedTotal = seen.size
+                        }
+                    }
+                    is StorageResult.Failure -> Unit
+                }
+            }
+        }
+        page(0L)
     }
 
     fun loadDetail(target: CloudDetailTarget, fromMessageId: Long) {
@@ -4476,6 +4932,7 @@ private fun SavedMessagesScreen(
     LaunchedEffect(Unit) {
         refreshStructure()
         loadSaved(0L)
+        countSavedTotal()
     }
     // Saved Messages chat id can arrive after this screen first shows.
     LaunchedEffect(state.displayName) {
@@ -4488,6 +4945,7 @@ private fun SavedMessagesScreen(
         refreshStructure()
         val current = detail
         if (current != null) loadDetail(current, 0L) else loadSaved(0L)
+        countSavedTotal()
     }
 
     fun deleteFile(chatId: Long, file: TelegramCloudFile, inSaved: Boolean) {
@@ -4760,7 +5218,7 @@ private fun SavedMessagesScreen(
                         )
                         Spacer(Modifier.width(7.dp))
                         Text(
-                            "${savedFiles.size} files · synced",
+                            "${String.format(Locale.US, "%,d", savedTotal ?: savedFiles.size)} files · synced",
                             color = TcMutedNow, fontSize = 13.sp, maxLines = 1
                         )
                     }
@@ -5390,44 +5848,95 @@ private fun SavedMessagesScreen(
                 }
             }
 
-            SectionLabel("Saved Messages")
-            WhiteCard(
-                Modifier.fillMaxWidth(),
-                onClick = {
-                    savedOpen = true
-                    loadSaved(0L)
-                }
-            ) {
-                Row(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFFE3EEFF)),
-                        contentAlignment = Alignment.Center
+            // UI file Cloud root: "Saved Messages" section label,
+            // then one card holding the Saved Messages row and the
+            // Photo auto-sync row (paleic sq, chevron right).
+            Text(
+                "Saved Messages", color = TcInkNow, fontSize = 18.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 10.dp)
+            )
+            WhiteCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 66.dp)
+                            .clickable {
+                                savedOpen = true
+                                loadSaved(0L)
+                                countSavedTotal()
+                            }
+                            .padding(vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        Box(
+                            Modifier.size(48.dp).clip(RoundedCornerShape(15.dp))
+                                .background(Color(0xFFE3EEFF)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Send, null,
+                                tint = Color(0xFF2F6FE0),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Saved Messages", fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "${String.format(Locale.US, "%,d", savedTotal ?: savedFiles.size)} files · synced",
+                                color = TcMutedNow, fontSize = 14.5.sp
+                            )
+                        }
                         Icon(
-                            Icons.Default.Send, null, tint = Color(0xFF2F6FE0),
-                            modifier = Modifier.size(21.dp)
+                            Icons.Default.ChevronRight, null, tint = TcFaintNow,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    Spacer(Modifier.width(13.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Saved Messages", fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            "${savedFiles.size} files · synced",
-                            color = TcMutedNow, fontSize = 12.5.sp
+                    HorizontalDivider(color = TcDividerNow)
+                    val syncStore = remember(syncVersion) { AutoSyncStore(context) }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 66.dp)
+                            .clickable { showSyncSheet = true }
+                            .padding(vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Box(
+                            Modifier.size(48.dp).clip(RoundedCornerShape(15.dp))
+                                .background(Color(0xFFE2F4EA)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Sync, null,
+                                tint = Color(0xFF0D7A4B),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Photo auto-sync", fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                when {
+                                    !syncStore.enabled ->
+                                        "Off · new photos stay on this phone"
+                                    syncStore.failedCount > 0 ->
+                                        "${String.format(Locale.US, "%,d", syncStore.uploadedCount(MediaKind.PHOTO))} photos · ${syncStore.failedCount} failed"
+                                    else ->
+                                        "${String.format(Locale.US, "%,d", syncStore.uploadedCount(MediaKind.PHOTO))} photos · up to date"
+                                },
+                                color = TcMutedNow, fontSize = 14.5.sp
+                            )
+                        }
+                        Icon(
+                            Icons.Default.ChevronRight, null, tint = TcFaintNow,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    Icon(
-                        Icons.Default.ChevronRight, null, tint = TcFaintNow,
-                        modifier = Modifier.size(20.dp)
-                    )
                 }
             }
         } else {
@@ -5521,6 +6030,88 @@ private fun SavedMessagesScreen(
                 onRetry = { detail?.let { loadDetail(it, 0L) } },
                 onLoadMore = { detail?.let { loadDetail(it, detailNextFrom) } }
             )
+        }
+    }
+
+    if (showSyncSheet) {
+        // UI file cloudSyncRow sheet: head + Sync now / Open Photos
+        // backup / Turn auto-sync on-off, sheet-in .44s --ease.
+        val syncStore = AutoSyncStore(context)
+        val photoCount = syncStore.uploadedCount(MediaKind.PHOTO)
+        TcBottomSheet(onDismiss = { showSyncSheet = false }) {
+            Column(
+                Modifier.padding(horizontal = 20.dp)
+                    .padding(top = 12.dp, bottom = 23.dp)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .padding(bottom = 16.dp)
+                        .width(46.dp).height(5.dp).clip(CircleShape)
+                        .background(Color(0xFFD3DCE5))
+                )
+                Text(
+                    "Photo auto-sync", fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold, color = TcInkNow
+                )
+                Text(
+                    if (syncStore.enabled) {
+                        "On · ${String.format(Locale.US, "%,d", photoCount)} photos · up to date"
+                    } else "Off · new photos stay on this phone",
+                    color = TcMutedNow, fontSize = 15.5.sp,
+                    modifier = Modifier.padding(bottom = 14.dp)
+                )
+                TcActionRow(
+                    Icons.Default.Sync, "Sync now",
+                    "Upload new photos to Telegram"
+                ) {
+                    showSyncSheet = false
+                    if (!syncStore.enabled) {
+                        Toast.makeText(
+                            context, "Auto-sync is off, turn it on first",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        AutoSyncScheduler.syncNow(context, force = true)
+                        Toast.makeText(
+                            context, "Sync started", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                TcActionRow(
+                    Icons.Default.PhotoLibrary, "Open Photos backup",
+                    "See backed-up photos in the cloud"
+                ) {
+                    showSyncSheet = false
+                    openGroup(
+                        StorageCategory.PHOTOS.name,
+                        StorageCategory.PHOTOS.roomTitle,
+                        0xFF000000L or
+                            StorageCategory.PHOTOS.topicIconColor.toLong()
+                    )
+                }
+                TcActionRow(
+                    Icons.Default.Tune,
+                    if (syncStore.enabled) "Turn auto-sync off"
+                    else "Turn auto-sync on",
+                    ""
+                ) {
+                    showSyncSheet = false
+                    val next = !syncStore.enabled
+                    syncStore.enabled = next
+                    if (next) {
+                        syncStore.paused = false
+                        ensureAutoSyncRunning(context)
+                        AutoSyncScheduler.syncNow(context, force = true)
+                    }
+                    syncVersion++
+                    Toast.makeText(
+                        context,
+                        if (next) "Image auto-sync on"
+                        else "Image auto-sync off",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
     }
 
@@ -5644,7 +6235,7 @@ private fun SavedMessagesScreen(
 
 // ---------------- Upload cloud animation ----------------
 
-private enum class UploadUiPhase { Preparing, Uploading, FileDone, Done, Failed }
+private enum class UploadUiPhase { Preparing, Uploading, FileDone, Done, Failed, Cancelled }
 
 private data class UploadUiState(
     val total: Int,
@@ -5667,7 +6258,7 @@ private fun UploadCloudDialog(
     logoBitmap: ImageBitmap?,
     state: UploadUiState,
     animationsEnabled: Boolean,
-    onHide: () -> Unit,
+    onCancel: () -> Unit,
     onClose: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -5676,7 +6267,8 @@ private fun UploadCloudDialog(
     var appeared by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { appeared = true }
     val done = state.phase == UploadUiPhase.Done
-    val failed = state.phase == UploadUiPhase.Failed
+    val cancelled = state.phase == UploadUiPhase.Cancelled
+    val failed = state.phase == UploadUiPhase.Failed || cancelled
     // UI file beats: Processing / Almost there… 980ms, then Uploaded,
     // auto-close 1650ms with the uploaded toast. No Done button.
     var processing by remember { mutableStateOf(false) }
@@ -5734,7 +6326,7 @@ private fun UploadCloudDialog(
                 launch { gulpY.animateTo(1f, tween(145, easing = TcEaseInOut)) }
                 gulpX.animateTo(1f, tween(145, easing = TcEaseInOut))
             }
-            UploadUiPhase.Failed -> {
+            UploadUiPhase.Failed, UploadUiPhase.Cancelled -> {
                 launch { gulpY.animateTo(1.07f, tween(126, easing = TcEaseInOut)) }
                 gulpX.animateTo(0.95f, tween(126, easing = TcEaseInOut))
                 launch { gulpY.animateTo(0.97f, tween(126, easing = TcEaseInOut)) }
@@ -5780,7 +6372,7 @@ private fun UploadCloudDialog(
     )
 
     Dialog(
-        onDismissRequest = { if (done || failed) onClose() else onHide() },
+        onDismissRequest = { if (done || failed) onClose() else onCancel() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         TcWindowBackdropBlur()
@@ -5802,6 +6394,7 @@ private fun UploadCloudDialog(
                     when {
                         processing -> "Processing"
                         done -> "Uploaded"
+                        cancelled -> "Upload cancelled"
                         failed -> "Connection dropped"
                         else -> "Uploading"
                     },
@@ -6112,13 +6705,17 @@ private fun UploadCloudDialog(
                         // the dialog auto-closes with the toast.
                         Spacer(Modifier.fillMaxWidth().height(52.dp))
                     } else {
+                        // UI file running actions: one ghost Cancel
+                        // pill, 50 high, 16.5/600.
                         OutlinedButton(
-                            onClick = onHide, shape = CircleShape,
-                            modifier = Modifier.fillMaxWidth().height(52.dp)
+                            onClick = onCancel, shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth().height(50.dp)
                         ) {
                             Text(
-                                "Hide, keep uploading",
-                                color = if (dark) Color.White else TcInkNow
+                                "Cancel",
+                                color = if (dark) Color.White else TcInkNow,
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }

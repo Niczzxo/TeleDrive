@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@android:color/white" />
-    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <!-- Background sampled from the logo artwork corner (#09061B) so the
+         masked edge reads as the logo itself, not a white frame. -->
+    <background android:drawable="@color/ic_launcher_background" />
+    <!-- Inset 16.67% puts the whole logo inside the 72dp visible area
+         of the 108dp adaptive canvas instead of cropping its edges. -->
+    <foreground>
+        <inset android:drawable="@drawable/ic_launcher_foreground" android:inset="16.67%" />
+    </foreground>
 </adaptive-icon>

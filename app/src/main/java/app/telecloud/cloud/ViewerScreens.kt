@@ -34,6 +34,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -87,12 +89,9 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -421,11 +420,9 @@ fun PhotoViewerScreen(
                 Modifier.fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = 0.78f),
-                                Color.Black.copy(alpha = 0.38f),
-                                Color.Transparent
-                            )
+                            0f to Color.Black.copy(alpha = 0.78f),
+                            0.68f to Color.Black.copy(alpha = 0.38f),
+                            1f to Color.Transparent
                         )
                     )
                     .statusBarsPadding()
@@ -433,7 +430,7 @@ fun PhotoViewerScreen(
                     .padding(top = 8.dp, bottom = 28.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onClose) {
+                IconButton(onClick = onClose, modifier = Modifier.size(46.dp)) {
                     Icon(
                         Icons.Default.ArrowBack, "Back",
                         tint = Color.White, modifier = Modifier.size(27.dp)
@@ -458,20 +455,15 @@ fun PhotoViewerScreen(
                 var showMore by remember { mutableStateOf(false) }
                 var showInfo by remember { mutableStateOf(false) }
                 var confirmDelete by remember { mutableStateOf(false) }
-                IconButton(onClick = { interact(); showMore = true }) {
+                IconButton(onClick = { interact(); showMore = true }, modifier = Modifier.size(46.dp)) {
                     Icon(
                         Icons.Default.MoreVert, "More actions",
                         tint = Color.White, modifier = Modifier.size(27.dp)
                     )
                 }
                 if (showMore) {
-                    ModalBottomSheet(
-                        onDismissRequest = { showMore = false },
-                        containerColor = TcSheetNow,
-                        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp)
-                    ) {
-                        TcWindowBackdropBlur()
-                        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                    TcGenericSheet(onDismiss = { showMore = false }) {
+                        Column {
                             Text(
                                 currentItem.name, fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold, color = TcInkNow, maxLines = 1,
@@ -544,7 +536,7 @@ fun PhotoViewerScreen(
                 }
                 if (confirmDelete && onDelete != null) {
                     AlertDialog(
-                        shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+                        shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
                         onDismissRequest = { confirmDelete = false },
                         title = {
                             TcWindowBackdropBlur()
@@ -578,7 +570,7 @@ fun PhotoViewerScreen(
                 }
                 if (showInfo) {
                     AlertDialog(
-                        shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+                        shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
                         onDismissRequest = { showInfo = false },
                         title = {
                             TcWindowBackdropBlur()
@@ -683,11 +675,9 @@ fun PhotoViewerScreen(
                 Modifier.fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.40f),
-                                Color.Black.copy(alpha = 0.82f)
-                            )
+                            0f to Color.Transparent,
+                            0.30f to Color.Black.copy(alpha = 0.40f),
+                            1f to Color.Black.copy(alpha = 0.82f)
                         )
                     )
                     .navigationBarsPadding()
@@ -2068,8 +2058,9 @@ fun VideoViewerScreen(
         ) {
             Row(
                 Modifier.clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .background(Color(0xFF080C14).copy(alpha = 0.74f))
+                    .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                    .padding(horizontal = 17.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -2084,28 +2075,27 @@ fun VideoViewerScreen(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(
-                        hudLabel.orEmpty(),
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val fraction = hudFraction
-                    if (fraction != null) {
-                        Spacer(Modifier.height(5.dp))
+                Text(
+                    hudLabel.orEmpty(),
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                val fraction = hudFraction
+                if (fraction != null) {
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier.width(92.dp).height(5.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.3f))
+                    ) {
                         Box(
-                            Modifier.width(92.dp).height(5.dp)
+                            Modifier.width((92f * fraction.coerceIn(0f, 1f)).dp)
+                                .height(5.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.3f))
-                        ) {
-                            Box(
-                                Modifier.width((92f * fraction.coerceIn(0f, 1f)).dp)
-                                    .height(5.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                            )
-                        }
+                                .background(Color.White)
+                        )
                     }
                 }
             }
@@ -2129,27 +2119,39 @@ fun VideoViewerScreen(
             }
         }
 
+        // Chrome split per UI file: top slides up 14px, centre controls
+        // fade only, seek slides down 10px, bottom bar down 14px, all
+        // opacity+transform .25s var(--ease) (HTML:2908-2926,3124).
+        val videoChromeVisible = chromeVisible && !locked && !inPip
+        val chrome14Px = with(LocalDensity.current) { 14.dp.roundToPx() }
+        val seek10Px = with(LocalDensity.current) { 10.dp.roundToPx() }
         AnimatedVisibility(
-            visible = chromeVisible && !locked && !inPip,
-            enter = fadeIn(tween(250, easing = TcEase)),
-            exit = fadeOut(tween(250, easing = TcEase))
+            visible = videoChromeVisible,
+            enter = fadeIn(tween(250, easing = TcEase)) +
+                slideInVertically(tween(250, easing = TcEase)) { -chrome14Px },
+            exit = fadeOut(tween(250, easing = TcEase)) +
+                slideOutVertically(tween(250, easing = TcEase)) { -chrome14Px },
+            modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            Column(Modifier.fillMaxSize()) {
                 Row(
                     Modifier.fillMaxWidth()
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                                0f to Color.Black.copy(alpha = 0.78f),
+                                0.68f to Color.Black.copy(alpha = 0.38f),
+                                1f to Color.Transparent
                             )
                         )
                         .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 8.dp)
+                        .padding(top = 8.dp, bottom = 28.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(40.dp, 44.dp)) {
                         Icon(
                             Icons.Default.ArrowBack, "Back",
-                            tint = Color.White, modifier = Modifier.size(26.dp)
+                            tint = Color.White, modifier = Modifier.size(24.dp)
                         )
                     }
                     Column(Modifier.weight(1f)) {
@@ -2168,7 +2170,7 @@ fun VideoViewerScreen(
                             maxLines = 1
                         )
                     }
-                    IconButton(onClick = {
+                    IconButton(modifier = Modifier.size(40.dp, 44.dp), onClick = {
                         interact()
                         onSettingsChange(
                             settings.copy(
@@ -2182,13 +2184,13 @@ fun VideoViewerScreen(
                             modifier = Modifier.size(24.dp)
                         )
                     }
-                    IconButton(onClick = { interact(); showSpeed = true }) {
+                    IconButton(modifier = Modifier.size(40.dp, 44.dp), onClick = { interact(); showSpeed = true }) {
                         Icon(
                             Icons.Default.Speed, "Playback speed",
                             tint = Color.White, modifier = Modifier.size(24.dp)
                         )
                     }
-                    IconButton(onClick = {
+                    IconButton(modifier = Modifier.size(40.dp, 44.dp), onClick = {
                         interact()
                         val act = activity
                         val entered = act != null && PipController.enter(act)
@@ -2206,7 +2208,7 @@ fun VideoViewerScreen(
                             tint = Color.White, modifier = Modifier.size(24.dp)
                         )
                     }
-                    IconButton(onClick = { interact(); showMore = true }) {
+                    IconButton(modifier = Modifier.size(40.dp, 44.dp), onClick = { interact(); showMore = true }) {
                         Icon(
                             Icons.Default.MoreVert, "More",
                             tint = Color.White, modifier = Modifier.size(24.dp)
@@ -2214,8 +2216,13 @@ fun VideoViewerScreen(
                     }
                 }
 
-                Spacer(Modifier.weight(1f))
-
+        }
+        AnimatedVisibility(
+            visible = videoChromeVisible,
+            enter = fadeIn(tween(250, easing = TcEase)),
+            exit = fadeOut(tween(250, easing = TcEase)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2258,7 +2265,7 @@ fun VideoViewerScreen(
                             if (isPlaying) "Pause" else "Play",
                             tint = Color.White,
                             modifier = Modifier.size(46.dp)
-                                .padding(start = if (isPlaying) 0.dp else 4.dp)
+                                .offset(x = if (isPlaying) 0.dp else 4.dp)
                         )
                     }
                     IconButton(
@@ -2288,23 +2295,26 @@ fun VideoViewerScreen(
                     }
                 }
 
-                Spacer(Modifier.weight(1f))
-
+        }
+        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+            AnimatedVisibility(
+                visible = videoChromeVisible,
+                enter = fadeIn(tween(250, easing = TcEase)) +
+                    slideInVertically(tween(250, easing = TcEase)) { seek10Px },
+                exit = fadeOut(tween(250, easing = TcEase)) +
+                    slideOutVertically(tween(250, easing = TcEase)) { seek10Px }
+            ) {
                 Column(
                     Modifier.fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
-                            )
-                        )
-                        .navigationBarsPadding()
                         .padding(horizontal = 14.dp)
-                        .padding(top = 10.dp, bottom = 6.dp)
+                        .padding(top = 10.dp, bottom = 2.dp)
                 ) {
                     val fraction = scrubbing ?: if (durationMs > 0) {
                         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
                     } else 0f
-                    Slider(
+                    // .viewer-seek track h4 margin0 7, fill #2f7df6,
+                    // knob 16 white (HTML:2830-2832,3125-3127,3172)
+                    TcHtmlSlider(
                         value = fraction,
                         onValueChange = { scrubbing = it; interact() },
                         onValueChangeFinished = {
@@ -2312,14 +2322,18 @@ fun VideoViewerScreen(
                             scrubbing = null
                             interact()
                         },
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = Color(0xFF2F7DF6),
-                            inactiveTrackColor = Color.White.copy(alpha = 0.42f)
-                        ),
-                        modifier = Modifier.fillMaxWidth().height(28.dp)
+                        height = 16.dp,
+                        trackHeight = 4.dp,
+                        trackInset = 7.dp,
+                        activeColor = Color(0xFF2F7DF6),
+                        inactiveColor = Color.White.copy(alpha = 0.42f),
+                        thumbWidth = 16.dp,
+                        thumbHeight = 16.dp,
+                        thumbColor = Color.White,
+                        thumbShadow = true,
+                        sliderDescription = "Seek"
                     )
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(top = 7.dp)) {
                         Text(
                             tcFormatPlayerTime(
                                 scrubbing?.let { (it * durationMs).toLong() } ?: positionMs
@@ -2334,8 +2348,28 @@ fun VideoViewerScreen(
                             fontSize = 13.sp
                         )
                     }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            AnimatedVisibility(
+                visible = videoChromeVisible,
+                enter = fadeIn(tween(250, easing = TcEase)) +
+                    slideInVertically(tween(250, easing = TcEase)) { chrome14Px },
+                exit = fadeOut(tween(250, easing = TcEase)) +
+                    slideOutVertically(tween(250, easing = TcEase)) { chrome14Px }
+            ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(top = 2.dp),
+                        Modifier.fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    0.30f to Color.Black.copy(alpha = 0.35f),
+                                    1f to Color.Black.copy(alpha = 0.82f)
+                                )
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 4.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
@@ -2391,7 +2425,6 @@ fun VideoViewerScreen(
                             )
                         }
                     }
-                }
             }
         }
     }

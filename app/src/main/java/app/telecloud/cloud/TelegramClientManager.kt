@@ -34,7 +34,11 @@ data class TelegramCloudFile(
     val mimeType: String,
     val size: Long,
     val downloadedPath: String = "",
-    val progress: Int = 0
+    val progress: Int = 0,
+    /** Telegram message date, epoch seconds. 0 when unknown. */
+    val dateEpochSeconds: Int = 0,
+    /** Video/animation length in seconds. 0 when not applicable. */
+    val durationSeconds: Int = 0
 )
 
 /**
@@ -458,6 +462,7 @@ class TelegramClientManager(
         val file: TdApi.File
         val name: String
         val mime: String
+        var durationSeconds = 0
         when (content) {
             is TdApi.MessageDocument -> {
                 file = content.document.document
@@ -466,6 +471,7 @@ class TelegramClientManager(
             }
             is TdApi.MessageVideo -> {
                 file = content.video.video
+                durationSeconds = content.video.duration
                 name = content.video.fileName.ifBlank { "Video ${message.id}.mp4" }
                 mime = content.video.mimeType.ifBlank { "video/mp4" }
             }
@@ -476,6 +482,7 @@ class TelegramClientManager(
             }
             is TdApi.MessageAnimation -> {
                 file = content.animation.animation
+                durationSeconds = content.animation.duration
                 name = content.animation.fileName.ifBlank { "Animation ${message.id}.mp4" }
                 mime = content.animation.mimeType.ifBlank { "video/mp4" }
             }
@@ -494,7 +501,10 @@ class TelegramClientManager(
         }
         val progress = if (file.local.isDownloadingCompleted) 100 else
             (file.local.downloadedSize.toDouble() / file.size.coerceAtLeast(1L) * 100).toInt().coerceIn(0, 99)
-        return TelegramCloudFile(message.id, file.id, name, mime, file.size, file.local.path, progress)
+        return TelegramCloudFile(
+            message.id, file.id, name, mime, file.size, file.local.path,
+            progress, message.date, durationSeconds
+        )
     }
 
     private fun updateCloudFile(file: TdApi.File) {
@@ -704,6 +714,95 @@ class TelegramClientManager(
             }
         }
         sendNext()
+    }
+
+    /**
+     * Total Saved Messages counts from Telegram (GetChatMessageCount),
+     * not from the loaded page. [savedMessagesFileCount] sums the
+     * document, photo, video, audio, voice-note and animation filters,
+     * which is what TeleCloud lists as files; text messages are not
+     * counted as files. Callback gets null when Telegram cannot answer
+     * (not connected, Saved Messages unknown, or a count request
+     * failed), so callers show a loading or loaded-only state instead
+     * of a made-up total. Callback runs on the main thread.
+     */
+    fun savedMessagesFileCount(callback: (Int?) -> Unit) {
+        val filters: List<TdApi.SearchMessagesFilter> = listOf(
+            TdApi.SearchMessagesFilterDocument(),
+            TdApi.SearchMessagesFilterPhoto(),
+            TdApi.SearchMessagesFilterVideo(),
+            TdApi.SearchMessagesFilterAudio(),
+            TdApi.SearchMessagesFilterVoiceNote(),
+            TdApi.SearchMessagesFilterAnimation()
+        )
+        savedMessagesCount(filters, callback)
+    }
+
+    /** Total Saved Messages messages of every kind, or null. */
+    fun savedMessagesMessageCount(callback: (Int?) -> Unit) =
+        savedMessagesCount(listOf(null), callback)
+
+    private fun savedMessagesCount(
+        filters: List<TdApi.SearchMessagesFilter?>,
+        callback: (Int?) -> Unit
+    ) {
+        val activeClient = client
+        val chatId = savedMessagesChatId
+        if (activeClient == null || chatId == 0L) {
+            mainHandler.post { callback(null) }
+            return
+        }
+        var total = 0
+        var index = 0
+        lateinit var next: () -> Unit
+        next = {
+            if (index >= filters.size) {
+                val result = total
+                mainHandler.post { callback(result) }
+            } else {
+                val request = TdApi.GetChatMessageCount().apply {
+                    this.chatId = chatId
+                    filter = filters[index]
+                    returnLocal = false
+                }
+                index++
+                activeClient.send(request) { result ->
+                    val count = result as? TdApi.Count
+                    if (count == null) {
+                        mainHandler.post { callback(null) }
+                    } else {
+                        total += count.count
+                        next()
+                    }
+                }
+            }
+        }
+        next()
+    }
+
+    /**
+     * Cancels one TDLib upload by file id (CancelPreliminaryUploadFile). The
+     * callback reports Telegram's real answer; it never claims the
+     * upload stopped when TDLib refused or is not connected. Storage
+     * uploads should use TelegramStorage.cancelUpload, which also
+     * removes the pending message and finishes the upload queue.
+     */
+    fun cancelUpload(fileId: Int, callback: (Boolean, String) -> Unit) {
+        val activeClient = client
+        if (activeClient == null || fileId == 0) {
+            mainHandler.post {
+                callback(false, "Telegram is not connected, so the upload could not be cancelled.")
+            }
+            return
+        }
+        val request = TdApi.CancelPreliminaryUploadFile().apply { this.fileId = fileId }
+        activeClient.send(request) { result ->
+            if (result is TdApi.Error) {
+                mainHandler.post { callback(false, result.message) }
+            } else {
+                mainHandler.post { callback(true, "") }
+            }
+        }
     }
 
     fun deleteCloudFile(messageId: Long) {

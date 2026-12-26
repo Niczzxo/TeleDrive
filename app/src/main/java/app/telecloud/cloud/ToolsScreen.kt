@@ -1,10 +1,13 @@
 package app.telecloud.cloud
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
@@ -19,6 +22,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,17 +50,26 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import com.github.junrar.Archive
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipOutputStream
 
 data class ToolEntry(val file: DocumentFile, val relativePath: String) {
@@ -198,6 +211,449 @@ class RecycleBinStore(context: Context) {
     fun removeRecord(item: Item) = save(load().filterNot { it.storedName == item.storedName })
 }
 
+
+/**
+ * Archive formats handled on device with no extra library: ZIP and
+ * GZIP from java.util.zip, TAR from the ustar reader/writer below
+ * (GNU long-name and pax path entries understood on read).
+ * 7z/RAR extract via commons-compress/junrar.
+ * app/build.gradle.kts, so extraction of those fails honestly
+ * instead of pretending to unpack.
+ */
+private enum class ArchiveFormat(val label: String, val extension: String) {
+    ZIP("ZIP", "zip"), TAR("TAR", "tar"), TAR_GZ("TAR.GZ", "tar.gz"), GZ("GZIP", "gz")
+}
+
+private fun uniqueArchiveNames(context: Context, uris: List<Uri>): List<String> {
+    val used = mutableSetOf<String>()
+    return uris.mapIndexed { index, uri ->
+        var name = displayName(context, uri) ?: "file_${index + 1}"
+        if (!used.add(name)) {
+            val base = name.substringBeforeLast('.', name)
+            val ext = name.substringAfterLast('.', "")
+            name = if (ext.isBlank()) "${base}_${index + 1}" else "${base}_${index + 1}.$ext"
+            used.add(name)
+        }
+        name
+    }
+}
+
+private fun writeArchive(
+    context: Context, uris: List<Uri>, format: ArchiveFormat,
+    rawOut: OutputStream, onProgress: (Int) -> Unit
+) {
+    val names = uniqueArchiveNames(context, uris)
+    fun open(uri: Uri, name: String): InputStream =
+        context.contentResolver.openInputStream(uri) ?: error("Could not read $name")
+    when (format) {
+        ArchiveFormat.ZIP -> ZipOutputStream(BufferedOutputStream(rawOut)).use { zos ->
+            uris.forEachIndexed { index, uri ->
+                onProgress(index)
+                zos.putNextEntry(ZipEntry(names[index]))
+                open(uri, names[index]).use { it.copyTo(zos) }
+                zos.closeEntry()
+            }
+        }
+        ArchiveFormat.TAR -> BufferedOutputStream(rawOut).use { out ->
+            writeTarEntries(context, uris, names, out, onProgress)
+        }
+        ArchiveFormat.TAR_GZ -> GZIPOutputStream(BufferedOutputStream(rawOut)).use { gz ->
+            writeTarEntries(context, uris, names, gz, onProgress)
+        }
+        ArchiveFormat.GZ -> {
+            require(uris.size == 1) { "GZIP holds one file. Pick TAR.GZ for several files." }
+            onProgress(0)
+            GZIPOutputStream(BufferedOutputStream(rawOut)).use { gz ->
+                open(uris.first(), names.first()).use { it.copyTo(gz) }
+            }
+        }
+    }
+    onProgress(uris.size)
+}
+
+private fun writeTarEntries(
+    context: Context, uris: List<Uri>, names: List<String>,
+    out: OutputStream, onProgress: (Int) -> Unit
+) {
+    uris.forEachIndexed { index, uri ->
+        onProgress(index)
+        val size = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+            ?.takeIf { it >= 0 } ?: -1L
+        // TAR headers need the size first; unknown sizes are buffered
+        // to a temp file so the entry stays correct.
+        var temp: File? = null
+        try {
+            val entrySize: Long
+            val input: InputStream
+            if (size >= 0) {
+                entrySize = size
+                input = context.contentResolver.openInputStream(uri)
+                    ?: error("Could not read ${names[index]}")
+            } else {
+                val tmp = File.createTempFile("telecloud-tar", null, context.cacheDir)
+                temp = tmp
+                val src = context.contentResolver.openInputStream(uri)
+                    ?: error("Could not read ${names[index]}")
+                src.use { stream -> tmp.outputStream().use { stream.copyTo(it) } }
+                entrySize = tmp.length()
+                input = tmp.inputStream()
+            }
+            writeTarHeader(out, names[index], entrySize, isDirectory = false)
+            input.use { it.copyTo(out) }
+            val padding = (512 - (entrySize % 512)) % 512
+            if (padding > 0) out.write(ByteArray(padding.toInt()))
+        } finally {
+            temp?.delete()
+        }
+    }
+    out.write(ByteArray(1024))
+    out.flush()
+}
+
+private fun writeTarHeader(out: OutputStream, name: String, size: Long, isDirectory: Boolean) {
+    fun put(header: ByteArray, offset: Int, length: Int, value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        System.arraycopy(bytes, 0, header, offset, minOf(length, bytes.size))
+    }
+    fun putOctal(header: ByteArray, offset: Int, length: Int, value: Long) {
+        val text = value.toString(8).padStart(length - 1, '0')
+        put(header, offset, length - 1, text.takeLast(length - 1))
+    }
+    // GNU long name entry when the path does not fit the ustar fields.
+    var shortName = name
+    var prefix = ""
+    if (name.toByteArray(Charsets.UTF_8).size > 100) {
+        val slash = name.lastIndexOf('/', 155)
+        if (slash > 0 && name.length - slash - 1 <= 100) {
+            prefix = name.substring(0, slash)
+            shortName = name.substring(slash + 1)
+        } else {
+            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            val longHeader = ByteArray(512)
+            put(longHeader, 0, 100, "././@LongLink")
+            putOctal(longHeader, 100, 8, 0b110100100) // 0644
+            putOctal(longHeader, 108, 8, 0)
+            putOctal(longHeader, 116, 8, 0)
+            putOctal(longHeader, 124, 12, nameBytes.size.toLong())
+            putOctal(longHeader, 136, 12, System.currentTimeMillis() / 1000)
+            longHeader[156] = 'L'.code.toByte()
+            put(longHeader, 257, 6, "ustar")
+            put(longHeader, 263, 2, "00")
+            finishTarChecksum(longHeader)
+            out.write(longHeader)
+            out.write(nameBytes)
+            val pad = (512 - (nameBytes.size % 512)) % 512
+            if (pad > 0) out.write(ByteArray(pad))
+            shortName = name.takeLast(100)
+        }
+    }
+    val header = ByteArray(512)
+    put(header, 0, 100, shortName)
+    putOctal(header, 100, 8, if (isDirectory) 0b111101101 else 0b110100100)
+    putOctal(header, 108, 8, 0)
+    putOctal(header, 116, 8, 0)
+    putOctal(header, 124, 12, if (isDirectory) 0 else size)
+    putOctal(header, 136, 12, System.currentTimeMillis() / 1000)
+    header[156] = if (isDirectory) '5'.code.toByte() else '0'.code.toByte()
+    put(header, 257, 6, "ustar")
+    put(header, 263, 2, "00")
+    if (prefix.isNotEmpty()) put(header, 345, 155, prefix)
+    finishTarChecksum(header)
+    out.write(header)
+}
+
+private fun finishTarChecksum(header: ByteArray) {
+    for (i in 148 until 156) header[i] = ' '.code.toByte()
+    val sum = header.sumOf { it.toInt() and 0xFF }
+    val text = sum.toString(8).padStart(6, '0')
+    val bytes = text.toByteArray(Charsets.US_ASCII)
+    System.arraycopy(bytes, 0, header, 148, 6)
+    header[154] = 0
+    header[155] = ' '.code.toByte()
+}
+
+/** Creates [path] under [dest] and returns the file to write, or null for a folder. */
+private fun createExtractedFile(
+    context: Context, dest: DocumentFile, path: String, isDirectory: Boolean
+): DocumentFile? {
+    val clean = path.replace('\\', '/')
+    val parts = clean.split('/').filter { it.isNotBlank() && it != "." }
+    require(!clean.startsWith("/") && parts.none { it == ".." }) {
+        "Unsafe archive path rejected."
+    }
+    if (parts.isEmpty()) return null
+    var parent = dest
+    parts.dropLast(1).forEach { segment ->
+        parent = parent.findFile(segment)?.takeIf { it.isDirectory }
+            ?: parent.createDirectory(segment)
+            ?: error("Could not create folder $segment")
+    }
+    if (isDirectory) {
+        parent.findFile(parts.last()) ?: parent.createDirectory(parts.last())
+        return null
+    }
+    return parent.createFile("application/octet-stream", parts.last())
+        ?: error("Could not create ${parts.last()}")
+}
+
+private fun extractTarStream(
+    context: Context, input: InputStream, dest: DocumentFile,
+    onProgress: (Int) -> Unit
+): Int {
+    var extracted = 0
+    var pendingLongName: String? = null
+    var pendingPaxPath: String? = null
+    val header = ByteArray(512)
+    fun readFully(buffer: ByteArray): Int {
+        var read = 0
+        while (read < buffer.size) {
+            val n = input.read(buffer, read, buffer.size - read)
+            if (n <= 0) break
+            read += n
+        }
+        return read
+    }
+    fun field(offset: Int, length: Int): String =
+        String(header, offset, length, Charsets.UTF_8).trim('\u0000', ' ')
+    while (true) {
+        if (readFully(header) < 512) break
+        if (header.all { it == 0.toByte() }) break
+        val sizeText = field(124, 12).trim()
+        val size = if (sizeText.isEmpty()) 0L else sizeText.toLongOrNull(8)
+            ?: error("This TAR archive is damaged.")
+        require(size in 0..(8L * 1024 * 1024 * 1024)) {
+            "This TAR archive is damaged."
+        }
+        val type = header[156].toInt().toChar()
+        val prefix = field(345, 155)
+        val baseName = field(0, 100)
+        val entryName = pendingPaxPath ?: pendingLongName
+            ?: if (prefix.isNotEmpty()) "$prefix/$baseName" else baseName
+        pendingLongName = null
+        pendingPaxPath = null
+        val padded = ((size + 511) / 512) * 512
+        when (type) {
+            'L' -> {
+                require(size <= 1_000_000) { "This TAR archive is damaged." }
+                val data = ByteArray(size.toInt())
+                readFully(data)
+                pendingLongName = String(data, Charsets.UTF_8).trim('\u0000')
+                skipFully(input, padded - size)
+            }
+            'x', 'g' -> {
+                require(size <= 1_000_000) { "This TAR archive is damaged." }
+                val data = ByteArray(size.toInt())
+                readFully(data)
+                skipFully(input, padded - size)
+                if (type == 'x') {
+                    val text = String(data, Charsets.UTF_8)
+                    val marker = " path="
+                    val at = text.indexOf(marker)
+                    if (at >= 0) {
+                        pendingPaxPath = text.substring(at + marker.length)
+                            .substringBefore('\n').trim()
+                    }
+                }
+            }
+            '5' -> {
+                createExtractedFile(context, dest, entryName, isDirectory = true)
+                skipFully(input, padded)
+            }
+            '0', '\u0000', '7' -> {
+                val outFile = createExtractedFile(context, dest, entryName, isDirectory = false)
+                if (outFile != null) {
+                    context.contentResolver.openOutputStream(outFile.uri)?.use { output ->
+                        copyExactly(input, output, size)
+                    } ?: error("Could not write extracted file.")
+                    extracted++
+                    onProgress(extracted)
+                } else {
+                    skipFully(input, size)
+                }
+                skipFully(input, padded - size)
+            }
+            else -> skipFully(input, padded)
+        }
+    }
+    return extracted
+}
+
+private fun skipFully(input: InputStream, count: Long) {
+    var left = count
+    val buffer = ByteArray(64 * 1024)
+    while (left > 0) {
+        val skipped = input.skip(left)
+        if (skipped > 0) {
+            left -= skipped
+        } else {
+            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+            if (n <= 0) break
+            left -= n
+        }
+    }
+}
+
+private fun copyExactly(input: InputStream, output: OutputStream, count: Long) {
+    var left = count
+    val buffer = ByteArray(64 * 1024)
+    while (left > 0) {
+        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+        if (n <= 0) error("This archive ends early and is damaged.")
+        output.write(buffer, 0, n)
+        left -= n
+    }
+}
+
+/**
+ * Unpacks ZIP, TAR, TAR.GZ/TGZ, single-file GZ, 7z and RAR
+ * (RAR4 via junrar; RAR5 reported honestly) into [dest].
+ */
+
+private fun copyArchiveToTemp(context: Context, uri: Uri): File {
+    val temp = File.createTempFile("telecloud-archive", ".bin", context.cacheDir)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        temp.outputStream().use { input.copyTo(it) }
+    } ?: error("Could not read this archive.")
+    return temp
+}
+
+private fun extractSevenZ(
+    context: Context, uri: Uri, dest: DocumentFile,
+    onProgress: (Int) -> Unit
+): Int {
+    val temp = copyArchiveToTemp(context, uri)
+    try {
+        var extracted = 0
+        SevenZFile(temp).use { sevenZ ->
+            while (true) {
+                val entry = sevenZ.nextEntry ?: break
+                val outFile = createExtractedFile(
+                    context, dest, entry.name, entry.isDirectory
+                )
+                if (outFile != null) {
+                    context.contentResolver.openOutputStream(outFile.uri)?.use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = sevenZ.read(buffer)
+                            if (n <= 0) break
+                            output.write(buffer, 0, n)
+                        }
+                    } ?: error("Could not write extracted file.")
+                    extracted++
+                    onProgress(extracted)
+                }
+            }
+        }
+        return extracted
+    } finally {
+        temp.delete()
+    }
+}
+
+private fun extractRar(
+    context: Context, uri: Uri, dest: DocumentFile,
+    onProgress: (Int) -> Unit
+): Int {
+    val temp = copyArchiveToTemp(context, uri)
+    try {
+        var extracted = 0
+        Archive(temp).use { archive ->
+            while (true) {
+                val header = archive.nextFileHeader() ?: break
+                val entryName = header.fileNameString ?: continue
+                val outFile = createExtractedFile(
+                    context, dest, entryName, header.isDirectory
+                )
+                if (outFile != null) {
+                    context.contentResolver.openOutputStream(outFile.uri)?.use { output ->
+                        archive.extractFile(header, output)
+                    } ?: error("Could not write extracted file.")
+                    extracted++
+                    onProgress(extracted)
+                }
+            }
+        }
+        return extracted
+    } catch (e: Exception) {
+        if (e.message?.contains("RAR5", ignoreCase = true) == true ||
+            e.javaClass.simpleName.contains("Rar", ignoreCase = true)
+        ) {
+            error("This RAR archive uses a format this build cannot extract yet.")
+        }
+        throw e
+    } finally {
+        temp.delete()
+    }
+}
+
+private fun extractArchive(
+    context: Context, uri: Uri, name: String, dest: DocumentFile,
+    onProgress: (Int) -> Unit
+): Int {
+    val lower = name.lowercase()
+    val magic = ByteArray(8)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        var read = 0
+        while (read < magic.size) {
+            val n = input.read(magic, read, magic.size - read)
+            if (n <= 0) break
+            read += n
+        }
+    } ?: error("Could not read this archive.")
+    fun startsWith(vararg bytes: Int): Boolean =
+        bytes.indices.all { (magic[it].toInt() and 0xFF) == bytes[it] }
+    when {
+        startsWith(0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C) || lower.endsWith(".7z") ->
+            return extractSevenZ(context, uri, dest, onProgress)
+        startsWith(0x52, 0x61, 0x72, 0x21) || lower.endsWith(".rar") ->
+            return extractRar(context, uri, dest, onProgress)
+    }
+    val raw = context.contentResolver.openInputStream(uri)
+        ?: error("Could not read this archive.")
+    return BufferedInputStream(raw).use { buffered ->
+        when {
+            startsWith(0x50, 0x4B) || lower.endsWith(".zip") -> {
+                var extracted = 0
+                ZipInputStream(buffered).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        val outFile = createExtractedFile(
+                            context, dest, entry.name, entry.isDirectory
+                        )
+                        if (outFile != null) {
+                            context.contentResolver.openOutputStream(outFile.uri)?.use { output ->
+                                zis.copyTo(output)
+                            } ?: error("Could not write extracted file.")
+                            extracted++
+                            onProgress(extracted)
+                        }
+                        zis.closeEntry()
+                    }
+                }
+                extracted
+            }
+            startsWith(0x1F, 0x8B) || lower.endsWith(".gz") || lower.endsWith(".tgz") -> {
+                if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
+                    extractTarStream(context, GZIPInputStream(buffered), dest, onProgress)
+                } else {
+                    val outName = name.removeSuffix(".gz").removeSuffix(".GZ")
+                        .ifBlank { "extracted-file" }
+                    val outFile = createExtractedFile(context, dest, outName, false)
+                        ?: error("Could not create $outName")
+                    context.contentResolver.openOutputStream(outFile.uri)?.use { output ->
+                        GZIPInputStream(buffered).use { it.copyTo(output) }
+                    } ?: error("Could not write extracted file.")
+                    onProgress(1)
+                    1
+                }
+            }
+            lower.endsWith(".tar") -> extractTarStream(context, buffered, dest, onProgress)
+            else -> error("This file is not a ZIP, TAR, TAR.GZ or GZ archive.")
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ToolsScreen(
     animationsEnabled: Boolean = true,
@@ -255,11 +711,15 @@ fun ToolsScreen(
         }
     }
 
+    var compressSheetOpen by remember { mutableStateOf(false) }
+    var compressFormat by remember { mutableStateOf(ArchiveFormat.ZIP) }
+
     val destinationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { destUri ->
-        val zipUri = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
-            .getString("pending_zip", null)?.let(Uri::parse)
-        if (destUri != null && zipUri != null) {
-            busy = true; busyLabel = "Extracting archive…"; progressFraction = null
+        val toolsPrefs = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+        val archiveUri = toolsPrefs.getString("pending_archive", null)?.let(Uri::parse)
+        val archiveName = toolsPrefs.getString("pending_archive_name", null) ?: "archive"
+        if (destUri != null && archiveUri != null) {
+            busy = true; busyLabel = "Unpacking $archiveName…"; progressFraction = null
             scope.launch {
                 try {
                     val count = withContext(Dispatchers.IO) {
@@ -269,117 +729,101 @@ fun ToolsScreen(
                         )
                         val dest = DocumentFile.fromTreeUri(context, destUri)
                             ?: error("Destination folder is unavailable.")
-                        var extracted = 0
-                        context.contentResolver.openInputStream(zipUri)?.use { raw ->
-                            ZipInputStream(raw).use { zis ->
-                                while (true) {
-                                    val entry = zis.nextEntry ?: break
-                                    val clean = entry.name.replace('\\', '/')
-                                    val parts = clean.split('/').filter { it.isNotBlank() && it != "." }
-                                    require(!clean.startsWith("/") && parts.none { it == ".." }) {
-                                        "Unsafe archive path rejected."
-                                    }
-                                    if (parts.isNotEmpty()) {
-                                        var parent = dest
-                                        parts.dropLast(1).forEach { segment ->
-                                            parent = parent.findFile(segment)?.takeIf { it.isDirectory }
-                                                ?: parent.createDirectory(segment)
-                                                ?: error("Could not create folder $segment")
-                                        }
-                                        if (entry.isDirectory) {
-                                            parent.findFile(parts.last()) ?: parent.createDirectory(parts.last())
-                                        } else {
-                                            val out = parent.createFile("application/octet-stream", parts.last())
-                                                ?: error("Could not create ${parts.last()}")
-                                            context.contentResolver.openOutputStream(out.uri)?.use { output ->
-                                                zis.copyTo(output)
-                                            } ?: error("Could not write extracted file.")
-                                            extracted++
-                                            withContext(Dispatchers.Main) {
-                                                busyLabel = "Extracted $extracted files…"
-                                            }
-                                        }
-                                    }
-                                    zis.closeEntry()
-                                }
-                            }
-                        } ?: error("Could not read ZIP archive.")
-                        extracted
+                        extractArchive(context, archiveUri, archiveName, dest) { done ->
+                            busyLabel = "Extracted $done files…"
+                        }
                     }
                     status = "Extracted $count files successfully."
-                    Toast.makeText(context, "Extracted $count files", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Extracted into Download", Toast.LENGTH_SHORT).show()
                 } catch (e: Exception) {
                     status = "Extraction failed: ${e.message ?: "unknown error"}"
+                    Toast.makeText(
+                        context, e.message ?: "Extraction failed", Toast.LENGTH_LONG
+                    ).show()
                 } finally {
-                    context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
-                        .edit().remove("pending_zip").apply()
+                    toolsPrefs.edit()
+                        .remove("pending_archive").remove("pending_archive_name").apply()
                     busy = false
                 }
             }
         }
     }
-    val extractPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { zipUri ->
-        if (zipUri != null) {
-            status = "Choose a destination folder to extract the archive."
-            context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
-                .edit().putString("pending_zip", zipUri.toString()).apply()
-            destinationPicker.launch(null)
-        }
-    }
-    val createZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { outUri ->
-        if (outUri != null) {
-            busy = true; busyLabel = "Compressing…"; progressFraction = 0f
-            scope.launch {
-                try {
-                    val count = withContext(Dispatchers.IO) {
-                        val encoded = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
-                            .getString("zip_uris", "").orEmpty()
-                        val uris = encoded.split("|").filter { it.isNotBlank() }
-                            .map { Uri.parse(Uri.decode(it)) }
-                        context.contentResolver.openOutputStream(outUri)?.use { raw ->
-                            ZipOutputStream(raw).use { zos ->
-                                val usedNames = mutableSetOf<String>()
-                                uris.forEachIndexed { index, uri ->
-                                    var name = displayName(context, uri) ?: "file_${index + 1}"
-                                    if (!usedNames.add(name)) {
-                                        val base = name.substringBeforeLast('.', name)
-                                        val ext = name.substringAfterLast('.', "")
-                                        name = if (ext.isBlank()) "${base}_${index + 1}"
-                                        else "${base}_${index + 1}.$ext"
-                                        usedNames.add(name)
-                                    }
-                                    withContext(Dispatchers.Main) {
-                                        busyLabel = "Compressing ${uris.size} files… ${(index * 100 / maxOf(1, uris.size))}%"
-                                        progressFraction = if (uris.isEmpty()) 1f
-                                        else index.toFloat() / uris.size.toFloat()
-                                    }
-                                    zos.putNextEntry(ZipEntry(name))
-                                    context.contentResolver.openInputStream(uri)?.use { it.copyTo(zos) }
-                                        ?: error("Could not read $name")
-                                    zos.closeEntry()
-                                }
-                            }
-                        } ?: error("Could not create ZIP file.")
-                        uris.size
-                    }
-                    progressFraction = 1f
-                    status = "Archive saved with $count files."
-                    Toast.makeText(context, "Archive saved", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    status = "Compression failed: ${e.message ?: "unknown error"}"
-                } finally {
-                    context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
-                        .edit().remove("zip_uris").apply()
-                    busy = false
-                }
+    val extractPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { archiveUri ->
+        if (archiveUri != null) {
+            val name = displayName(context, archiveUri) ?: "archive"
+            run {
+                status = "Choose a destination folder to extract the archive."
+                context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit()
+                    .putString("pending_archive", archiveUri.toString())
+                    .putString("pending_archive_name", name).apply()
+                destinationPicker.launch(null)
             }
         }
     }
+    fun handleCreateArchive(outUri: Uri?) {
+        if (outUri == null) return
+        val format = compressFormat
+        busy = true; busyLabel = "Compressing…"; progressFraction = 0f
+        scope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val encoded = context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                        .getString("archive_uris", "").orEmpty()
+                    val uris = encoded.split("|").filter { it.isNotBlank() }
+                        .map { Uri.parse(Uri.decode(it)) }
+                    context.contentResolver.openOutputStream(outUri)?.use { raw ->
+                        writeArchive(context, uris, format, raw) { done ->
+                            busyLabel = "Compressing ${uris.size} files… " +
+                                "${if (uris.isEmpty()) 100 else done * 100 / uris.size}%"
+                            progressFraction = if (uris.isEmpty()) 1f
+                            else done.toFloat() / uris.size.toFloat()
+                        }
+                    } ?: error("Could not create the archive file.")
+                    uris.size
+                }
+                progressFraction = 1f
+                status = "Archive saved with $count files."
+                Toast.makeText(context, "Archive saved to Download", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                status = "Compression failed: ${e.message ?: "unknown error"}"
+            } finally {
+                context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE)
+                    .edit().remove("archive_uris").apply()
+                busy = false
+            }
+        }
+    }
+    val createZipPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { handleCreateArchive(it) }
+    val createTarPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/x-tar")
+    ) { handleCreateArchive(it) }
+    val createTarGzPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/gzip")
+    ) { handleCreateArchive(it) }
+    val createGzPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/gzip")
+    ) { handleCreateArchive(it) }
     val compressPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit()
-                .putString("zip_uris", uris.joinToString("|") { Uri.encode(it.toString()) }).apply()
-            createZipPicker.launch("telecloud_archive.zip")
+            if (compressFormat == ArchiveFormat.GZ && uris.size > 1) {
+                status = "GZIP holds one file. Pick TAR.GZ for several files."
+                Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+            } else {
+                context.getSharedPreferences("telecloud_tools", Context.MODE_PRIVATE).edit()
+                    .putString("archive_uris", uris.joinToString("|") { Uri.encode(it.toString()) })
+                    .apply()
+                when (compressFormat) {
+                    ArchiveFormat.ZIP -> createZipPicker.launch("telecloud-archive.zip")
+                    ArchiveFormat.TAR -> createTarPicker.launch("telecloud-archive.tar")
+                    ArchiveFormat.TAR_GZ -> createTarGzPicker.launch("telecloud-archive.tar.gz")
+                    ArchiveFormat.GZ -> {
+                        val base = displayName(context, uris.first()) ?: "telecloud-file"
+                        createGzPicker.launch("$base.gz")
+                    }
+                }
+            }
         }
     }
     val downloadsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -429,14 +873,14 @@ fun ToolsScreen(
                         .sortedByDescending { it.size }
                 }
             }
-            "Duplicates" -> runScan("Scanning files…") {
+            "Duplicates" -> runScan("Looking through your files…") {
                 val all = withContext(Dispatchers.IO) { scanRoot(context, rootUri, true) }
                 val sameSize = all.filter { it.size > 0 }.groupBy { it.size }.values.filter { it.size > 1 }
                 val candidates = sameSize.flatten()
                 val hashed = mutableListOf<Pair<String, ToolEntry>>()
                 candidates.forEachIndexed { i, entry ->
                     withContext(Dispatchers.Main) {
-                        busyLabel = "Comparing ${i + 1} of ${candidates.size}"
+                        busyLabel = "Looking through your files…"
                         progressFraction = if (candidates.isEmpty()) 1f
                         else (i + 1).toFloat() / candidates.size.toFloat()
                     }
@@ -448,7 +892,7 @@ fun ToolsScreen(
                     .sortedByDescending { group -> group.first().size * (group.size - 1) }
                 entries = duplicateGroups.flatten()
             }
-            "Hidden files" -> runScan("Scanning for hidden files…") {
+            "Hidden files" -> runScan("Looking through your files…") {
                 entries = withContext(Dispatchers.IO) {
                     scanRoot(context, rootUri, true)
                         .filter { it.relativePath.split('/').any { part -> part.startsWith(".") } }
@@ -461,8 +905,8 @@ fun ToolsScreen(
                 }
             }
             "Downloads" -> onOpenDownloads()
-            "Compress" -> compressPicker.launch(arrayOf("*/*"))
-            "Extract" -> extractPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+            "Compress" -> compressSheetOpen = true
+            "Extract" -> extractPicker.launch(arrayOf("*/*"))
             else -> Unit
         }
     }
@@ -494,8 +938,8 @@ fun ToolsScreen(
                     .padding(horizontal = 16.dp).padding(bottom = 184.dp)
             ) {
                 HandHeading("Tools", Modifier.padding(top = 20.dp), size = 27)
-                Text("Free up space and manage your files", color = TcMutedNow, fontSize = 13.5.sp)
-                Spacer(Modifier.height(16.dp))
+                Text("Free up space and manage your files", color = TcMutedNow, fontSize = 14.5.sp)
+                Spacer(Modifier.height(18.dp))
                 // Dark storage analyzer card
                 var analyzerEntered by remember { mutableStateOf(!animationsEnabled) }
                 LaunchedEffect(Unit) { analyzerEntered = true }
@@ -568,10 +1012,33 @@ fun ToolsScreen(
                 }
                 if (busy) {
                     Spacer(Modifier.height(14.dp))
-                    WhiteCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text(busyLabel.ifBlank { "Working…" }, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Spacer(Modifier.height(8.dp))
+                    var progressEntered by remember { mutableStateOf(!animationsEnabled) }
+                    LaunchedEffect(Unit) { progressEntered = true }
+                    val progressRise by animateFloatAsState(
+                        if (progressEntered) 1f else 0f,
+                        tween(if (animationsEnabled) 400 else 0, easing = TcEase),
+                        label = "progressRise"
+                    )
+                    WhiteCard(
+                        Modifier.fillMaxWidth().graphicsLayer {
+                            alpha = progressRise
+                            translationY = (1f - progressRise) * 12f
+                        },
+                        radius = 24.dp
+                    ) {
+                        Column(Modifier.padding(horizontal = 20.dp, vertical = 17.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    color = TcInkNow, strokeWidth = 3.5.dp,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Spacer(Modifier.width(13.dp))
+                                Text(
+                                    busyLabel.ifBlank { "Working…" },
+                                    fontSize = 18.sp, color = tcCurrentPalette().ink
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
                             val fraction = progressFraction
                             if (fraction != null) {
                                 LinearProgressIndicator(
@@ -595,11 +1062,11 @@ fun ToolsScreen(
         } else {
             Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
+                    Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 18.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     BlackCircleButton(Icons.Default.ArrowBack, "Back", { page = null; status = null })
-                    Spacer(Modifier.width(14.dp))
+                    Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         HandHeading(
                             if (currentPage == "Storage analyzer") "Storage" else currentPage,
@@ -629,27 +1096,37 @@ fun ToolsScreen(
                             else -> null
                         }
                         if (subtitle != null) {
-                            Text(subtitle, color = TcMutedNow, fontSize = 13.5.sp)
+                            Text(
+                                subtitle, color = TcMutedNow,
+                                fontSize = if (currentPage == "Storage analyzer") 14.5.sp else 17.sp
+                            )
                         }
                     }
                     if (currentPage in listOf("Large files", "Storage analyzer")) {
-                        BlackCircleButton(Icons.Default.Refresh, "Rescan", {
-                            openTool(currentPage)
-                            if (currentPage == "Large files") {
-                                Toast.makeText(
-                                    context, "Large files list is up to date",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                            if (currentPage == "Storage analyzer") {
-                                Toast.makeText(
-                                    context,
+                        var refreshTurns by remember { mutableIntStateOf(0) }
+                        val refreshRotation by animateFloatAsState(
+                            refreshTurns * 360f,
+                            tween(if (animationsEnabled) 800 else 0),
+                            label = "refreshRotation"
+                        )
+                        BlackCircleButton(
+                            Icons.Default.Refresh, "Rescan",
+                            {
+                                refreshTurns++
+                                openTool(currentPage)
+                                val message = if (currentPage == "Large files") {
+                                    "Large files list is up to date"
+                                } else {
                                     "Storage is up to date · " +
-                                        "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        })
+                                        "${tcFormatSize((storage.total - storage.used).coerceAtLeast(0L))} free"
+                                }
+                                scope.launch {
+                                    delay(if (animationsEnabled) 850 else 0)
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.graphicsLayer { rotationZ = refreshRotation }
+                        )
                     }
                 }
                 if (busy) {
@@ -765,6 +1242,66 @@ fun ToolsScreen(
             }
         }
     }
+
+    if (compressSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { compressSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+            containerColor = TcSheetNow,
+            dragHandle = null
+        ) {
+            TcWindowBackdropBlur()
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .size(width = 46.dp, height = 5.dp)
+                        .clip(CircleShape).background(Color(0xFFD3DCE5))
+                )
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Compress files", fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold, color = tcCurrentPalette().ink
+                )
+                Text(
+                    "Tap files to select, then zip them into Download",
+                    fontSize = 15.5.sp, lineHeight = 22.sp, color = TcMutedNow,
+                    modifier = Modifier.padding(bottom = 14.dp)
+                )
+                ToolActRow(
+                    Icons.Default.Archive, "ZIP", "Zip files into Download"
+                ) {
+                    compressFormat = ArchiveFormat.ZIP
+                    compressSheetOpen = false
+                    compressPicker.launch(arrayOf("*/*"))
+                }
+                ToolActRow(
+                    Icons.Default.Archive, "TAR", "Bundle files into a tar archive"
+                ) {
+                    compressFormat = ArchiveFormat.TAR
+                    compressSheetOpen = false
+                    compressPicker.launch(arrayOf("*/*"))
+                }
+                ToolActRow(
+                    Icons.Default.Archive, "TAR.GZ", "Tar archive with gzip compression"
+                ) {
+                    compressFormat = ArchiveFormat.TAR_GZ
+                    compressSheetOpen = false
+                    compressPicker.launch(arrayOf("*/*"))
+                }
+                ToolActRow(
+                    Icons.Default.Archive, "GZIP", "Compress one file"
+                ) {
+                    compressFormat = ArchiveFormat.GZ
+                    compressSheetOpen = false
+                    compressPicker.launch(arrayOf("*/*"))
+                }
+            }
+        }
+    }
 }
 
 private fun tcDisplayName(context: Context, name: String): String {
@@ -773,11 +1310,58 @@ private fun tcDisplayName(context: Context, name: String): String {
     return if (showExt) name else name.substringBeforeLast('.', name).ifBlank { name }
 }
 
+
+/** Bottom sheet action row, UI file .actrow geometry. */
+@Composable
+private fun ToolActRow(
+    icon: ImageVector, title: String, subtitle: String,
+    danger: Boolean = false, onClick: () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .pressScaleClick(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(42.dp).clip(RoundedCornerShape(15.dp))
+                .background(
+                    if (palette.dark) Color.White.copy(alpha = 0.08f)
+                    else Color(0xFFEEF1F5)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                icon, null,
+                tint = if (danger) TcRed else palette.ink,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+        Spacer(Modifier.width(15.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title, fontSize = 17.sp, lineHeight = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (danger) TcRed else palette.ink
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle, fontSize = 14.sp, lineHeight = 18.sp,
+                    color = palette.muted,
+                    modifier = Modifier.padding(top = 1.dp)
+                )
+            }
+        }
+    }
+    HorizontalDivider(color = palette.ink.copy(alpha = 0.09f))
+}
+
 @Composable
 private fun ToolCard(rows: List<ToolRow>, onClick: (String) -> Unit) {
     val palette = tcCurrentPalette()
-    WhiteCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 17.dp, vertical = 4.dp)) {
+    WhiteCard(Modifier.fillMaxWidth(), radius = 27.dp) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             rows.forEachIndexed { index, item ->
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 64.dp)
@@ -848,21 +1432,26 @@ private fun EntryList(
             }
         }
         entries.isEmpty() -> EmptyState(Icons.Default.CheckCircle, emptyTitle, emptySubtitle)
-        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.fillMaxSize()) {
             items(entries, key = { it.file.uri.toString() }) { entry ->
-                WhiteCard(Modifier.fillMaxWidth()) {
+                WhiteCard(Modifier.fillMaxWidth(), radius = 24.dp) {
                     Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         FileTypeBadge(entry.name, false)
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(15.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(tcDisplayName(context, entry.name), maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                tcDisplayName(context, entry.name), maxLines = 1,
+                                fontSize = 18.5.sp, lineHeight = 21.sp,
+                                color = tcCurrentPalette().ink
+                            )
                             Text(
                                 if (showFullPaths) "${tcFormatSize(entry.size)} · ${entry.relativePath}"
                                 else tcFormatSize(entry.size),
-                                color = TcMutedNow, fontSize = 12.sp, maxLines = 2
+                                color = TcMutedNow, fontSize = 14.5.sp, maxLines = 2
                             )
                         }
                         IconButton(onClick = {
@@ -939,36 +1528,40 @@ private fun DuplicatesPage(
                 contentAlignment = Alignment.Center
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Remove all extra copies · ${tcFormatSize(reclaimable)}",
-                        color = TcSelectedFgNow, fontWeight = FontWeight.SemiBold, fontSize = 15.sp
+                    Icon(
+                        Icons.Default.Delete, null, tint = TcSelectedFgNow,
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(10.dp))
-                    Box(
-                        Modifier.size(30.dp).clip(CircleShape).background(TcCardNow),
-                        contentAlignment = Alignment.Center
-                    ) { Icon(Icons.Default.Delete, null, tint = TcInkNow, modifier = Modifier.size(17.dp)) }
+                    Text(
+                        "Remove all extra copies · ${tcFormatSize(reclaimable)}",
+                        color = TcSelectedFgNow, fontSize = 16.sp
+                    )
                 }
             }
-            Spacer(Modifier.height(14.dp))
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
+            Spacer(Modifier.height(16.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
                 items(groups, key = { it.first().file.uri.toString() }) { group ->
                     WhiteCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(14.dp)) {
+                        Column(
+                            Modifier.padding(
+                                start = 17.dp, end = 17.dp, top = 16.dp, bottom = 8.dp
+                            )
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     "${group.size} copies · ${tcFormatSize(group.first().size)} each",
-                                    color = TcMutedNow, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                    fontSize = 19.sp, color = tcCurrentPalette().ink,
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(onClick = {
                                     if (confirmBeforeDeleting) confirmGroup = group
                                     else onRemove(group.drop(1))
-                                }) { Text("Keep one") }
+                                }) { Text("Keep one", color = TcMutedNow, fontSize = 16.sp) }
                             }
                             Text(
                                 "${tcFormatSize(group.first().size * (group.size - 1))} reclaimable",
-                                color = TcMutedNow, fontSize = 13.sp,
+                                color = TcMutedNow, fontSize = 15.sp,
                                 modifier = Modifier.padding(bottom = 6.dp)
                             )
                             group.forEachIndexed { index, entry ->
@@ -976,13 +1569,13 @@ private fun DuplicatesPage(
                                     Modifier.fillMaxWidth().padding(vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    FileTypeBadge(entry.name, false, size = 44)
-                                    Spacer(Modifier.width(10.dp))
+                                    FileTypeBadge(entry.name, false, size = 50)
+                                    Spacer(Modifier.width(15.dp))
                                     Column(Modifier.weight(1f)) {
-                                        Text(tcDisplayName(context, entry.name), maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                        Text(tcDisplayName(context, entry.name), maxLines = 1, fontSize = 18.5.sp, lineHeight = 21.sp, color = tcCurrentPalette().ink)
                                         Text(
                                             if (showFullPaths) entry.relativePath else tcFormatSize(entry.size),
-                                            color = TcMutedNow, fontSize = 12.sp, maxLines = 1
+                                            color = TcMutedNow, fontSize = 14.5.sp, maxLines = 1
                                         )
                                     }
                                     if (index == 0) {
@@ -1076,7 +1669,7 @@ private fun ToolsSectionLabel(text: String) {
     Text(
         text, color = TcMutedNow, fontSize = 15.5.sp,
         fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 11.dp)
+        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 10.dp)
     )
 }
 
@@ -1245,8 +1838,8 @@ private fun StorageAnalyzerPage(
         }
 
         ToolsSectionLabel("By type")
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 17.dp, vertical = 4.dp)) {
+        WhiteCard(Modifier.fillMaxWidth(), radius = 27.dp) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 kinds.forEachIndexed { index, kind ->
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 64.dp)
@@ -1303,8 +1896,8 @@ private fun StorageAnalyzerPage(
             }
         }
         val largestFolders = folderSizes.toList().sortedByDescending { it.second }.take(6)
-        WhiteCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 17.dp, vertical = 4.dp)) {
+        WhiteCard(Modifier.fillMaxWidth(), radius = 27.dp) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 if (largestFolders.isEmpty()) {
                     Text(
                         "No subfolders with files were found.",
@@ -1433,23 +2026,28 @@ private fun DownloadsPage(downloadsUri: Uri?, onPick: () -> Unit) {
     when {
         files == null -> LoadingState("Loading Downloads…")
         files!!.isEmpty() -> EmptyState(Icons.Default.Download, "Downloads is empty", "Nothing was found in this folder.")
-        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.fillMaxSize()) {
             items(files!!, key = { it.uri.toString() }) { file ->
-                WhiteCard(Modifier.fillMaxWidth(), onClick = {
+                WhiteCard(Modifier.fillMaxWidth(), radius = 24.dp, onClick = {
                     if (file.isDirectory) stack = stack + file
                     else openDocument(context, file.uri, file.type)
                 }) {
                     Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         FileTypeBadge(file.name, file.isDirectory)
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(15.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(tcDisplayName(context, file.name ?: "Unnamed"), maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                tcDisplayName(context, file.name ?: "Unnamed"), maxLines = 1,
+                                fontSize = 18.5.sp, lineHeight = 21.sp,
+                                color = tcCurrentPalette().ink
+                            )
                             Text(
                                 if (file.isDirectory) "Folder" else tcFormatSize(file.length()),
-                                color = TcMutedNow, fontSize = 12.sp
+                                color = TcMutedNow, fontSize = 14.5.sp
                             )
                         }
                         Icon(
@@ -1492,20 +2090,25 @@ private fun RecycleBinPage(
             Icons.Default.DeleteOutline, "Recycle bin is empty",
             "Deleted files stay here for 30 days before they are gone for good."
         )
-        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+        else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.fillMaxSize()) {
             items(items!!, key = { it.storedName }) { item ->
-                WhiteCard(Modifier.fillMaxWidth()) {
+                WhiteCard(Modifier.fillMaxWidth(), radius = 24.dp) {
                     Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         FileTypeBadge(item.originalName, false)
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(15.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(tcDisplayName(context, item.originalName), maxLines = 1, fontWeight = FontWeight.Medium)
+                            Text(
+                                tcDisplayName(context, item.originalName), maxLines = 1,
+                                fontSize = 18.5.sp, lineHeight = 21.sp,
+                                color = tcCurrentPalette().ink
+                            )
                             Text(
                                 "${tcFormatSize(item.size)} · deleted ${dateFormat.format(Date(item.deletedAt))} · ${item.daysLeft} days left",
-                                color = TcMutedNow, fontSize = 12.sp, maxLines = 2
+                                color = TcMutedNow, fontSize = 14.5.sp, maxLines = 2
                             )
                         }
                         TextButton(onClick = {
@@ -1547,14 +2150,15 @@ private fun RecycleBinPage(
         Spacer(Modifier.height(6.dp))
         Box(
             Modifier.fillMaxWidth()
+                .border(1.5.dp, TcRed.copy(alpha = 0.42f), CircleShape)
                 .clip(CircleShape)
-                .background(TcCardNow)
+                .background(Color.White.copy(alpha = 0.6f))
                 .pressScaleClick(pressedScale = 0.97f) { confirmEmptyBin = true }
-                .padding(vertical = 14.dp),
+                .padding(vertical = 12.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                "Empty recycle bin", color = TcRed, fontSize = 15.5.sp,
+                "Empty recycle bin", color = TcRed, fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
             )
         }
@@ -1611,13 +2215,116 @@ private fun RecycleBinPage(
 
 private data class InstalledApp(
     val name: String, val packageName: String, val version: String,
-    val sizeBytes: Long, val sourceDir: String
+    val sizeBytes: Long, val sourceDir: String, val isSystem: Boolean = false
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+    var selectedApp by remember { mutableStateOf<InstalledApp?>(null) }
+    var pendingDownload by remember { mutableStateOf<InstalledApp?>(null) }
+
+    // Android 9 and below cannot write Download through MediaStore,
+    // so the system save picker is the honest route there.
+    val saveApkPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { outUri ->
+        val app = pendingDownload
+        pendingDownload = null
+        if (outUri != null && app != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(outUri)?.use { output ->
+                            File(app.sourceDir).inputStream().use { it.copyTo(output) }
+                        } != null
+                    } catch (_: Exception) { false }
+                }
+                Toast.makeText(
+                    context,
+                    if (ok) "Downloaded to Download folder"
+                    else "This APK could not be saved.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun shareApk(app: InstalledApp) {
+        try {
+            val apkUri = FileProvider.getUriForFile(
+                context, context.packageName + ".fileprovider", File(app.sourceDir)
+            )
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, apkUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(send, "Share APK"))
+        } catch (_: Exception) {
+            Toast.makeText(context, "This APK cannot be shared.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openAppInfo(app: InstalledApp) {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${app.packageName}")
+                )
+            )
+        } catch (_: Exception) {
+            Toast.makeText(context, "App info is unavailable.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun downloadApk(app: InstalledApp) {
+        if (Build.VERSION.SDK_INT < 29) {
+            pendingDownload = app
+            saveApkPicker.launch("${app.name.replace(" ", "")}.apk")
+            return
+        }
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, "${app.name.replace(" ", "")}.apk")
+                        put(
+                            MediaStore.Downloads.MIME_TYPE,
+                            "application/vnd.android.package-archive"
+                        )
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = context.contentResolver.insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                    ) ?: return@withContext false
+                    val written = context.contentResolver.openOutputStream(uri)?.use { output ->
+                        File(app.sourceDir).inputStream().use { it.copyTo(output) }
+                    } != null
+                    if (written) {
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        context.contentResolver.update(uri, values, null, null)
+                    } else {
+                        context.contentResolver.delete(uri, null, null)
+                    }
+                    written
+                } catch (_: Exception) { false }
+            }
+            Toast.makeText(
+                context,
+                if (ok) "Downloaded to Download folder"
+                else "This APK could not be saved to Download.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     LaunchedEffect(Unit) {
         apps = withContext(Dispatchers.IO) {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1629,12 +2336,15 @@ private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
                         context.packageManager.getPackageInfo(pkg, 0).versionName ?: "-"
                     } catch (_: Exception) { "-" }
                     val sourceDir = info.activityInfo.applicationInfo.sourceDir.orEmpty()
+                    val isSystem = (info.activityInfo.applicationInfo.flags and
+                        android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
                     InstalledApp(
                         name = info.loadLabel(context.packageManager).toString(),
                         packageName = pkg,
                         version = version,
                         sizeBytes = try { File(sourceDir).length() } catch (_: Exception) { 0L },
-                        sourceDir = sourceDir
+                        sourceDir = sourceDir,
+                        isSystem = isSystem
                     )
                 }
                 .sortedBy { it.name.lowercase() }
@@ -1642,62 +2352,140 @@ private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
     }
     LaunchedEffect(apps) { apps?.let { onCount(it.size) } }
     when {
-        apps == null -> LoadingState("Looking through your apps…")
+        apps == null -> LoadingState("Looking through your files…")
         apps!!.isEmpty() -> EmptyState(Icons.Default.Android, "No apps found", "Android did not report any launchable apps.")
         else -> {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.fillMaxSize()) {
                 items(apps!!, key = { it.packageName }) { app ->
-                    WhiteCard(Modifier.fillMaxWidth(), onClick = {
-                        val launch = context.packageManager
-                            .getLaunchIntentForPackage(app.packageName)
-                        if (launch != null) context.startActivity(launch)
-                        else Toast.makeText(
-                            context, "This app cannot be opened from here.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }) {
+                    WhiteCard(
+                        Modifier.fillMaxWidth(),
+                        onClick = { selectedApp = app },
+                        radius = 24.dp
+                    ) {
                         Row(
-                            Modifier.fillMaxWidth().padding(12.dp),
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             AppIcon(app.packageName)
-                            Spacer(Modifier.width(12.dp))
+                            Spacer(Modifier.width(15.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(app.name, fontWeight = FontWeight.Medium, maxLines = 1)
                                 Text(
-                                    "v${app.version} · ${tcFormatSize(app.sizeBytes)}",
-                                    color = TcMutedNow, fontSize = 12.sp, maxLines = 1
+                                    app.name, fontSize = 18.5.sp, lineHeight = 21.sp,
+                                    maxLines = 1, color = tcCurrentPalette().ink
+                                )
+                                Text(
+                                    "v${app.version} · ${tcFormatSize(app.sizeBytes)}" +
+                                        if (app.isSystem) " · System" else "",
+                                    color = TcMutedNow, fontSize = 14.5.sp, maxLines = 1
                                 )
                             }
-                            IconButton(onClick = {
-                                try {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.parse("package:${app.packageName}")
-                                        )
-                                    )
-                                } catch (_: Exception) {
-                                    Toast.makeText(context, "App info is unavailable.", Toast.LENGTH_SHORT).show()
-                                }
-                            }) { Icon(Icons.Default.Info, "App info", tint = TcMutedNow) }
-                            IconButton(onClick = {
-                                try {
-                                    val apkUri = FileProvider.getUriForFile(
-                                        context, context.packageName + ".fileprovider", File(app.sourceDir)
-                                    )
-                                    val send = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/vnd.android.package-archive"
-                                        putExtra(Intent.EXTRA_STREAM, apkUri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(send, "Share APK"))
-                                } catch (_: Exception) {
-                                    Toast.makeText(context, "This APK cannot be shared.", Toast.LENGTH_SHORT).show()
-                                }
-                            }) { Icon(Icons.Default.Share, "Share APK", tint = TcMutedNow) }
+                            IconButton(
+                                onClick = { openAppInfo(app) },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Info, "App info",
+                                    tint = TcMutedNow, modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { shareApk(app) },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Share, "Share APK",
+                                    tint = TcMutedNow, modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    selectedApp?.let { app ->
+        ModalBottomSheet(
+            onDismissRequest = { selectedApp = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
+            containerColor = TcSheetNow,
+            dragHandle = null
+        ) {
+            TcWindowBackdropBlur()
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .size(width = 46.dp, height = 5.dp)
+                        .clip(CircleShape).background(Color(0xFFD3DCE5))
+                )
+                Spacer(Modifier.height(16.dp))
+                // UI file .apkhead: 62 icon r17, name 21, meta 15, gap 15.
+                Row(
+                    Modifier.padding(horizontal = 2.dp).padding(bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AppIcon(app.packageName, size = 62, corner = 17)
+                    Spacer(Modifier.width(15.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "${app.name}.apk", fontSize = 21.sp, lineHeight = 24.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tcCurrentPalette().ink
+                        )
+                        Text(
+                            "v${app.version} · ${tcFormatSize(app.sizeBytes)} · APK",
+                            fontSize = 15.sp, color = TcMutedNow,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                    }
+                }
+                ToolActRow(Icons.Default.PlayArrow, "Open app", "") {
+                    selectedApp = null
+                    val launch = context.packageManager
+                        .getLaunchIntentForPackage(app.packageName)
+                    if (launch != null) context.startActivity(launch)
+                    else Toast.makeText(
+                        context, "This app cannot be opened from here.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                ToolActRow(Icons.Default.Share, "Share APK", "Send the installer file") {
+                    selectedApp = null
+                    shareApk(app)
+                }
+                ToolActRow(
+                    Icons.Default.Download, "Download APK",
+                    "Save ${app.name}.apk in Download"
+                ) {
+                    selectedApp = null
+                    downloadApk(app)
+                }
+                ToolActRow(
+                    Icons.Default.Info, "App info",
+                    "Version, storage and permissions"
+                ) {
+                    selectedApp = null
+                    openAppInfo(app)
+                }
+                ToolActRow(
+                    Icons.Default.Delete, "Clear app cache",
+                    "Frees space, keeps your data"
+                ) {
+                    selectedApp = null
+                    // Android does not let one app clear another app
+                    // cache. Open its system page, where Storage has
+                    // the real Clear cache button, and say so.
+                    Toast.makeText(
+                        context,
+                        "Android keeps cache clearing in app info. Open Storage there.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openAppInfo(app)
                 }
             }
         }
@@ -1705,7 +2493,7 @@ private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
 }
 
 @Composable
-private fun AppIcon(packageName: String) {
+private fun AppIcon(packageName: String, size: Int = 50, corner: Int = 15) {
     val context = LocalContext.current
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, packageName) {
         value = withContext(Dispatchers.IO) {
@@ -1723,10 +2511,10 @@ private fun AppIcon(packageName: String) {
     }
     val bmp = bitmap
     if (bmp != null) {
-        Image(bmp, null, modifier = Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)))
+        Image(bmp, null, modifier = Modifier.size(size.dp).clip(RoundedCornerShape(corner.dp)))
     } else {
         Box(
-            Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(TcSegmentTrackNow),
+            Modifier.size(size.dp).clip(RoundedCornerShape(corner.dp)).background(TcSegmentTrackNow),
             contentAlignment = Alignment.Center
         ) { Icon(Icons.Default.Android, null, tint = TcBlue) }
     }
