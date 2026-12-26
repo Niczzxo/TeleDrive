@@ -361,8 +361,7 @@ fun GalleryScreen(onBack: () -> Unit) {
         }
     }
     if (confirmDeleteSelected) {
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { confirmDeleteSelected = false },
             title = {
                 TcWindowBackdropBlur()
@@ -530,7 +529,7 @@ fun GalleryScreen(onBack: () -> Unit) {
         }
 
     Box(Modifier.fillMaxSize()) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -1206,7 +1205,7 @@ fun PeopleScreen(onBack: () -> Unit) {
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())) {
         Row(
             Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1439,7 +1438,7 @@ private fun PersonDetail(
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(bottom = tcScreenBottomPadding())) {
         // Pale gradient detail header with oval cover, like the UI file:
         // #d7e3ef to #e6edf4, ink name, muted count, white circle buttons.
         Column(
@@ -1493,8 +1492,7 @@ private fun PersonDetail(
     }
 
     longPressed?.let { photo ->
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { longPressed = null },
             title = { TcWindowBackdropBlur(); Text("This photo", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1667,8 +1665,7 @@ private fun PersonDetail(
                 }
             }
         }
-        "rename" -> AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        "rename" -> TcAlertDialog(
             onDismissRequest = { sheet = null },
             title = { TcWindowBackdropBlur(); Text("Rename person", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1693,8 +1690,7 @@ private fun PersonDetail(
                 TextButton(onClick = { sheet = null }) { Text("Cancel", color = TcMutedNow) }
             }
         )
-        "hide" -> AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        "hide" -> TcAlertDialog(
             onDismissRequest = { sheet = null },
             title = { TcWindowBackdropBlur(); Text("Hide this person?", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = { Text("They disappear from People. Photos are not deleted.", color = TcMutedNow) },
@@ -1762,7 +1758,7 @@ private fun FaceGroupingSettingsScreen(
     ) { androidx.compose.foundation.ScrollState(0) }
     Column(
         Modifier.fillMaxSize().verticalScroll(faceScrollState)
-            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             WhiteCircleButton(Icons.Default.ArrowBack, "Back", onBack)
@@ -1847,8 +1843,7 @@ private fun FaceGroupingSettingsScreen(
         }
     }
     if (confirmClear) {
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { TcWindowBackdropBlur(); Text("Clear face scan results?") },
             text = { Text("People groups are removed. Photos stay untouched.") },
@@ -1879,7 +1874,7 @@ fun StarredScreen(onBack: () -> Unit) {
             }.filter { it.isNotBlank() }
         } catch (_: Exception) { emptyList() }
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = tcScreenBottomPadding())) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))

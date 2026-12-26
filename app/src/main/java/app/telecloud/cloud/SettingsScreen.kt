@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -29,8 +28,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -168,6 +165,11 @@ fun SettingsScreen(
         return
     }
 
+    // Bottom padding stays 184, not the UI file settings 116
+    // (HTML 1774): the nav overlay is 12 + 64 = 76 tall and the
+    // miniplayer adds 10 + 63 above it (149 total), so at 116 the
+    // last row would sit under the miniplayer with no scroll room
+    // to clear it. 184 leaves ~35 clear above the miniplayer.
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(bottom = 184.dp)
@@ -389,10 +391,56 @@ fun SettingsScreen(
         }
 
         SettingsLabel("TeleCloud storage in Telegram")
-        TeleCloudStorageSetupCard(
-            telegramConnected = telegramConnected,
-            onConnectTelegram = onConnectTelegram
-        )
+        // Extra section (not in the UI file): function unchanged,
+        // presented as a UI file .setrow glass row (radius 23,
+        // padding 12 by 16, 10 below, 42dp icon tile radius 14,
+        // title 17.5 / subtitle 14) so it sits with the other
+        // Settings rows instead of as a foreign card. The setup
+        // card itself lives in CloudScreens.kt; only its frame
+        // here is restyled. Baki for that sector: the card's own
+        // WhiteCard + 88dp bottom padding (CloudScreens.kt) should
+        // drop so this reads as one row, not a card in a card.
+        Box(
+            Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                .tcGlassSurface(RoundedCornerShape(23.dp))
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (palette.dark) Color.White.copy(alpha = 0.08f)
+                                else Color.White.copy(alpha = 0.55f)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Send, null, tint = palette.ink,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "TeleCloud storage in Telegram",
+                            fontSize = 17.5.sp, lineHeight = 21.sp,
+                            fontWeight = FontWeight.Bold, color = palette.ink
+                        )
+                        Text(
+                            "Groups, topics and the TeleCloud tab",
+                            fontSize = 14.sp, lineHeight = 18.sp,
+                            color = palette.muted
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                TeleCloudStorageSetupCard(
+                    telegramConnected = telegramConnected,
+                    onConnectTelegram = onConnectTelegram
+                )
+            }
+        }
 
         SettingsLabel("Storage")
         SettingsGlassRow(
@@ -481,230 +529,249 @@ fun SettingsScreen(
     }
 
     if (responsibilityOpen) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { responsibilityOpen = false },
-            title = {
-                TcWindowBackdropBlur()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(54.dp).clip(RoundedCornerShape(17.dp))
-                            .background(Color(0xFFFBE8CD)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Default.Shield, null,
-                            tint = Color(0xFFE07F13), modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(14.dp))
-                    Text(
-                        "Your Telegram account, your responsibility",
-                        fontSize = 19.5.sp, lineHeight = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            text = { ResponsibilityBullets() },
-            confirmButton = {
-                TcBlackPill(
-                    text = "I understand",
-                    onClick = {
-                        responsibilityOpen = false
-                        settings.responsibilityShown = true
-                    },
-                    modifier = Modifier.fillMaxWidth()
+        // UI file respDialog: pale amber icon 58, title 21, green
+        // check bullets, black pill 18 below; copy unchanged.
+        TcDialog(onDismissRequest = { responsibilityOpen = false }) {
+            Box(
+                Modifier.size(58.dp).clip(RoundedCornerShape(17.dp))
+                    .background(Color(0xFFFDF3E3)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Shield, null,
+                    tint = Color(0xFFA86A08), modifier = Modifier.size(30.dp)
                 )
             }
-        )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Your Telegram account, your responsibility",
+                fontSize = 21.sp, lineHeight = 26.sp,
+                fontWeight = FontWeight.ExtraBold, color = palette.ink,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+            ResponsibilityBullets()
+            Spacer(Modifier.height(18.dp))
+            TcBlackPill(
+                text = "I understand",
+                onClick = {
+                    responsibilityOpen = false
+                    settings.responsibilityShown = true
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 
     if (themeSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { themeSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-            containerColor = TcSheetNow,
-            dragHandle = null
+        TcBottomSheetDialog(
+            onDismiss = { themeSheetOpen = false }
         ) {
-            TcWindowBackdropBlur()
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
-            ) {
-                Text(
-                    "Theme", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold,
-                    color = palette.ink
-                )
-                Text(
-                    "Paper / Silver Glass is the finish; this is light or dark",
-                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
-                    modifier = Modifier.padding(bottom = 14.dp)
-                )
-                listOf(
-                    "Light" to null,
-                    "Dark" to null,
-                    "System default" to "Follows your phone (demo: light)"
-                ).forEach { (mode, sub) ->
-                    SettingsGlassRow(
-                        icon = when (mode) {
-                            "Light" -> Icons.Default.AutoAwesome
-                            "Dark" -> Icons.Default.DarkMode
-                            else -> Icons.Default.PhoneAndroid
-                        },
-                        title = mode,
-                        subtitle = sub ?: "",
-                        onClick = {
-                            themeMode = mode; settings.themeMode = mode
-                            themeSheetOpen = false
-                            onAppearanceChanged()
-                            toast("Theme: $mode")
-                        },
-                        trailing = {
-                            if (themeMode == mode) {
-                                Box(
-                                    Modifier.size(30.dp).clip(CircleShape)
-                                        .background(TcSelectedNow),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Default.Check, null,
-                                        tint = TcSelectedFgNow,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+            Text(
+                "Theme", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold,
+                color = palette.ink
+            )
+            Text(
+                "Paper / Silver Glass is the finish; this is light or dark",
+                fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            listOf(
+                "Light" to null,
+                "Dark" to null,
+                "System default" to "Follows your phone (demo: light)"
+            ).forEach { (mode, sub) ->
+                SettingsGlassRow(
+                    icon = when (mode) {
+                        "Light" -> Icons.Default.AutoAwesome
+                        "Dark" -> Icons.Default.DarkMode
+                        else -> Icons.Default.PhoneAndroid
+                    },
+                    title = mode,
+                    subtitle = sub ?: "",
+                    onClick = {
+                        themeMode = mode; settings.themeMode = mode
+                        themeSheetOpen = false
+                        onAppearanceChanged()
+                        toast("Theme: $mode")
+                    },
+                    trailing = {
+                        if (themeMode == mode) {
+                            Box(
+                                Modifier.size(30.dp).clip(CircleShape)
+                                    .background(TcSelectedNow),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Check, null,
+                                    tint = TcSelectedFgNow,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
-                    )
-                }
+                    }
+                )
             }
         }
     }
 
     if (pinStep != null) {
         val confirming = pinStep == "confirm"
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
+        fun submitPin() {
+            when {
+                pinStep == "locknow" -> {
+                    if (settings.checkAppLockPin(pinEntry)) {
+                        pinStep = null; pinEntry = ""; firstPin = ""
+                        toast("Unlocked")
+                    } else {
+                        toast("Wrong PIN, try again")
+                        pinEntry = ""
+                    }
+                }
+                pinStep == "off" -> {
+                    if (settings.checkAppLockPin(pinEntry)) {
+                        appLock = false; settings.appLock = false
+                        settings.setAppLockPin(null)
+                        pinStep = null; pinEntry = ""; firstPin = ""
+                        toast("App lock off")
+                    } else {
+                        toast("Wrong PIN, try again")
+                        pinEntry = ""
+                    }
+                }
+                pinEntry.length < 4 -> toast("PIN must be at least 4 digits")
+                !confirming -> {
+                    firstPin = pinEntry; pinEntry = ""; pinStep = "confirm"
+                }
+                pinEntry != firstPin -> {
+                    toast("PINs do not match, try again")
+                    pinEntry = ""; firstPin = ""; pinStep = "set"
+                }
+                else -> {
+                    settings.setAppLockPin(pinEntry)
+                    appLock = true; settings.appLock = true
+                    pinStep = null; pinEntry = ""; firstPin = ""
+                    appLockSheetOpen = true
+                }
+            }
+        }
+        // UI file pinwrap: lock tile 56 radius 19, title 21,
+        // dlg-sub, pindots, pinpad 60dp keys gap 12, Cancel below.
+        // Existing PINs may be 4-8 digits, so the dots grow past
+        // the UI file's 4 and an explicit confirm pill stays;
+        // the pad itself is the HTML one (TcPinPad/TcPinDots).
+        TcDialog(
             onDismissRequest = { pinStep = null; pinEntry = ""; firstPin = "" },
-            title = {
-                TcWindowBackdropBlur()
+            opaquePinSurface = true
+        ) {
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    Modifier.size(56.dp).clip(RoundedCornerShape(19.dp))
+                        .background(Brush.linearGradient(palette.darkGlass)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.Lock, null, tint = Color.White,
+                        modifier = Modifier.size(27.dp)
+                    )
+                }
+                Spacer(Modifier.height(11.dp))
                 Text(
                     when {
                         pinStep == "locknow" -> "TeleCloud locked"
                         pinStep == "off" -> "Turn off app lock"
                         confirming -> "Confirm your PIN"
                         else -> "Set app lock PIN"
-                    }
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        when {
-                            pinStep == "locknow" -> "Enter your PIN to unlock"
-                            pinStep == "off" -> "Enter your PIN to confirm."
-                            confirming -> "Enter the same PIN again to turn app lock on."
-                            else -> "Choose a PIN to open TeleCloud. Use at least 4 digits."
-                        },
-                        fontSize = 14.sp, lineHeight = 20.sp
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    OutlinedTextField(
-                        value = pinEntry,
-                        onValueChange = { value ->
-                            pinEntry = value.filter { it.isDigit() }.take(8)
-                        },
-                        label = { Text("PIN") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    when {
-                        pinStep == "locknow" -> {
-                            if (settings.checkAppLockPin(pinEntry)) {
-                                pinStep = null; pinEntry = ""; firstPin = ""
-                                toast("Unlocked")
-                            } else {
-                                toast("Wrong PIN, try again")
-                                pinEntry = ""
-                            }
-                        }
-                        pinStep == "off" -> {
-                            if (settings.checkAppLockPin(pinEntry)) {
-                                appLock = false; settings.appLock = false
-                                settings.setAppLockPin(null)
-                                pinStep = null; pinEntry = ""; firstPin = ""
-                                toast("App lock off")
-                            } else {
-                                toast("Wrong PIN, try again")
-                                pinEntry = ""
-                            }
-                        }
-                        pinEntry.length < 4 -> toast("PIN must be at least 4 digits")
-                        !confirming -> {
-                            firstPin = pinEntry; pinEntry = ""; pinStep = "confirm"
-                        }
-                        pinEntry != firstPin -> {
-                            toast("PINs do not match, try again")
-                            pinEntry = ""; firstPin = ""; pinStep = "set"
-                        }
-                        else -> {
-                            settings.setAppLockPin(pinEntry)
-                            appLock = true; settings.appLock = true
-                            pinStep = null; pinEntry = ""; firstPin = ""
-                            appLockSheetOpen = true
-                        }
-                    }
-                }) { Text(when { pinStep == "locknow" -> "Unlock"; pinStep == "off" -> "Turn off"; confirming -> "Turn on"; else -> "Continue" }) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    pinStep = null; pinEntry = ""; firstPin = ""
-                }) { Text("Cancel") }
-            }
-        )
-    }
-
-    if (appLockSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { appLockSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-            containerColor = TcSheetNow,
-            dragHandle = null
-        ) {
-            TcWindowBackdropBlur()
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
-            ) {
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally)
-                        .size(width = 46.dp, height = 5.dp)
-                        .clip(CircleShape).background(Color(0xFFD3DCE5))
-                )
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    "App lock is on", fontSize = 20.sp,
+                    },
+                    fontSize = 21.sp, lineHeight = 26.sp,
                     fontWeight = FontWeight.ExtraBold, color = palette.ink
                 )
                 Text(
-                    "TeleCloud will ask for your PIN when it opens",
-                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
-                    modifier = Modifier.padding(bottom = 14.dp)
+                    when {
+                        pinStep == "locknow" -> "Enter your PIN to unlock"
+                        pinStep == "off" -> "Enter your PIN to confirm."
+                        confirming -> "Enter the same PIN again to turn app lock on."
+                        else -> "Choose a PIN to open TeleCloud. Use at least 4 digits."
+                    },
+                    fontSize = 15.5.sp, lineHeight = 22.sp,
+                    color = palette.muted,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
-                SettingsActRow(Icons.Default.Lock, "Lock now", "Try the lock screen") {
-                    appLockSheetOpen = false
-                    pinEntry = ""; firstPin = ""; pinStep = "locknow"
+                TcPinDots(
+                    filled = pinEntry.length,
+                    total = maxOf(4, pinEntry.length),
+                    modifier = Modifier.padding(top = 14.dp, bottom = 17.dp)
+                )
+                TcPinPad(
+                    onDigit = { digit ->
+                        if (pinEntry.length < 8) pinEntry += digit.toString()
+                    },
+                    onBackspace = { pinEntry = pinEntry.dropLast(1) }
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp)
+                ) {
+                    Box(
+                        Modifier.weight(1f).height(50.dp)
+                            .tcPressableGlass(
+                                CircleShape,
+                                { pinStep = null; pinEntry = ""; firstPin = "" },
+                                small = true,
+                                fillColors = listOf(
+                                    Color.White.copy(
+                                        alpha = if (palette.dark) 0.10f else 0.55f
+                                    ),
+                                    Color.White.copy(
+                                        alpha = if (palette.dark) 0.10f else 0.55f
+                                    )
+                                ),
+                                pressedScale = 0.97f
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "Cancel", color = palette.ink, fontSize = 16.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    TcBlackPill(
+                        text = when {
+                            pinStep == "locknow" -> "Unlock"
+                            pinStep == "off" -> "Turn off"
+                            confirming -> "Turn on"
+                            else -> "Continue"
+                        },
+                        onClick = { submitPin() },
+                        enabled = pinEntry.length >= 4,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
-                SettingsActRow(Icons.Default.Check, "Done", "") {
-                    appLockSheetOpen = false
-                }
+            }
+        }
+    }
+
+    if (appLockSheetOpen) {
+        TcBottomSheetDialog(
+            onDismiss = { appLockSheetOpen = false }
+        ) {
+            Text(
+                "App lock is on", fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold, color = palette.ink
+            )
+            Text(
+                "TeleCloud will ask for your PIN when it opens",
+                fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            SettingsActRow(Icons.Default.Lock, "Lock now", "Try the lock screen") {
+                appLockSheetOpen = false
+                pinEntry = ""; firstPin = ""; pinStep = "locknow"
+            }
+            SettingsActRow(Icons.Default.Check, "Done", "") {
+                appLockSheetOpen = false
             }
         }
     }
@@ -756,6 +823,11 @@ private fun SettingsInfoPage(
         "support" -> "Replies appear in the app"
         else -> "Anyone with the link can download"
     }
+    // Bottom padding stays 184, not the UI file settings 116
+    // (HTML 1774): the nav overlay is 12 + 64 = 76 tall and the
+    // miniplayer adds 10 + 63 above it (149 total), so at 116 the
+    // last row would sit under the miniplayer with no scroll room
+    // to clear it. 184 leaves ~35 clear above the miniplayer.
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(bottom = 184.dp)
@@ -900,46 +972,30 @@ private fun SettingsInfoPage(
     }
 
     if (fileLinkSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { fileLinkSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-            containerColor = TcSheetNow,
-            dragHandle = null
+        TcBottomSheetDialog(
+            onDismiss = { fileLinkSheetOpen = false }
         ) {
-            TcWindowBackdropBlur()
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+            Text(
+                "Create file link", fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold, color = palette.ink
+            )
+            Text(
+                "File links are not available yet. Anyone with the link " +
+                    "can download needs a TeleCloud server or bot to host " +
+                    "the link, and this build has neither. Share the file " +
+                    "itself instead.",
+                fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            SettingsActRow(
+                Icons.Default.Share, "Share a file",
+                "Send the file with any app"
             ) {
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally)
-                        .size(width = 46.dp, height = 5.dp)
-                        .clip(CircleShape).background(Color(0xFFD3DCE5))
-                )
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    "Create file link", fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold, color = palette.ink
-                )
-                Text(
-                    "File links are not available yet. Anyone with the link " +
-                        "can download needs a TeleCloud server or bot to host " +
-                        "the link, and this build has neither. Share the file " +
-                        "itself instead.",
-                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted,
-                    modifier = Modifier.padding(bottom = 14.dp)
-                )
-                SettingsActRow(
-                    Icons.Default.Share, "Share a file",
-                    "Send the file with any app"
-                ) {
-                    fileLinkSheetOpen = false
-                    shareFilePicker.launch(arrayOf("*/*"))
-                }
-                SettingsActRow(Icons.Default.Check, "Done", "") {
-                    fileLinkSheetOpen = false
-                }
+                fileLinkSheetOpen = false
+                shareFilePicker.launch(arrayOf("*/*"))
+            }
+            SettingsActRow(Icons.Default.Check, "Done", "") {
+                fileLinkSheetOpen = false
             }
         }
     }

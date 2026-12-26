@@ -933,6 +933,11 @@ fun ToolsScreen(
         label = "toolsPage"
     ) { currentPage ->
         if (currentPage == null) {
+            // Bottom padding stays 184, not the UI file tools 112
+            // (HTML 1670): nav overlay 12 + 64 = 76, miniplayer
+            // adds 10 + 63 above it (149 total), so at 112 the last
+            // row would sit under the miniplayer. 184 leaves ~35
+            // clear above it.
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp).padding(bottom = 184.dp)
@@ -1060,6 +1065,11 @@ fun ToolsScreen(
                 }
             }
         } else {
+            // Bottom padding stays 184, not the UI file tools 112
+            // (HTML 1670): nav overlay 12 + 64 = 76, miniplayer
+            // adds 10 + 63 above it (149 total), so at 112 the last
+            // row would sit under the miniplayer. 184 leaves ~35
+            // clear above it.
             Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
                 Row(
                     Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 18.dp),
@@ -1244,61 +1254,43 @@ fun ToolsScreen(
     }
 
     if (compressSheetOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { compressSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-            containerColor = TcSheetNow,
-            dragHandle = null
-        ) {
-            TcWindowBackdropBlur()
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+        TcBottomSheetDialog(onDismiss = { compressSheetOpen = false }) {
+            Text(
+                "Compress files", fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold, color = tcCurrentPalette().ink
+            )
+            Text(
+                "Tap files to select, then zip them into Download",
+                fontSize = 15.5.sp, lineHeight = 22.sp, color = TcMutedNow,
+                modifier = Modifier.padding(bottom = 14.dp)
+            )
+            ToolActRow(
+                Icons.Default.Archive, "ZIP", "Zip files into Download"
             ) {
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally)
-                        .size(width = 46.dp, height = 5.dp)
-                        .clip(CircleShape).background(Color(0xFFD3DCE5))
-                )
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    "Compress files", fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold, color = tcCurrentPalette().ink
-                )
-                Text(
-                    "Tap files to select, then zip them into Download",
-                    fontSize = 15.5.sp, lineHeight = 22.sp, color = TcMutedNow,
-                    modifier = Modifier.padding(bottom = 14.dp)
-                )
-                ToolActRow(
-                    Icons.Default.Archive, "ZIP", "Zip files into Download"
-                ) {
-                    compressFormat = ArchiveFormat.ZIP
-                    compressSheetOpen = false
-                    compressPicker.launch(arrayOf("*/*"))
-                }
-                ToolActRow(
-                    Icons.Default.Archive, "TAR", "Bundle files into a tar archive"
-                ) {
-                    compressFormat = ArchiveFormat.TAR
-                    compressSheetOpen = false
-                    compressPicker.launch(arrayOf("*/*"))
-                }
-                ToolActRow(
-                    Icons.Default.Archive, "TAR.GZ", "Tar archive with gzip compression"
-                ) {
-                    compressFormat = ArchiveFormat.TAR_GZ
-                    compressSheetOpen = false
-                    compressPicker.launch(arrayOf("*/*"))
-                }
-                ToolActRow(
-                    Icons.Default.Archive, "GZIP", "Compress one file"
-                ) {
-                    compressFormat = ArchiveFormat.GZ
-                    compressSheetOpen = false
-                    compressPicker.launch(arrayOf("*/*"))
-                }
+                compressFormat = ArchiveFormat.ZIP
+                compressSheetOpen = false
+                compressPicker.launch(arrayOf("*/*"))
+            }
+            ToolActRow(
+                Icons.Default.Archive, "TAR", "Bundle files into a tar archive"
+            ) {
+                compressFormat = ArchiveFormat.TAR
+                compressSheetOpen = false
+                compressPicker.launch(arrayOf("*/*"))
+            }
+            ToolActRow(
+                Icons.Default.Archive, "TAR.GZ", "Tar archive with gzip compression"
+            ) {
+                compressFormat = ArchiveFormat.TAR_GZ
+                compressSheetOpen = false
+                compressPicker.launch(arrayOf("*/*"))
+            }
+            ToolActRow(
+                Icons.Default.Archive, "GZIP", "Compress one file"
+            ) {
+                compressFormat = ArchiveFormat.GZ
+                compressSheetOpen = false
+                compressPicker.launch(arrayOf("*/*"))
             }
         }
     }
@@ -1465,25 +1457,16 @@ private fun EntryList(
         }
     }
     pendingDelete?.let { entry ->
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { pendingDelete = null },
-            title = { TcWindowBackdropBlur(); Text(if (useRecycleBin) "Move to Recycle bin?" else "Delete permanently?") },
-            text = {
-                Text(
-                    if (useRecycleBin) {
-                        "\"${entry.name}\" (${tcFormatSize(entry.size)}) will be kept in the Recycle bin for 30 days."
-                    } else {
-                        "\"${entry.name}\" (${tcFormatSize(entry.size)}) will be deleted permanently. This cannot be undone."
-                    }
-                )
+        TcConfirmDialog(
+            title = if (useRecycleBin) "Move to Recycle bin?" else "Delete permanently?",
+            message = if (useRecycleBin) {
+                "\"${entry.name}\" (${tcFormatSize(entry.size)}) will be kept in the Recycle bin for 30 days."
+            } else {
+                "\"${entry.name}\" (${tcFormatSize(entry.size)}) will be deleted permanently. This cannot be undone."
             },
-            confirmButton = {
-                TextButton(onClick = { pendingDelete = null; onDelete(entry) }) {
-                    Text(if (useRecycleBin) "Move" else "Delete", color = Color(0xFFB3261E))
-                }
-            },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
+            confirmLabel = if (useRecycleBin) "Move" else "Delete",
+            onDismiss = { pendingDelete = null },
+            onConfirm = { pendingDelete = null; onDelete(entry) }
         )
     }
 }
@@ -1597,69 +1580,42 @@ private fun DuplicatesPage(
         }
     }
     if (confirmAll) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { confirmAll = false },
-            title = { TcWindowBackdropBlur(); Text("Remove extra copies?") },
-            text = {
-                Text(
-                    if (useRecycleBin) {
-                        "${extraCopies.size} extra copies (${tcFormatSize(reclaimable)}) will move to the Recycle bin. One copy of each file is kept."
-                    } else {
-                        "${extraCopies.size} extra copies (${tcFormatSize(reclaimable)}) will be deleted permanently. One copy of each file is kept."
-                    }
-                )
+        TcConfirmDialog(
+            title = "Remove extra copies?",
+            message = if (useRecycleBin) {
+                "${extraCopies.size} extra copies (${tcFormatSize(reclaimable)}) will move to the Recycle bin. One copy of each file is kept."
+            } else {
+                "${extraCopies.size} extra copies (${tcFormatSize(reclaimable)}) will be deleted permanently. One copy of each file is kept."
             },
-            confirmButton = {
-                TextButton(onClick = { confirmAll = false; onRemove(extraCopies) }) {
-                    Text("Remove", color = Color(0xFFB3261E))
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmAll = false }) { Text("Cancel") } }
+            confirmLabel = "Remove",
+            onDismiss = { confirmAll = false },
+            onConfirm = { confirmAll = false; onRemove(extraCopies) }
         )
     }
     confirmGroup?.let { group ->
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { confirmGroup = null },
-            title = { TcWindowBackdropBlur(); Text("Keep one copy?") },
-            text = {
-                Text(
-                    if (useRecycleBin) {
-                        "${group.size - 1} extra copies will move to the Recycle bin. The first copy is kept."
-                    } else {
-                        "${group.size - 1} extra copies will be deleted permanently. The first copy is kept."
-                    }
-                )
+        TcConfirmDialog(
+            title = "Keep one copy?",
+            message = if (useRecycleBin) {
+                "${group.size - 1} extra copies will move to the Recycle bin. The first copy is kept."
+            } else {
+                "${group.size - 1} extra copies will be deleted permanently. The first copy is kept."
             },
-            confirmButton = {
-                TextButton(onClick = { confirmGroup = null; onRemove(group.drop(1)) }) {
-                    Text("Keep one", color = Color(0xFFB3261E))
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmGroup = null }) { Text("Cancel") } }
+            confirmLabel = "Keep one",
+            onDismiss = { confirmGroup = null },
+            onConfirm = { confirmGroup = null; onRemove(group.drop(1)) }
         )
     }
     confirmEntry?.let { entry ->
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { confirmEntry = null },
-            title = { TcWindowBackdropBlur(); Text("Delete this copy?") },
-            text = {
-                Text(
-                    if (useRecycleBin) {
-                        "\"${entry.name}\" will move to the Recycle bin. The original stays."
-                    } else {
-                        "\"${entry.name}\" will be deleted permanently. The original stays."
-                    }
-                )
+        TcConfirmDialog(
+            title = "Delete this copy?",
+            message = if (useRecycleBin) {
+                "\"${entry.name}\" will move to the Recycle bin. The original stays."
+            } else {
+                "\"${entry.name}\" will be deleted permanently. The original stays."
             },
-            confirmButton = {
-                TextButton(onClick = { confirmEntry = null; onRemove(listOf(entry)) }) {
-                    Text("Delete copy", color = Color(0xFFB3261E))
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmEntry = null }) { Text("Cancel") } }
+            confirmLabel = "Delete copy",
+            onDismiss = { confirmEntry = null },
+            onConfirm = { confirmEntry = null; onRemove(listOf(entry)) }
         )
     }
 }
@@ -2167,48 +2123,36 @@ private fun RecycleBinPage(
         Text(message!!, color = TcGreen, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
     }
     if (confirmEmptyBin) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { confirmEmptyBin = false },
-            title = { TcWindowBackdropBlur(); Text("Empty recycle bin?") },
-            text = {
-                Text(
-                    "All ${items?.size ?: 0} items will be permanently deleted."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmEmptyBin = false
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            items.orEmpty().forEach { recycleBin.deleteForever(it) }
-                        }
-                        message = "Recycle bin emptied"
-                        onChanged()
+        TcConfirmDialog(
+            title = "Empty recycle bin?",
+            message = "All ${items?.size ?: 0} items will be permanently deleted.",
+            confirmLabel = "Empty bin",
+            onDismiss = { confirmEmptyBin = false },
+            onConfirm = {
+                confirmEmptyBin = false
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        items.orEmpty().forEach { recycleBin.deleteForever(it) }
                     }
-                }) { Text("Empty bin", color = Color(0xFFB3261E)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmEmptyBin = false }) { Text("Cancel") }
+                    message = "Recycle bin emptied"
+                    onChanged()
+                }
             }
         )
     }
     pendingDelete?.let { item ->
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcSheetNow,
-            onDismissRequest = { pendingDelete = null },
-            title = { TcWindowBackdropBlur(); Text("Delete permanently?") },
-            text = { Text("\"${item.originalName}\" will be removed forever. This cannot be undone.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    scope.launch {
-                        withContext(Dispatchers.IO) { recycleBin.deleteForever(item) }
-                        onChanged()
-                    }
-                }) { Text("Delete", color = Color(0xFFB3261E)) }
-            },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
+        TcConfirmDialog(
+            title = "Delete permanently?",
+            message = "\"${item.originalName}\" will be removed forever. This cannot be undone.",
+            confirmLabel = "Delete",
+            onDismiss = { pendingDelete = null },
+            onConfirm = {
+                pendingDelete = null
+                scope.launch {
+                    withContext(Dispatchers.IO) { recycleBin.deleteForever(item) }
+                    onChanged()
+                }
+            }
         )
     }
 }
@@ -2406,87 +2350,69 @@ private fun InstalledAppsPage(onCount: (Int) -> Unit = {}) {
     }
 
     selectedApp?.let { app ->
-        ModalBottomSheet(
-            onDismissRequest = { selectedApp = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-            containerColor = TcSheetNow,
-            dragHandle = null
-        ) {
-            TcWindowBackdropBlur()
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 30.dp)
+        TcBottomSheetDialog(onDismiss = { selectedApp = null }) {
+            // UI file .apkhead: 62 icon r17, name 21, meta 15, gap 15.
+            Row(
+                Modifier.padding(horizontal = 2.dp).padding(bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally)
-                        .size(width = 46.dp, height = 5.dp)
-                        .clip(CircleShape).background(Color(0xFFD3DCE5))
-                )
-                Spacer(Modifier.height(16.dp))
-                // UI file .apkhead: 62 icon r17, name 21, meta 15, gap 15.
-                Row(
-                    Modifier.padding(horizontal = 2.dp).padding(bottom = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AppIcon(app.packageName, size = 62, corner = 17)
-                    Spacer(Modifier.width(15.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "${app.name}.apk", fontSize = 21.sp, lineHeight = 24.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = tcCurrentPalette().ink
-                        )
-                        Text(
-                            "v${app.version} · ${tcFormatSize(app.sizeBytes)} · APK",
-                            fontSize = 15.sp, color = TcMutedNow,
-                            modifier = Modifier.padding(top = 3.dp)
-                        )
-                    }
+                AppIcon(app.packageName, size = 62, corner = 17)
+                Spacer(Modifier.width(15.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "${app.name}.apk", fontSize = 21.sp, lineHeight = 24.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = tcCurrentPalette().ink
+                    )
+                    Text(
+                        "v${app.version} · ${tcFormatSize(app.sizeBytes)} · APK",
+                        fontSize = 15.sp, color = TcMutedNow,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
                 }
-                ToolActRow(Icons.Default.PlayArrow, "Open app", "") {
-                    selectedApp = null
-                    val launch = context.packageManager
-                        .getLaunchIntentForPackage(app.packageName)
-                    if (launch != null) context.startActivity(launch)
-                    else Toast.makeText(
-                        context, "This app cannot be opened from here.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                ToolActRow(Icons.Default.Share, "Share APK", "Send the installer file") {
-                    selectedApp = null
-                    shareApk(app)
-                }
-                ToolActRow(
-                    Icons.Default.Download, "Download APK",
-                    "Save ${app.name}.apk in Download"
-                ) {
-                    selectedApp = null
-                    downloadApk(app)
-                }
-                ToolActRow(
-                    Icons.Default.Info, "App info",
-                    "Version, storage and permissions"
-                ) {
-                    selectedApp = null
-                    openAppInfo(app)
-                }
-                ToolActRow(
-                    Icons.Default.Delete, "Clear app cache",
-                    "Frees space, keeps your data"
-                ) {
-                    selectedApp = null
-                    // Android does not let one app clear another app
-                    // cache. Open its system page, where Storage has
-                    // the real Clear cache button, and say so.
-                    Toast.makeText(
-                        context,
-                        "Android keeps cache clearing in app info. Open Storage there.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    openAppInfo(app)
-                }
+            }
+            ToolActRow(Icons.Default.PlayArrow, "Open app", "") {
+                selectedApp = null
+                val launch = context.packageManager
+                    .getLaunchIntentForPackage(app.packageName)
+                if (launch != null) context.startActivity(launch)
+                else Toast.makeText(
+                    context, "This app cannot be opened from here.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            ToolActRow(Icons.Default.Share, "Share APK", "Send the installer file") {
+                selectedApp = null
+                shareApk(app)
+            }
+            ToolActRow(
+                Icons.Default.Download, "Download APK",
+                "Save ${app.name}.apk in Download"
+            ) {
+                selectedApp = null
+                downloadApk(app)
+            }
+            ToolActRow(
+                Icons.Default.Info, "App info",
+                "Version, storage and permissions"
+            ) {
+                selectedApp = null
+                openAppInfo(app)
+            }
+            ToolActRow(
+                Icons.Default.Delete, "Clear app cache",
+                "Frees space, keeps your data"
+            ) {
+                selectedApp = null
+                // Android does not let one app clear another app
+                // cache. Open its system page, where Storage has
+                // the real Clear cache button, and say so.
+                Toast.makeText(
+                    context,
+                    "Android keeps cache clearing in app info. Open Storage there.",
+                    Toast.LENGTH_LONG
+                ).show()
+                openAppInfo(app)
             }
         }
     }

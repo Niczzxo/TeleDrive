@@ -985,8 +985,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
 
     playlistTarget?.let { song ->
         var newName by remember { mutableStateOf("") }
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { playlistTarget = null },
             title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {
@@ -1024,8 +1023,7 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
 
     if (creatingPlaylist) {
         var newName by remember { mutableStateOf("") }
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { creatingPlaylist = false },
             title = { TcWindowBackdropBlur(); Text("New playlist", fontWeight = FontWeight.Bold, color = TcInkNow) },
             text = {
@@ -1057,9 +1055,32 @@ fun MusicScreen(controller: MusicController, onBack: () -> Unit, onOpenNowPlayin
     }
 }
 
+/**
+ * Whether the mini player is currently composed above the bottom
+ * nav. MainActivity owns the controller, so screens that only need
+ * bottom clearance read this instead of taking a new parameter:
+ * with no mini player the HTML screen bottom padding is 116
+ * (HTML:2004), with one the last content must also clear the mini
+ * player floating above the nav, which is the existing 184.
+ */
+object TcMiniPlayerPresence {
+    var visible by mutableStateOf(false)
+        internal set
+}
+
+/** HTML screen bottom padding (116, HTML:2004), raised to the
+ *  existing 184 clearance while the mini player is showing. */
+@Composable
+fun tcScreenBottomPadding(): androidx.compose.ui.unit.Dp =
+    if (TcMiniPlayerPresence.visible) 184.dp else 116.dp
+
 @Composable
 fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifier = Modifier) {
     val song = controller.current ?: return
+    DisposableEffect(Unit) {
+        TcMiniPlayerPresence.visible = true
+        onDispose { TcMiniPlayerPresence.visible = false }
+    }
     LaunchedEffect(controller.isPlaying, controller.index) {
         while (true) { controller.refreshPosition(); delay(500) }
     }
@@ -1086,12 +1107,31 @@ fun MiniPlayer(controller: MusicController, onOpen: () -> Unit, modifier: Modifi
             .graphicsLayer { translationY = entryOffset; alpha = entryAlpha }
             .shadow(18.dp, RoundedCornerShape(22.dp), clip = false)
             .clip(RoundedCornerShape(22.dp))
-            .background(
-                Brush.linearGradient(listOf(Color(0xFF101D38), Color(0xFF0A1428)))
-            )
             .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(22.dp))
             .pressScaleClick(onClick = onOpen)
     ) {
+        // True backdrop blur of the screen scrolling underneath,
+        // background layer only (HTML:2580-2591 floating layers
+        // blur 14 saturate 1.5); the fill over it is the HTML
+        // --dark-glass gradient (HTML:622,692). Below API 31 or
+        // with no backdrop source wired, the near-opaque low-end
+        // fill rgba(24,31,41,.97) (HTML:2598) keeps it readable.
+        // Cover, text and buttons are later siblings, never blurred.
+        TcBackdropBlurLayer(
+            shape = RoundedCornerShape(22.dp),
+            fillColors = listOf(
+                Color(0xFF303D4E).copy(alpha = 0.80f),
+                Color(0xFF111720).copy(alpha = 0.86f)
+            ),
+            fallbackFillColors = listOf(
+                Color(0xFF181F29).copy(alpha = 0.97f),
+                Color(0xFF181F29).copy(alpha = 0.97f)
+            ),
+            modifier = Modifier.matchParentSize(),
+            blurRadius = 14.dp,
+            saturation = 1.5f,
+            dark = true
+        )
         Row(
             Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -1428,8 +1468,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     }
 
     if (showQueue) {
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { showQueue = false },
             title = { TcWindowBackdropBlur(); Text("Queue") },
             text = {
@@ -1510,8 +1549,7 @@ fun NowPlayingScreen(controller: MusicController, onClose: () -> Unit) {
     }
     if (showAddPlaylist && song != null) {
         var newName by remember { mutableStateOf("") }
-        AlertDialog(
-            shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+        TcAlertDialog(
             onDismissRequest = { showAddPlaylist = false },
             title = { TcWindowBackdropBlur(); Text("Add to playlist") },
             text = {

@@ -27,18 +27,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +52,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +63,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -270,8 +270,70 @@ internal fun playerSheetColors(darkTheme: Boolean): PlayerSheetColors = if (dark
     )
 }
 
-/** Bottom sheet shell shared by every player sheet in PlayerMenus.kt. */
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Hosts [TcBottomSheet] in its own full-screen dialog window so the
+ * existing call sites keep working wherever they sit in the tree
+ * (inside rows, lazy items, the viewer header): the sheet overlays
+ * the whole screen and the bottom nav exactly like the UI file
+ * z-index 70/71, instead of taking layout space in its parent.
+ * [visible] starts false and flips on first composition so the
+ * HTML sheet-in .44s slide (HTML:454-455,577) actually runs;
+ * closing stays instant, like closeOverlays removing `.show`.
+ * The platform dim is zeroed so it does not stack on the HTML
+ * scrim rgba(18,24,34,.54) that TcBottomSheet draws itself.
+ */
+@Composable
+private fun TcSheetWindow(
+    onDismiss: () -> Unit,
+    showGrab: Boolean,
+    content: @Composable () -> Unit
+) {
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            val previousDim = window?.attributes?.dimAmount
+            if (window != null) {
+                val attrs = window.attributes
+                attrs.dimAmount = 0f
+                window.attributes = attrs
+            }
+            onDispose {
+                if (window != null && previousDim != null) {
+                    val attrs = window.attributes
+                    attrs.dimAmount = previousDim
+                    window.attributes = attrs
+                }
+            }
+        }
+        TcBottomSheet(
+            visible = appeared,
+            onDismiss = onDismiss,
+            showGrab = showGrab,
+            scrollable = true
+        ) { content() }
+    }
+}
+
+/**
+ * Bottom sheet shell shared by every player sheet in PlayerMenus.kt.
+ * Internals are [TcBottomSheet] (HTML `.sheet` .44s sheet-in, scrim,
+ * glass-strong + true backdrop blur); the player-sheet variant only
+ * drops the grab (HTML:3020). Sheet padding is therefore the HTML
+ * sheet 12/20/23 (HTML:1837) instead of the player-sheet 20/22/24
+ * (HTML:3013,3156), top radius 29 instead of 28 and max-height 82%
+ * instead of 93%: TcBottomSheet owns that geometry, and content
+ * scrolls inside it on short screens. Content colours still come
+ * from [playerSheetColors], identical for video and audio.
+ */
 @Composable
 internal fun PlayerSheetScaffold(
     darkTheme: Boolean,
@@ -279,29 +341,10 @@ internal fun PlayerSheetScaffold(
     content: @Composable (PlayerSheetColors) -> Unit
 ) {
     val colors = playerSheetColors(darkTheme)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = colors.solidBackground,
-        contentColor = colors.text,
-        dragHandle = null,
-        scrimColor = Color.Black.copy(alpha = 0.45f)
-    ) {
-        // Backdrop blur only; sheet colours stay identical for video
-        // and audio, in light and dark.
-        TcWindowBackdropBlur()
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                .background(colors.background)
-                .border(1.dp, colors.border, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                .heightIn(max = 920.dp) // HTML max-height:93% (HTML:3013); M3 sheet has no percent cap
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp)
-                .padding(top = 20.dp, bottom = 24.dp)
-        ) {
+    TcSheetWindow(onDismiss = onDismiss, showGrab = false) {
+        // Player-sheet top padding 20 (HTML:3156) over the sheet
+        // 12 top padding TcBottomSheet already applied.
+        Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
             content(colors)
         }
     }
@@ -454,42 +497,78 @@ internal fun TcHtmlSlider(
 }
 
 /**
- * Generic UI-file sheet geometry shared by the gallery, people and
- * music sheets: radius 29 top, grab 46x5, padding 12x20x23
- * (HTML:456,1837). Sheet-in animation stays the Material one until
- * the custom sheet lands; this API is the swap point.
+ * Generic UI-file sheet shared by the gallery, people and music
+ * sheets. Internals are [TcBottomSheet]: HTML `.sheet` final
+ * cascade, radius 29 top, grab 46x5, padding 12/20/23, glass-strong
+ * with true backdrop blur, sheet-in .44s (HTML:454-455,577,1837).
+ * API unchanged for every existing call site.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TcGenericSheet(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        shape = RoundedCornerShape(topStart = 29.dp, topEnd = 29.dp),
-        containerColor = TcSheetNow,
-        scrimColor = Color.Black.copy(alpha = 0.48f),
-        dragHandle = {
+    TcSheetWindow(onDismiss = onDismiss, showGrab = true) { content() }
+}
+
+/**
+ * AlertDialog-shaped dialog on [TcDialog], so every existing
+ * title/text/confirm/dismiss call site keeps its content and
+ * behaviour while the surface becomes the HTML `.dialog`:
+ * radius 27, padding 21, glass-strong, dialog-in .36s spring
+ * (HTML:442-443,576,717,1833) instead of the Material dialog
+ * radius/scrim/motion. Title and body defaults are the UI file
+ * `.dialog h3` 21sp with 12 below (HTML:1834) and `.dlg-sub`
+ * 15.5/1.45 muted with 14 below (HTML:1045); explicit styles at
+ * call sites still win. Actions sit right, 20 below the body
+ * (HTML:1046 `.dlg-actions`).
+ */
+@Composable
+internal fun TcAlertDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    dismissButton: (@Composable () -> Unit)? = null,
+    icon: (@Composable () -> Unit)? = null,
+    title: (@Composable () -> Unit)? = null,
+    text: (@Composable () -> Unit)? = null
+) {
+    val palette = tcCurrentPalette()
+    TcDialog(onDismissRequest = onDismissRequest, modifier = modifier) {
+        if (icon != null) {
             Box(
-                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+                Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    Modifier.size(width = 46.dp, height = 5.dp)
-                        .clip(CircleShape)
-                        .background(TcInkNow.copy(alpha = 0.22f))
+            ) { icon() }
+        }
+        if (title != null) {
+            ProvideTextStyle(
+                TextStyle(
+                    fontSize = 21.sp, lineHeight = 26.sp,
+                    fontWeight = FontWeight.ExtraBold, color = palette.ink
                 )
+            ) {
+                Box(Modifier.padding(bottom = 12.dp)) { title() }
             }
         }
-    ) {
-        TcWindowBackdropBlur()
-        Column(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 23.dp)
-        ) { content() }
+        if (text != null) {
+            ProvideTextStyle(
+                TextStyle(
+                    fontSize = 15.5.sp, lineHeight = 22.sp, color = palette.muted
+                )
+            ) { text() }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 20.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (dismissButton != null) {
+                dismissButton()
+                Spacer(Modifier.width(8.dp))
+            }
+            confirmButton()
+        }
     }
 }
 

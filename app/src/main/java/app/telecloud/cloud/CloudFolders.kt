@@ -363,7 +363,7 @@ fun CloudFoldersScreen(
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(bottom = 184.dp)
+        contentPadding = PaddingValues(bottom = tcScreenBottomPadding())
     ) {
         if (currentFolder == null) {
             item {
@@ -430,8 +430,15 @@ fun CloudFoldersScreen(
                     label = "homeRefreshSpin"
                 )
                 Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(27.dp))
-                        .background(TcDarkCard)
+                    Modifier.fillMaxWidth()
+                        // HTML .darkcard final cascade: --dark-glass
+                        // gradient + dark-line border, no backdrop
+                        // blur in-flow (HTML:622,692,2588).
+                        .tcGlassSurface(
+                            RoundedCornerShape(27.dp),
+                            fillColors = tcCurrentPalette().darkGlass,
+                            borderColor = tcCurrentPalette().darkLine
+                        )
                         .pressScaleClick(onClick = {
                             if (telegramConnected) onOpenOverview()
                             else onConnectTelegram()
@@ -439,16 +446,10 @@ fun CloudFoldersScreen(
                         .padding(16.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
-                                .background(TcCardNow),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.Cloud, null, tint = TcBlue,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
+                        // HTML home .darkcard .logo holds the
+                        // TeleCloud logo image 48/14, not a cloud
+                        // icon (HTML:1508).
+                        TeleCloudLogo(Modifier.size(48.dp), cornerRadius = 14.dp)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -1248,8 +1249,7 @@ fun CloudFoldersScreen(
 
     deleting?.let { folder ->
         val childCount = descendantsOf(folder.id).size
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text("Delete folder?") },
             text = {
@@ -1276,8 +1276,7 @@ fun CloudFoldersScreen(
     moving?.let { folder ->
         val blocked = descendantsOf(folder.id) + folder.id
         val destinations = folders.filter { it.id !in blocked }
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { moving = null },
             title = { Text("Move \"${folder.name}\"") },
             text = {
@@ -1640,8 +1639,7 @@ internal fun FolderEditDialog(
             initialCategory ?: if (confirmLabel == "Create") "photos" else null
         )
     }
-    AlertDialog(
-        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+    TcAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
@@ -1715,8 +1713,7 @@ internal fun FolderColourPickerDialog(
     onDismiss: () -> Unit,
     onPick: (Long) -> Unit
 ) {
-    AlertDialog(
-        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+    TcAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Colour for \"$folderName\"") },
         text = {
@@ -2525,7 +2522,7 @@ private fun VaultScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())) {
         VaultStagger(0, 0L) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Lock vault", onClose)
@@ -2670,8 +2667,7 @@ private fun VaultScreen(
         }
     }
     pendingDelete?.let { entry ->
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Remove from vault?") },
             text = { Text("\"${entry.displayName}\" will be deleted from the vault on this device.") },
@@ -2724,7 +2720,7 @@ fun VaultSettingsScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())
     ) {
         Row(
             Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
@@ -2782,8 +2778,7 @@ fun VaultSettingsScreen(
     }
 
     if (showRecovery) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { showRecovery = false },
             title = { Text("Recovery key") },
             text = {
@@ -2800,8 +2795,7 @@ fun VaultSettingsScreen(
     }
 
     if (showAutoLock) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { showAutoLock = false },
             title = { Text("Auto-lock") },
             text = {
@@ -2849,8 +2843,7 @@ fun VaultSettingsScreen(
         var confirmPin by remember { mutableStateOf("") }
         var changeError by remember { mutableStateOf("") }
         var changing by remember { mutableStateOf(false) }
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { if (!changing) showChangePin = false },
             title = { Text("Change PIN") },
             text = {

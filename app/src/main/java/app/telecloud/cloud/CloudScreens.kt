@@ -77,8 +77,7 @@ fun CloudSkeletonRows() {
 
 @Composable
 fun ResponsibilityDialog(onDismiss: () -> Unit) {
-    AlertDialog(
-        shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+    TcAlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Default.Shield, null, tint = TcInkNow, modifier = Modifier.size(40.dp)) },
         title = { Text("Your Telegram account, your responsibility") },
@@ -188,7 +187,7 @@ fun CloudOverviewScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
@@ -211,13 +210,21 @@ fun CloudOverviewScreen(
         }
         Spacer(Modifier.height(10.dp))
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(30.dp)).background(TcDarkCard).padding(20.dp)
+            Modifier.fillMaxWidth()
+                // HTML .darkcard final cascade: --dark-glass
+                // gradient + dark-line border, no backdrop blur
+                // in-flow (HTML:622,692,2588).
+                .tcGlassSurface(
+                    RoundedCornerShape(30.dp),
+                    fillColors = tcCurrentPalette().darkGlass,
+                    borderColor = tcCurrentPalette().darkLine
+                )
+                .padding(20.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(44.dp).clip(RoundedCornerShape(13.dp)).background(TcCardNow),
-                    contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.Cloud, null, tint = TcBlue, modifier = Modifier.size(26.dp)) }
+                // HTML .darkcard .logo holds the TeleCloud logo
+                // image, not a cloud icon (HTML:1507).
+                TeleCloudLogo(Modifier.size(44.dp), cornerRadius = 13.dp)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     "Used in TeleCloud", color = Color(0xFFA7B4C4),
@@ -665,7 +672,7 @@ fun CloudRootScreen(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(bottom = 184.dp)
+            .padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())
     ) {
         Row(
             Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp),
@@ -1030,8 +1037,7 @@ fun CloudRootScreen(
 
     if (autoSyncSheet) {
         val row = autoSyncRow
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { autoSyncSheet = false },
             title = { Text("Photo auto-sync") },
             text = {
@@ -1861,7 +1867,7 @@ fun CloudGalleryScreen(
         return
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(14.dp))
@@ -2098,8 +2104,7 @@ private fun CloudPhotoViewer(
     }
 
     if (shareLinkDialog) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { shareLinkDialog = false },
             title = { Text("Share links are not available yet") },
             text = {
@@ -2112,8 +2117,7 @@ private fun CloudPhotoViewer(
         )
     }
     if (confirmDelete) {
-        AlertDialog(
-            shape = RoundedCornerShape(28.dp), containerColor = TcCardNow,
+        TcAlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("Delete from Telegram?") },
             text = { Text("\"${file.name}\" will be deleted from your Telegram cloud.") },
@@ -2168,7 +2172,7 @@ fun CloudSearchScreen(
     }
     val folderResults = folders.filter { query.isNotBlank() && it.name.contains(query, true) }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = 184.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(bottom = tcScreenBottomPadding())) {
         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             BlackCircleButton(Icons.Default.ArrowBack, "Back", onBack)
             Spacer(Modifier.width(12.dp))

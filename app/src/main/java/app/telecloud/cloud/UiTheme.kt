@@ -113,6 +113,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import kotlinx.coroutines.delay
 import kotlin.math.min
@@ -2124,6 +2126,268 @@ fun TcBottomSheet(
                         content()
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Hosts [TcBottomSheet] in its own full-screen dialog window, for
+ * call sites that cannot place it last in the root Box (Settings,
+ * Tools): the sheet overlays the whole screen and the bottom nav
+ * exactly like the UI file z-index 70/71, instead of taking layout
+ * space in its parent or sliding under the nav. [TcBottomSheet]'s
+ * visible starts false and flips on first composition so the HTML
+ * sheet-in .44s slide actually runs; closing stays instant, like
+ * closeOverlays removing `.show`. The platform dim is zeroed so it
+ * does not stack on the HTML scrim TcBottomSheet draws itself.
+ * Call it only while the sheet is open, like ModalBottomSheet.
+ */
+@Composable
+fun TcBottomSheetDialog(
+    onDismiss: () -> Unit,
+    showGrab: Boolean = true,
+    scrollable: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            val previousDim = window?.attributes?.dimAmount
+            if (window != null) {
+                val attrs = window.attributes
+                attrs.dimAmount = 0f
+                window.attributes = attrs
+            }
+            onDispose {
+                if (window != null && previousDim != null) {
+                    val attrs = window.attributes
+                    attrs.dimAmount = previousDim
+                    window.attributes = attrs
+                }
+            }
+        }
+        TcBottomSheet(
+            visible = appeared,
+            onDismiss = onDismiss,
+            showGrab = showGrab,
+            scrollable = scrollable
+        ) { content() }
+    }
+}
+
+// ---------------------------------------------------------------- dialog
+
+/**
+ * Custom dialog, UI file `.dialog` + `.scrim` final cascade,
+ * replacing Material AlertDialog (whose radius, padding, scrim and
+ * enter motion do not match the UI file):
+ * - card left/right 20, radius 27, padding 21, max-height 78%,
+ *   glass-strong fill with platform blur-behind (HTML 717, 1833);
+ *   border glass-line. [opaquePinSurface] is the HTML
+ *   `.dialog:has(.pinwrap)` opaque gradient (HTML 2686-2693) so PIN
+ *   keys sit on a known surface.
+ * - enter dialog-in .36s --spring (HTML 442-443, duration/curve
+ *   overridden HTML 576): opacity 0 -> 1, scale .92 -> 1,
+ *   translateY(-46%) -> -50%, i.e. it starts 4% of its own height
+ *   below centre. The scrim fades in .28s CSS ease (HTML 438) at
+ *   rgba(18,24,34,.54) (HTML 716); tap scrim dismisses. Closing is
+ *   instant, exactly like the UI file closeOverlays removing
+ *   `.show` (no exit animation in HTML).
+ * - the platform dim is zeroed so it does not stack on the scrim.
+ * Content is the caller's; title style in the UI file is 21sp with
+ * 12 below it (HTML 1834), body `.dlg-sub` 15.5/1.45 muted with 14
+ * below (HTML 1045), actions `.dlg-actions` gap 11, top 20
+ * (HTML 1046).
+ */
+@Composable
+fun TcDialog(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    opaquePinSurface: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    val animationsEnabled = LocalTcAnimationsEnabled.current
+    var appeared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { appeared = true }
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        TcWindowBackdropBlur()
+        // The scrim below is the HTML one; stop the platform dim
+        // from darkening behind it a second time.
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            val previousDim = window?.attributes?.dimAmount
+            if (window != null) {
+                val attrs = window.attributes
+                attrs.dimAmount = 0f
+                window.attributes = attrs
+            }
+            onDispose {
+                if (window != null && previousDim != null) {
+                    val attrs = window.attributes
+                    attrs.dimAmount = previousDim
+                    window.attributes = attrs
+                }
+            }
+        }
+        BoxWithConstraints(modifier.fillMaxSize()) {
+            val maxDialogHeight = maxHeight * 0.78f
+            AnimatedVisibility(
+                visible = appeared,
+                enter = fadeIn(
+                    tween(if (animationsEnabled) 280 else 0, easing = TcCssEase)
+                ),
+                exit = androidx.compose.animation.fadeOut(tween(0)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(Color(0xFF121822).copy(alpha = 0.54f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onDismissRequest() }
+                )
+            }
+            AnimatedVisibility(
+                visible = appeared,
+                enter = fadeIn(
+                    tween(
+                        if (animationsEnabled) 360 else 0,
+                        easing = TcSpringEasing
+                    )
+                ) + androidx.compose.animation.scaleIn(
+                    tween(
+                        if (animationsEnabled) 360 else 0,
+                        easing = TcSpringEasing
+                    ),
+                    initialScale = 0.92f
+                ) + slideInVertically(
+                    tween(
+                        if (animationsEnabled) 360 else 0,
+                        easing = TcSpringEasing
+                    )
+                ) { (it * 0.04f).toInt() },
+                exit = androidx.compose.animation.fadeOut(tween(0)),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                val shape = RoundedCornerShape(27.dp)
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                        .heightIn(max = maxDialogHeight)
+                        .clip(shape)
+                        .then(
+                            if (opaquePinSurface) {
+                                Modifier.background(
+                                    Brush.linearGradient(
+                                        if (palette.dark) {
+                                            listOf(Color(0xFF2B384C), Color(0xFF141E2D))
+                                        } else {
+                                            listOf(Color(0xFFFBFDFF), Color(0xFFE7EEF5))
+                                        }
+                                    )
+                                )
+                            } else {
+                                Modifier.background(TcSheetNow)
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (opaquePinSurface) {
+                                if (palette.dark) {
+                                    Color.White.copy(alpha = 0.24f)
+                                } else Color(0xFF12171B).copy(alpha = 0.12f)
+                            } else palette.glassLine,
+                            shape
+                        )
+                        .verticalScroll(
+                            androidx.compose.foundation.rememberScrollState()
+                        )
+                        .padding(21.dp)
+                ) { content() }
+            }
+        }
+    }
+}
+
+/**
+ * Confirm dialog on [TcDialog]: UI file `.dialog h3` 21sp / 12 below,
+ * `.dlg-sub` 15.5sp muted / 14 below, `.dlg-actions` gap 11 with a
+ * ghost Cancel and a black-pill confirm, both flex 1, height 50
+ * (HTML 1045-1048, 1833-1834, 2261). Destructive confirms keep the
+ * black pill, exactly like the UI file confirmAction.
+ */
+@Composable
+fun TcConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val palette = tcCurrentPalette()
+    TcDialog(onDismissRequest = onDismiss) {
+        Text(
+            title, fontSize = 21.sp, lineHeight = 26.sp,
+            fontWeight = FontWeight.ExtraBold, color = palette.ink,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+        Text(
+            message, fontSize = 15.5.sp, lineHeight = 22.sp,
+            color = palette.muted,
+            modifier = Modifier.padding(bottom = 14.dp)
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            modifier = Modifier.padding(top = 6.dp)
+        ) {
+            Box(
+                Modifier.weight(1f).height(50.dp)
+                    .tcPressableGlass(
+                        CircleShape, onDismiss, small = true,
+                        fillColors = listOf(
+                            Color.White.copy(alpha = if (palette.dark) 0.10f else 0.55f),
+                            Color.White.copy(alpha = if (palette.dark) 0.10f else 0.55f)
+                        ),
+                        pressedScale = 0.97f
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "Cancel", color = palette.ink, fontSize = 16.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Box(
+                Modifier.weight(1f).height(50.dp)
+                    .tcPressableGlass(
+                        CircleShape, onConfirm, small = true,
+                        darkSurface = true, pressedScale = 0.97f
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    confirmLabel,
+                    color = palette.selectedFg,
+                    fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

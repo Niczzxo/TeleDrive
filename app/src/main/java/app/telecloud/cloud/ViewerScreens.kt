@@ -86,7 +86,6 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.TextButton
@@ -535,8 +534,7 @@ fun PhotoViewerScreen(
                     }
                 }
                 if (confirmDelete && onDelete != null) {
-                    AlertDialog(
-                        shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+                    TcAlertDialog(
                         onDismissRequest = { confirmDelete = false },
                         title = {
                             TcWindowBackdropBlur()
@@ -569,8 +567,7 @@ fun PhotoViewerScreen(
                     )
                 }
                 if (showInfo) {
-                    AlertDialog(
-                        shape = RoundedCornerShape(27.dp), containerColor = TcSheetNow,
+                    TcAlertDialog(
                         onDismissRequest = { showInfo = false },
                         title = {
                             TcWindowBackdropBlur()
@@ -605,7 +602,12 @@ fun PhotoViewerScreen(
             ) {
                 Column(
                     Modifier.navigationBarsPadding()
-                        .padding(start = 18.dp, end = 18.dp, bottom = 108.dp)
+                        // HTML .viewer-caption bottom:16 above the
+                        // stage, and the footer below the stage is
+                        // padding 8/34/14 around 64 actions
+                        // (HTML:2792,2810): caption bottom edge sits
+                        // 16 above the footer top edge, 8+64+14+16.
+                        .padding(start = 18.dp, end = 18.dp, bottom = 102.dp)
                 ) {
                     if (currentItem.dateAddedMs > 0L) {
                         val date = java.util.Date(currentItem.dateAddedMs)
@@ -682,7 +684,10 @@ fun PhotoViewerScreen(
                     )
                     .navigationBarsPadding()
                     .padding(horizontal = 34.dp)
-                    .padding(top = 28.dp, bottom = 14.dp),
+                    // HTML .viewer-actions padding 8/34/14
+                    // (HTML:2810); the gradient above the actions
+                    // is the stage ::after fade (HTML:2791).
+                    .padding(top = 8.dp, bottom = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // UI file order: Upload or Download first, then Share

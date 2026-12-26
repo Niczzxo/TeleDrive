@@ -2056,59 +2056,6 @@ private fun TcActionRow(
     }
 }
 
-/** UI file confirmAction dialog: title, sub, Cancel ghost + black pill. */
-@Composable
-private fun TcConfirmDialog(
-    title: String,
-    message: String,
-    confirmLabel: String,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit
-) {
-    var appeared by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { appeared = true }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        TcWindowBackdropBlur()
-        // UI file .dialog dialog-in .36s --spring, scale .92 -> 1.
-        AnimatedVisibility(
-            visible = appeared,
-            enter = fadeIn(tween(360, easing = TcSpringEase)) +
-                scaleIn(tween(360, easing = TcSpringEase), initialScale = 0.92f),
-            exit = fadeOut(tween(0))
-        ) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp)
-                .clip(RoundedCornerShape(27.dp)).background(TcSheetNow)
-                .padding(21.dp)
-        ) {
-            Text(title, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = TcInkNow)
-            Spacer(Modifier.height(8.dp))
-            Text(message, fontSize = 15.5.sp, lineHeight = 22.sp, color = TcMutedNow)
-            Spacer(Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onDismiss, shape = CircleShape,
-                    modifier = Modifier.weight(1f).height(50.dp)
-                ) { Text("Cancel", color = TcInkNow, fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold) }
-                Button(
-                    onClick = onConfirm, shape = CircleShape,
-                    modifier = Modifier.weight(1f).height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = TcSelectedNow)
-                ) {
-                    Text(
-                        confirmLabel, color = TcSelectedFgNow,
-                        fontSize = 16.5.sp, fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-        }
-    }
-}
-
 /**
  * Device file actions, UI file order: Open preview, Star file,
  * Rename, Upload to Telegram, Delete. Rows with no real backend in
