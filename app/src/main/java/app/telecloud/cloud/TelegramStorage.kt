@@ -2272,8 +2272,9 @@ class TelegramStorage(
                             val mappedTopicId = sectorTopicIds[key] ?: 0
                             val existing = matches.maxWithOrNull(
                                 compareBy<TdApi.ForumTopic> {
-                                    if (it.lastMessage != null &&
-                                        toStorageFile(it.lastMessage) != null
+                                    val lastMessage = it.lastMessage
+                                    if (lastMessage != null &&
+                                        toStorageFile(lastMessage) != null
                                     ) 1 else 0
                                 }.thenBy {
                                     if (it.info.forumTopicId == mappedTopicId) 1 else 0
@@ -2641,8 +2642,9 @@ class TelegramStorage(
     private fun chooseTopic(topics: List<TdApi.ForumTopic>): TdApi.ForumTopic? =
         topics.maxWithOrNull(
             compareBy<TdApi.ForumTopic> {
-                if (it.lastMessage != null &&
-                    toStorageFile(it.lastMessage) != null
+                val lastMessage = it.lastMessage
+                if (lastMessage != null &&
+                    toStorageFile(lastMessage) != null
                 ) 1 else 0
             }.thenBy { it.lastMessage?.date ?: 0 }
                 .thenBy { it.info.creationDate }
@@ -4713,8 +4715,9 @@ class TelegramStorage(
             if (index >= rooms.size) {
                 val best = found.maxWithOrNull(
                     compareBy<Triple<StorageCategory, Long, TdApi.ForumTopic>> {
-                        if (it.third.lastMessage != null &&
-                            toStorageFile(it.third.lastMessage) != null
+                        val lastMessage = it.third.lastMessage
+                        if (lastMessage != null &&
+                            toStorageFile(lastMessage) != null
                         ) 1 else 0
                     }.thenBy { it.third.lastMessage?.date ?: 0 }
                 )
